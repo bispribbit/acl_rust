@@ -1,0 +1,410 @@
+//! Port of `acl/core/interpolation_utils.h`.
+//!
+//! The float operations are in the same order as the C++ code, thus the results are bit-exact.
+
+use super::types::{SampleLoopingPolicy, SampleRoundingPolicy};
+
+/// Result of a search for the two samples to interpolate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InterpolationSamples {
+    pub sample_index0: u32,
+    pub sample_index1: u32,
+    pub interpolation_alpha: f32,
+}
+
+/// Returns the interpolation alpha after the rounding policy is applied.
+#[inline(always)]
+pub fn apply_rounding_policy(interpolation_alpha: f32, policy: SampleRoundingPolicy) -> f32 {
+    match policy {
+        SampleRoundingPolicy::None | SampleRoundingPolicy::PerTrack => interpolation_alpha,
+        SampleRoundingPolicy::Floor => 0.0,
+        SampleRoundingPolicy::Ceil => 1.0,
+        SampleRoundingPolicy::Nearest => (interpolation_alpha + 0.5).floor(),
+    }
+}
+
+/// Finds the two samples to interpolate from a clip duration.
+pub fn find_linear_interpolation_samples_with_duration(
+    num_samples: u32,
+    duration: f32,
+    sample_time: f32,
+    rounding_policy: SampleRoundingPolicy,
+    looping_policy: SampleLoopingPolicy,
+) -> InterpolationSamples {
+    let last_sample_index = num_samples.wrapping_sub(1);
+
+    let sample_rate = if duration == 0.0 {
+        0.0
+    } else if looping_policy == SampleLoopingPolicy::Clamp {
+        last_sample_index as f32 / duration
+    } else {
+        num_samples as f32 / duration // Duration includes our repeating first sample
+    };
+
+    let mut sample_index = sample_time * sample_rate;
+    let mut sample_index0 = sample_index as u32;
+    let next_sample_index = sample_index0.wrapping_add(1);
+
+    let sample_index1;
+    if looping_policy == SampleLoopingPolicy::Clamp {
+        sample_index1 = next_sample_index.min(last_sample_index);
+    } else if sample_index0 > last_sample_index {
+        sample_index = 0.0;
+        sample_index0 = 0;
+        sample_index1 = 0;
+    } else {
+        sample_index1 = if next_sample_index >= num_samples {
+            0
+        } else {
+            next_sample_index
+        };
+    }
+
+    let interpolation_alpha = sample_index - sample_index0 as f32;
+    InterpolationSamples {
+        sample_index0,
+        sample_index1,
+        interpolation_alpha: apply_rounding_policy(interpolation_alpha, rounding_policy),
+    }
+}
+
+/// Finds the two samples to interpolate from a sample rate.
+///
+/// This is the function that decompression calls on every seek.
+#[inline(always)]
+pub fn find_linear_interpolation_samples_with_sample_rate(
+    num_samples: u32,
+    sample_rate: f32,
+    sample_time: f32,
+    rounding_policy: SampleRoundingPolicy,
+    looping_policy: SampleLoopingPolicy,
+) -> InterpolationSamples {
+    let last_sample_index = num_samples.wrapping_sub(1);
+
+    let mut sample_index = sample_time * sample_rate;
+    let mut sample_index0 = sample_index as u32;
+    let next_sample_index = sample_index0.wrapping_add(1);
+
+    let sample_index1;
+    if looping_policy == SampleLoopingPolicy::Clamp {
+        sample_index1 = next_sample_index.min(last_sample_index);
+    } else if sample_index0 > last_sample_index {
+        sample_index = 0.0;
+        sample_index0 = 0;
+        sample_index1 = 0;
+    } else {
+        sample_index1 = if next_sample_index >= num_samples {
+            0
+        } else {
+            next_sample_index
+        };
+    }
+
+    let interpolation_alpha = sample_index - sample_index0 as f32;
+    InterpolationSamples {
+        sample_index0,
+        sample_index1,
+        interpolation_alpha: apply_rounding_policy(interpolation_alpha, rounding_policy),
+    }
+}
+
+/// Returns the interpolation alpha between two sample indices that are not next to each other.
+#[inline(always)]
+pub fn find_linear_interpolation_alpha(
+    sample_index: f32,
+    sample_index0: u32,
+    sample_index1: u32,
+    rounding_policy: SampleRoundingPolicy,
+    _looping_policy: SampleLoopingPolicy,
+) -> f32 {
+    if rounding_policy == SampleRoundingPolicy::Floor {
+        return 0.0;
+    } else if rounding_policy == SampleRoundingPolicy::Ceil {
+        return 1.0;
+    } else if sample_index0 == sample_index1 {
+        return 0.0;
+    }
+
+    let interpolation_alpha = if sample_index0 < sample_index1 {
+        (sample_index - sample_index0 as f32) / (sample_index1 - sample_index0) as f32
+    } else {
+        // Wrapping: the last sample interpolates with the first sample
+        sample_index - sample_index0 as f32
+    };
+
+    if rounding_policy == SampleRoundingPolicy::None
+        || rounding_policy == SampleRoundingPolicy::PerTrack
+    {
+        interpolation_alpha
+    } else {
+        // SampleRoundingPolicy::Nearest
+        (interpolation_alpha + 0.5).floor()
+    }
+}
+
+/// `acl_impl::find_constant_interpolation_alpha`: returns 0.0 or 1.0 for a sample that uses
+/// constant interpolation.
+pub fn find_constant_interpolation_alpha(
+    sample_time: f32,
+    sample_rate: f32,
+    sample_index0: u32,
+    interpolation_alpha: f32,
+    rounding_policy: SampleRoundingPolicy,
+) -> f32 {
+    if rounding_policy != SampleRoundingPolicy::None
+        && rounding_policy != SampleRoundingPolicy::PerTrack
+    {
+        return interpolation_alpha;
+    }
+
+    if !(interpolation_alpha >= 0.5) {
+        return 0.0;
+    }
+
+    let sample_index = sample_time * sample_rate;
+    let next_sample_index = (sample_index0 + 1) as f32;
+    if sample_index >= next_sample_index {
+        return 1.0;
+    }
+
+    const MAX_ULP_DISTANCE: u32 = 4;
+    let distance = next_sample_index
+        .to_bits()
+        .wrapping_sub(sample_index.to_bits());
+    if distance < MAX_ULP_DISTANCE {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use SampleLoopingPolicy::{Clamp, Wrap};
+    use SampleRoundingPolicy::{Ceil, Floor, Nearest, PerTrack};
+
+    const ERROR_THRESHOLD: f32 = 1.0e-6;
+    const NONE: SampleRoundingPolicy = SampleRoundingPolicy::None;
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < ERROR_THRESHOLD
+    }
+
+    type SearchCase = (u32, f32, f32, SampleRoundingPolicy, u32, u32, f32);
+
+    fn check_with_duration(looping_policy: SampleLoopingPolicy, cases: &[SearchCase]) {
+        for &(num_samples, duration, time, rounding, key0, key1, alpha) in cases {
+            let result = find_linear_interpolation_samples_with_duration(
+                num_samples,
+                duration,
+                time,
+                rounding,
+                looping_policy,
+            );
+            assert_eq!(
+                result.sample_index0, key0,
+                "{num_samples} {duration} {time} {rounding:?} {looping_policy:?}"
+            );
+            assert_eq!(
+                result.sample_index1, key1,
+                "{num_samples} {duration} {time} {rounding:?} {looping_policy:?}"
+            );
+            assert!(
+                near(result.interpolation_alpha, alpha),
+                "{num_samples} {duration} {time} {rounding:?} {looping_policy:?}: {}",
+                result.interpolation_alpha
+            );
+        }
+    }
+
+    fn check_with_sample_rate(looping_policy: SampleLoopingPolicy, cases: &[SearchCase]) {
+        for &(num_samples, sample_rate, time, rounding, key0, key1, alpha) in cases {
+            let result = find_linear_interpolation_samples_with_sample_rate(
+                num_samples,
+                sample_rate,
+                time,
+                rounding,
+                looping_policy,
+            );
+            assert_eq!(
+                result.sample_index0, key0,
+                "{num_samples} {sample_rate} {time} {rounding:?} {looping_policy:?}"
+            );
+            assert_eq!(
+                result.sample_index1, key1,
+                "{num_samples} {sample_rate} {time} {rounding:?} {looping_policy:?}"
+            );
+            assert!(
+                near(result.interpolation_alpha, alpha),
+                "{num_samples} {sample_rate} {time} {rounding:?} {looping_policy:?}: {}",
+                result.interpolation_alpha
+            );
+        }
+    }
+
+    // Port of tests/sources/core/test_interpolation_utils.cpp
+    #[test]
+    fn interpolation_utils_with_duration_clamp() {
+        check_with_duration(
+            Clamp,
+            &[
+                (31, 1.0, 0.0, NONE, 0, 1, 0.0),
+                (31, 1.0, 1.0 / 30.0, NONE, 1, 2, 0.0),
+                (31, 1.0, 2.5 / 30.0, NONE, 2, 3, 0.5),
+                (31, 1.0, 1.0, NONE, 30, 30, 0.0),
+                (31, 1.0, 2.5 / 30.0, Floor, 2, 3, 0.0),
+                (31, 1.0, 2.5 / 30.0, Ceil, 2, 3, 1.0),
+                (31, 1.0, 2.4 / 30.0, Nearest, 2, 3, 0.0),
+                (31, 1.0, 2.6 / 30.0, Nearest, 2, 3, 1.0),
+                // Static pose
+                (1, 0.0, 0.0, NONE, 0, 0, 0.0),
+                (1, 0.0, 0.0, Floor, 0, 0, 0.0),
+                (1, 0.0, 0.0, Ceil, 0, 0, 1.0),
+                (1, 0.0, 0.0, Nearest, 0, 0, 0.0),
+            ],
+        );
+    }
+
+    #[test]
+    fn interpolation_utils_with_duration_wrap() {
+        check_with_duration(
+            Wrap,
+            &[
+                (30, 1.0, 0.0, NONE, 0, 1, 0.0),
+                (30, 1.0, 1.0 / 30.0, NONE, 1, 2, 0.0),
+                (30, 1.0, 2.5 / 30.0, NONE, 2, 3, 0.5),
+                (30, 1.0, 1.0, NONE, 0, 0, 0.0),
+                (30, 1.0, 2.5 / 30.0, Floor, 2, 3, 0.0),
+                (30, 1.0, 2.5 / 30.0, Ceil, 2, 3, 1.0),
+                (30, 1.0, 2.4 / 30.0, Nearest, 2, 3, 0.0),
+                (30, 1.0, 2.6 / 30.0, Nearest, 2, 3, 1.0),
+                // Static pose
+                (1, 1.0 / 30.0, 0.0, NONE, 0, 0, 0.0),
+                (1, 1.0 / 30.0, 0.0, Floor, 0, 0, 0.0),
+                (1, 1.0 / 30.0, 0.0, Ceil, 0, 0, 1.0),
+                (1, 1.0 / 30.0, 0.0, Nearest, 0, 0, 0.0),
+                // When we wrap, even a static pose has some duration
+                (1, 1.0 / 30.0, 0.5 / 30.0, NONE, 0, 0, 0.5),
+                (1, 1.0 / 30.0, 1.0 / 30.0, Floor, 0, 0, 0.0),
+                (1, 1.0 / 30.0, 1.0 / 30.0, Ceil, 0, 0, 1.0),
+            ],
+        );
+
+        // At the end of a wrapped static pose, the alpha can be 0.0 or 1.0
+        for rounding in [NONE, Nearest] {
+            let result = find_linear_interpolation_samples_with_duration(
+                1,
+                1.0 / 30.0,
+                1.0 / 30.0,
+                rounding,
+                Wrap,
+            );
+            assert_eq!(result.sample_index0, 0);
+            assert_eq!(result.sample_index1, 0);
+            assert!(near(result.interpolation_alpha, 0.0) || near(result.interpolation_alpha, 1.0));
+        }
+    }
+
+    #[test]
+    fn interpolation_utils_with_sample_rate() {
+        check_with_sample_rate(
+            Clamp,
+            &[
+                (31, 30.0, 0.0, NONE, 0, 1, 0.0),
+                (31, 30.0, 1.0 / 30.0, NONE, 1, 2, 0.0),
+                (31, 30.0, 2.5 / 30.0, NONE, 2, 3, 0.5),
+                (31, 30.0, 1.0, NONE, 30, 30, 0.0),
+                (31, 30.0, 2.5 / 30.0, Floor, 2, 3, 0.0),
+                (31, 30.0, 2.5 / 30.0, Ceil, 2, 3, 1.0),
+                (31, 30.0, 2.4 / 30.0, Nearest, 2, 3, 0.0),
+                (31, 30.0, 2.6 / 30.0, Nearest, 2, 3, 1.0),
+            ],
+        );
+        check_with_sample_rate(
+            Wrap,
+            &[
+                (30, 30.0, 0.0, NONE, 0, 1, 0.0),
+                (30, 30.0, 1.0 / 30.0, NONE, 1, 2, 0.0),
+                (30, 30.0, 2.5 / 30.0, NONE, 2, 3, 0.5),
+                (30, 30.0, 1.0, NONE, 0, 0, 0.0),
+                (30, 30.0, 2.5 / 30.0, Floor, 2, 3, 0.0),
+                (30, 30.0, 2.5 / 30.0, Ceil, 2, 3, 1.0),
+                (30, 30.0, 2.4 / 30.0, Nearest, 2, 3, 0.0),
+                (30, 30.0, 2.6 / 30.0, Nearest, 2, 3, 1.0),
+            ],
+        );
+    }
+
+    #[test]
+    fn interpolation_utils_alpha() {
+        // (sample_index, key0, key1, rounding, expected) for each looping policy
+        let shared: &[(f32, u32, u32, SampleRoundingPolicy, f32)] = &[
+            (0.0, 1, 1, NONE, 0.0),
+            (1.5, 1, 2, NONE, 0.5),
+            (1.5, 0, 2, NONE, 0.75),
+            (1.5, 0, 3, NONE, 0.5),
+            (1.5, 1, 4, NONE, 0.16666667),
+            (0.0, 1, 1, Floor, 0.0),
+            (1.5, 1, 2, Floor, 0.0),
+            (1.5, 0, 2, Floor, 0.0),
+            (1.5, 0, 3, Floor, 0.0),
+            (1.5, 1, 4, Floor, 0.0),
+            (0.0, 1, 1, Ceil, 1.0),
+            (1.5, 1, 2, Ceil, 1.0),
+            (1.5, 0, 2, Ceil, 1.0),
+            (1.5, 0, 3, Ceil, 1.0),
+            (1.5, 1, 4, Ceil, 1.0),
+            (0.0, 1, 1, Nearest, 0.0),
+            (1.5, 1, 2, Nearest, 1.0),
+            (1.5, 0, 2, Nearest, 1.0),
+            (1.5, 0, 3, Nearest, 1.0),
+            (1.5, 1, 4, Nearest, 0.0),
+        ];
+        for looping_policy in [Clamp, Wrap] {
+            for &(sample_index, key0, key1, rounding, expected) in shared {
+                let alpha = find_linear_interpolation_alpha(
+                    sample_index,
+                    key0,
+                    key1,
+                    rounding,
+                    looping_policy,
+                );
+                assert!(
+                    near(alpha, expected),
+                    "{sample_index} {key0} {key1} {rounding:?} {looping_policy:?}: {alpha}"
+                );
+            }
+        }
+
+        // Wrapping from the last sample to the first sample
+        let wrap_only: &[(f32, u32, u32, SampleRoundingPolicy, f32)] = &[
+            (2.5, 2, 0, NONE, 0.5),
+            (2.5, 2, 0, Floor, 0.0),
+            (2.5, 2, 0, Ceil, 1.0),
+            (2.5, 2, 0, Nearest, 1.0),
+        ];
+        for &(sample_index, key0, key1, rounding, expected) in wrap_only {
+            let alpha = find_linear_interpolation_alpha(sample_index, key0, key1, rounding, Wrap);
+            assert!(
+                near(alpha, expected),
+                "{sample_index} {key0} {key1} {rounding:?}: {alpha}"
+            );
+        }
+    }
+
+    #[test]
+    fn interpolation_utils_rounding() {
+        assert!(near(apply_rounding_policy(0.2, NONE), 0.2));
+        assert_eq!(apply_rounding_policy(0.2, Floor), 0.0);
+        assert_eq!(apply_rounding_policy(0.2, Ceil), 1.0);
+        assert_eq!(apply_rounding_policy(0.2, Nearest), 0.0);
+        assert!(near(apply_rounding_policy(0.2, PerTrack), 0.2));
+
+        assert!(near(apply_rounding_policy(0.8, NONE), 0.8));
+        assert_eq!(apply_rounding_policy(0.8, Floor), 0.0);
+        assert_eq!(apply_rounding_policy(0.8, Ceil), 1.0);
+        assert_eq!(apply_rounding_policy(0.8, Nearest), 1.0);
+        assert!(near(apply_rounding_policy(0.8, PerTrack), 0.8));
+    }
+}

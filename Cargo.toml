@@ -12,12 +12,23 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 # Internal workspace dependencies
-database = { path = "crates/database" }
+acl = { path = "crates/acl" }
 
 # External workspace dependencies
 anyhow = { version = "1.0.103" }
-sqlx = { version = "0.9.0", features = ["runtime-tokio", "tls-rustls", "postgres", "migrate"] }
-tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros"] }
+
+# Decompression speed is the product: build release like the C++ reference (/O2, no LTO across crates needed
+# for the library itself, but the benchmark binary benefits from a single codegen unit).
+[profile.release]
+codegen-units = 1
+lto = "fat"
+panic = "abort"
+debug = "line-tables-only"
+
+[profile.bench]
+codegen-units = 1
+lto = "fat"
+debug = "line-tables-only"
 
 [workspace.lints.rust]
 future_incompatible = { level = "warn", priority = -1 }

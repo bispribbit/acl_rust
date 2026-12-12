@@ -1,0 +1,14 @@
+[package]
+name = "acl_bench"
+version = "0.1.0"
+description = "Validation and decompression measurements of the Rust ACL port against the C++ library"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+acl.workspace = true
+anyhow.workspace = true

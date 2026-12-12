@@ -1,0 +1,10 @@
+//! Types that compression and decompression share.
+
+pub mod bit_manip;
+pub mod compressed_tracks;
+pub mod interpolation;
+pub mod time_utils;
+pub mod types;
+
+pub use compressed_tracks::{CompressedTracks, CompressedTracksError};
+pub use types::*;
