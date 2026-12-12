@@ -1,0 +1,2026 @@
+//! Port of `acl/decompression/impl/animated_track_cache.transform.h`,
+//! `steps/animated_unpack_vec3.h` and `steps/animated_unpack_uniform_scale.h` (the SSE 4-wide
+//! path, without the AVX 8-wide variant).
+
+use core::mem::MaybeUninit;
+
+use super::constant_cache::write_transposed;
+use super::context::{PersistentContext, prefetch, segment_header, transform_header};
+use super::settings::{
+    DecompressionSettings, RotationNormalizationPolicy, TranslationAdapter, VectorAdapter,
+    get_rotation_format, get_vector_format, get_version,
+    is_rotation_format_drop_largest_full_supported, is_rotation_format_drop_largest_supported,
+    is_rotation_format_drop_largest_variable_supported, is_rotation_format_full_supported,
+    is_rotation_format_variable_supported, is_vector_format_variable_supported,
+    should_interpolate_samples,
+};
+use crate::core::types::{CompressedTracksVersion, SampleRoundingPolicy};
+use crate::math::packing::{
+    INV_U8_MAX, INV_U16_MAX, unpack_scalarf_32_unsafe, unpack_scalarf_uxx_unsafe,
+    unpack_vector3_96_unsafe, unpack_vector3_mixed_unsafe, unpack_vector3_u24_unsafe,
+    unpack_vector3_u48_unsafe, unpack_vector3_uxx_unsafe, unpack_vector4_128_unsafe,
+};
+use crate::math::quatf::{
+    decode_dropped_component, decode_dropped_component_from_floats,
+    decode_dropped_component_from_floats_x4, get_dropped_component_masks_x4, lerp_no_normalization,
+    quat_from_positive_w_stable, quat_from_positive_w_x4, quat_lerp_no_normalization_x4,
+    quat_lerp_stable, quat_normalize_stable, quat_normalize_x4, quat_restore_dropped_component,
+    quat_restore_dropped_component_x4,
+};
+use crate::math::vector4f::transpose_4x4;
+use crate::math::{Mask4f, Quatf, Vector4f};
+
+/// `k_uniform_scale_segment_range_data_size`
+const UNIFORM_SCALE_SEGMENT_RANGE_DATA_SIZE: usize = 2;
+/// `k_uniform_scale_clip_range_data_size`
+const UNIFORM_SCALE_CLIP_RANGE_DATA_SIZE: usize = 8;
+
+const NUM_ROUNDING_MODES: usize = 4;
+const CACHE_SIZE: u32 = 8;
+
+#[inline(always)]
+fn num_raw_bit_rate_bits(version: CompressedTracksVersion) -> u32 {
+    if version >= CompressedTracksVersion::V02_01_99_1 {
+        31
+    } else {
+        32
+    }
+}
+
+/// `range_reduction_masks_t`: per sample, whether to skip the segment and the clip range
+/// reduction. On x86 it is the `__m128i` of the C++ code: 8 lanes of 16 bits, segment masks then
+/// clip masks.
+#[cfg(target_arch = "x86_64")]
+mod masks {
+    use core::arch::x86_64::*;
+
+    use crate::math::{Mask4f, Vector4f};
+
+    #[derive(Clone, Copy)]
+    pub struct RangeReductionMasks(__m128i);
+
+    impl RangeReductionMasks {
+        #[inline(always)]
+        pub fn new(segment_range_ignore_mask: u32, clip_range_ignore_mask: u32) -> Self {
+            // SAFETY: SSE2 is part of the x86_64 baseline.
+            unsafe {
+                let ignore_masks_v8 = _mm_set_epi32(
+                    0,
+                    0,
+                    clip_range_ignore_mask as i32,
+                    segment_range_ignore_mask as i32,
+                );
+                Self(_mm_unpacklo_epi8(ignore_masks_v8, ignore_masks_v8))
+            }
+        }
+
+        #[inline(always)]
+        pub fn zero() -> Self {
+            // SAFETY: SSE2 is part of the x86_64 baseline.
+            Self(unsafe { _mm_setzero_si128() })
+        }
+
+        #[inline(always)]
+        pub fn segment_mask(self) -> Mask4f {
+            // SAFETY: SSE2 is part of the x86_64 baseline.
+            Vector4f(unsafe { _mm_castsi128_ps(_mm_unpacklo_epi16(self.0, self.0)) })
+        }
+
+        #[inline(always)]
+        pub fn clip_mask(self) -> Mask4f {
+            // SAFETY: SSE2 is part of the x86_64 baseline.
+            Vector4f(unsafe { _mm_castsi128_ps(_mm_unpackhi_epi16(self.0, self.0)) })
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+mod masks {
+    use crate::math::{Mask4f, Vector4f};
+
+    #[derive(Clone, Copy)]
+    pub struct RangeReductionMasks(u64);
+
+    fn mask_from_bytes(value: u32) -> Mask4f {
+        let lane = |byte: u32| {
+            f32::from_bits(if value & (0xFF << (byte * 8)) != 0 {
+                0xFFFF_FFFF
+            } else {
+                0
+            })
+        };
+        Vector4f::new(lane(0), lane(1), lane(2), lane(3))
+    }
+
+    impl RangeReductionMasks {
+        pub fn new(segment_range_ignore_mask: u32, clip_range_ignore_mask: u32) -> Self {
+            Self((u64::from(clip_range_ignore_mask) << 32) | u64::from(segment_range_ignore_mask))
+        }
+
+        pub fn zero() -> Self {
+            Self(0)
+        }
+
+        pub fn segment_mask(self) -> Mask4f {
+            mask_from_bytes(self.0 as u32)
+        }
+
+        pub fn clip_mask(self) -> Mask4f {
+            mask_from_bytes((self.0 >> 32) as u32)
+        }
+    }
+}
+
+use masks::RangeReductionMasks;
+
+/// `segment_animated_scratch_v0`: segment range data in SOA form, xyz only.
+#[repr(C, align(32))]
+struct SegmentAnimatedScratch {
+    segment_range_min: [Vector4f; 6],
+    segment_range_extent: [Vector4f; 6],
+}
+
+/// `segment_animated_sampling_context_v0`
+#[derive(Clone, Copy)]
+pub(crate) struct SegmentSamplingContext {
+    /// Metadata of the current sub-track
+    pub format_per_track_data: *const u8,
+    /// Range information (or constant sample if bit rate is 0) of the current sub-track in this segment
+    pub segment_range_data: *const u8,
+    /// Base of animated sample data, constant and doesn't change after init
+    animated_track_data: *const u8,
+    /// Bit offset of the current animated sub-track
+    animated_track_data_bit_offset: u32,
+}
+
+impl SegmentSamplingContext {
+    /// The animated data of the current key frame.
+    #[inline(always)]
+    pub fn frame_animated_data(&self) -> *const u8 {
+        self.animated_track_data
+            .wrapping_add((self.animated_track_data_bit_offset / 8) as usize)
+    }
+
+    const fn null() -> Self {
+        Self {
+            format_per_track_data: core::ptr::null(),
+            segment_range_data: core::ptr::null(),
+            animated_track_data: core::ptr::null(),
+            animated_track_data_bit_offset: 0,
+        }
+    }
+}
+
+/// `track_cache_v0` with 8 entries and 4 rounding modes.
+struct TrackCache {
+    cached_samples: MaybeUninit<[[Vector4f; CACHE_SIZE as usize]; NUM_ROUNDING_MODES]>,
+    cache_write_index: u32,
+    cache_read_index: u32,
+    num_left_to_unpack: u32,
+}
+
+impl TrackCache {
+    #[inline(always)]
+    const fn new(num_left_to_unpack: u32) -> Self {
+        Self {
+            cached_samples: MaybeUninit::uninit(),
+            cache_write_index: 0,
+            cache_read_index: 0,
+            num_left_to_unpack,
+        }
+    }
+
+    #[inline(always)]
+    const fn num_cached(&self) -> u32 {
+        self.cache_write_index.wrapping_sub(self.cache_read_index)
+    }
+
+    /// Pointer to the entry of a rounding mode; the index is below 8 and 4 more entries fit.
+    #[inline(always)]
+    fn entry_ptr(&mut self, policy: SampleRoundingPolicy, cache_index: u32) -> *mut Vector4f {
+        self.cached_samples
+            .as_mut_ptr()
+            .cast::<Vector4f>()
+            .wrapping_add(policy as usize * CACHE_SIZE as usize + cache_index as usize)
+    }
+
+    #[inline(always)]
+    fn consume(&mut self, policy: SampleRoundingPolicy) -> Vector4f {
+        let cache_read_index = self.cache_read_index;
+        self.cache_read_index += 1;
+        let index =
+            policy as usize * CACHE_SIZE as usize + (cache_read_index % CACHE_SIZE) as usize;
+        // SAFETY: the entry was written by an unpack call before it is consumed.
+        unsafe {
+            self.cached_samples
+                .as_ptr()
+                .cast::<Vector4f>()
+                .add(index)
+                .read()
+        }
+    }
+}
+
+/// `unpack_segment_range_data`: 4 sub-tracks of segment range data into the SOA scratch.
+///
+/// # Safety
+/// `segment_range_data` must be valid for reads of 24 bytes.
+#[inline(always)]
+unsafe fn unpack_segment_range_data(
+    segment_range_data: *const u8,
+    scratch_offset: usize,
+    output_scratch: &mut SegmentAnimatedScratch,
+) {
+    #[cfg(target_arch = "x86_64")]
+    let (min_xxxx, min_yyyy, min_zzzz, extent_xxxx, extent_yyyy, extent_zzzz) = {
+        use core::arch::x86_64::*;
+        // SAFETY: the caller guarantees 24 readable bytes; SSE2 is part of the x86_64 baseline.
+        unsafe {
+            let min_xxxx_yyyy_zzzz_extent_xxxx_u8 =
+                _mm_loadu_si128(segment_range_data.cast::<__m128i>());
+            let extent_yyyy_zzzz_u8 = _mm_loadl_epi64(segment_range_data.add(16).cast::<__m128i>());
+
+            let zero = _mm_setzero_si128();
+            let min_xxxx_yyyy_u16 = _mm_unpacklo_epi8(min_xxxx_yyyy_zzzz_extent_xxxx_u8, zero);
+            let min_zzzz_extent_xxxx_u16 =
+                _mm_unpackhi_epi8(min_xxxx_yyyy_zzzz_extent_xxxx_u8, zero);
+            let extent_yyyy_zzzz_u16 = _mm_unpacklo_epi8(extent_yyyy_zzzz_u8, zero);
+
+            let normalization_value = _mm_set_ps1(INV_U8_MAX);
+            let convert = |value_u32: __m128i| {
+                Vector4f(_mm_mul_ps(_mm_cvtepi32_ps(value_u32), normalization_value))
+            };
+            (
+                convert(_mm_unpacklo_epi16(min_xxxx_yyyy_u16, zero)),
+                convert(_mm_unpackhi_epi16(min_xxxx_yyyy_u16, zero)),
+                convert(_mm_unpacklo_epi16(min_zzzz_extent_xxxx_u16, zero)),
+                convert(_mm_unpackhi_epi16(min_zzzz_extent_xxxx_u16, zero)),
+                convert(_mm_unpacklo_epi16(extent_yyyy_zzzz_u16, zero)),
+                convert(_mm_unpackhi_epi16(extent_yyyy_zzzz_u16, zero)),
+            )
+        }
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (min_xxxx, min_yyyy, min_zzzz, extent_xxxx, extent_yyyy, extent_zzzz) = {
+        // SAFETY: the caller guarantees 24 readable bytes.
+        let bytes = unsafe { segment_range_data.cast::<[u8; 24]>().read_unaligned() };
+        let lanes = |offset: usize| {
+            Vector4f::new(
+                f32::from(bytes[offset]),
+                f32::from(bytes[offset + 1]),
+                f32::from(bytes[offset + 2]),
+                f32::from(bytes[offset + 3]),
+            )
+            .mul_scalar(INV_U8_MAX)
+        };
+        (
+            lanes(0),
+            lanes(4),
+            lanes(8),
+            lanes(12),
+            lanes(16),
+            lanes(20),
+        )
+    };
+
+    prefetch(segment_range_data.wrapping_add(64));
+
+    output_scratch.segment_range_min[scratch_offset] = min_xxxx;
+    output_scratch.segment_range_min[scratch_offset + 2] = min_yyyy;
+    output_scratch.segment_range_min[scratch_offset + 4] = min_zzzz;
+    output_scratch.segment_range_extent[scratch_offset] = extent_xxxx;
+    output_scratch.segment_range_extent[scratch_offset + 2] = extent_yyyy;
+    output_scratch.segment_range_extent[scratch_offset + 4] = extent_zzzz;
+}
+
+/// `remap_segment_range_data4`
+#[inline(always)]
+fn remap_segment_range_data4(
+    segment_scratch: &SegmentAnimatedScratch,
+    scratch_offset: usize,
+    range_reduction_masks: RangeReductionMasks,
+    xxxx: &mut Vector4f,
+    yyyy: &mut Vector4f,
+    zzzz: &mut Vector4f,
+) {
+    let one_v = Vector4f::splat(1.0);
+
+    let ignore_mask = range_reduction_masks.segment_mask();
+    let min_xxxx = ignore_mask.and_not(segment_scratch.segment_range_min[scratch_offset]);
+    let min_yyyy = ignore_mask.and_not(segment_scratch.segment_range_min[scratch_offset + 2]);
+    let min_zzzz = ignore_mask.and_not(segment_scratch.segment_range_min[scratch_offset + 4]);
+
+    let extent_xxxx = Vector4f::select(
+        ignore_mask,
+        one_v,
+        segment_scratch.segment_range_extent[scratch_offset],
+    );
+    let extent_yyyy = Vector4f::select(
+        ignore_mask,
+        one_v,
+        segment_scratch.segment_range_extent[scratch_offset + 2],
+    );
+    let extent_zzzz = Vector4f::select(
+        ignore_mask,
+        one_v,
+        segment_scratch.segment_range_extent[scratch_offset + 4],
+    );
+
+    *xxxx = xxxx.mul_add(extent_xxxx, min_xxxx);
+    *yyyy = yyyy.mul_add(extent_yyyy, min_yyyy);
+    *zzzz = zzzz.mul_add(extent_zzzz, min_zzzz);
+}
+
+/// `remap_clip_range_data4`
+///
+/// # Safety
+/// `clip_range_data` must be valid for reads of `num_to_unpack * 24 + 16` bytes.
+#[inline(always)]
+#[expect(clippy::too_many_arguments, reason = "mirrors the C++ signature")]
+unsafe fn remap_clip_range_data4(
+    clip_range_data: *const u8,
+    num_to_unpack: u32,
+    range_reduction_masks0: RangeReductionMasks,
+    range_reduction_masks1: RangeReductionMasks,
+    xxxx0: &mut Vector4f,
+    yyyy0: &mut Vector4f,
+    zzzz0: &mut Vector4f,
+    xxxx1: &mut Vector4f,
+    yyyy1: &mut Vector4f,
+    zzzz1: &mut Vector4f,
+) {
+    let load_size = num_to_unpack as usize * 4;
+
+    let clip_range_mask0 = range_reduction_masks0.clip_mask();
+    let clip_range_mask1 = range_reduction_masks1.clip_mask();
+
+    // SAFETY: the caller guarantees the reads are in bounds.
+    let (min_xxxx, min_yyyy, min_zzzz, extent_xxxx, extent_yyyy, extent_zzzz) = unsafe {
+        (
+            Vector4f::load(clip_range_data),
+            Vector4f::load(clip_range_data.add(load_size)),
+            Vector4f::load(clip_range_data.add(load_size * 2)),
+            Vector4f::load(clip_range_data.add(load_size * 3)),
+            Vector4f::load(clip_range_data.add(load_size * 4)),
+            Vector4f::load(clip_range_data.add(load_size * 5)),
+        )
+    };
+
+    // Mask out the clip ranges we ignore
+    let min_xxxx0 = clip_range_mask0.and_not(min_xxxx);
+    let min_yyyy0 = clip_range_mask0.and_not(min_yyyy);
+    let min_zzzz0 = clip_range_mask0.and_not(min_zzzz);
+
+    let min_xxxx1 = clip_range_mask1.and_not(min_xxxx);
+    let min_yyyy1 = clip_range_mask1.and_not(min_yyyy);
+    let min_zzzz1 = clip_range_mask1.and_not(min_zzzz);
+
+    let one_v = Vector4f::splat(1.0);
+
+    let extent_xxxx0 = Vector4f::select(clip_range_mask0, one_v, extent_xxxx);
+    let extent_yyyy0 = Vector4f::select(clip_range_mask0, one_v, extent_yyyy);
+    let extent_zzzz0 = Vector4f::select(clip_range_mask0, one_v, extent_zzzz);
+
+    let extent_xxxx1 = Vector4f::select(clip_range_mask1, one_v, extent_xxxx);
+    let extent_yyyy1 = Vector4f::select(clip_range_mask1, one_v, extent_yyyy);
+    let extent_zzzz1 = Vector4f::select(clip_range_mask1, one_v, extent_zzzz);
+
+    *xxxx0 = xxxx0.mul_add(extent_xxxx0, min_xxxx0);
+    *yyyy0 = yyyy0.mul_add(extent_yyyy0, min_yyyy0);
+    *zzzz0 = zzzz0.mul_add(extent_zzzz0, min_zzzz0);
+
+    *xxxx1 = xxxx1.mul_add(extent_xxxx1, min_xxxx1);
+    *yyyy1 = yyyy1.mul_add(extent_yyyy1, min_yyyy1);
+    *zzzz1 = zzzz1.mul_add(extent_zzzz1, min_zzzz1);
+}
+
+/// The sample of a rotation sub-track with a constant bit rate: 16 bits per component stored in the
+/// segment range data.
+///
+/// # Safety
+/// `shifted_segment_range_data` must be valid for reads of 21 bytes.
+#[inline(always)]
+unsafe fn unpack_constant_bit_rate_rotation(shifted_segment_range_data: *const u8) -> Vector4f {
+    // SAFETY: the caller guarantees 21 readable bytes.
+    unsafe {
+        let read = |offset: usize| u32::from(*shifted_segment_range_data.add(offset));
+        let x = (read(0) << 8) | read(4);
+        let y = (read(8) << 8) | read(12);
+        let z = (read(16) << 8) | read(20);
+        Vector4f::new(x as f32, y as f32, z as f32, 0.0).mul_scalar(INV_U16_MAX)
+    }
+}
+
+/// `unpack_animated_quat`: unpacks up to 4 rotations of one segment, without range reduction.
+///
+/// # Safety
+/// The sampling context must point into the clip and the clip must hold the samples.
+#[inline(always)]
+unsafe fn unpack_animated_quat<S: DecompressionSettings>(
+    context: &PersistentContext,
+    output_scratch: &mut [Vector4f; 4],
+    num_to_unpack: u32,
+    segment_sampling_context: &mut SegmentSamplingContext,
+) -> RangeReductionMasks {
+    let rotation_format = get_rotation_format::<S>(context.rotation_format);
+    let num_raw_bit_rate_bits = num_raw_bit_rate_bits(get_version::<S>(context.version));
+    let is_variable = is_rotation_format_variable_supported::<S>(rotation_format);
+
+    let mut segment_range_ignore_mask = 0_u32;
+    let mut clip_range_ignore_mask = 0_u32;
+
+    let format_per_track_data = segment_sampling_context.format_per_track_data;
+    let segment_range_data = segment_sampling_context.segment_range_data;
+    let animated_track_data = segment_sampling_context.animated_track_data;
+    let mut animated_track_data_bit_offset =
+        segment_sampling_context.animated_track_data_bit_offset;
+
+    // SAFETY: the caller guarantees the data is in bounds.
+    unsafe {
+        for unpack_index in 0..num_to_unpack {
+            let rotation_as_vec;
+            if is_variable {
+                let num_bits_at_bit_rate =
+                    u32::from(*format_per_track_data.add(unpack_index as usize)) & 0x1F;
+
+                let sample_segment_range_ignore_mask;
+                let sample_clip_range_ignore_mask;
+                if num_bits_at_bit_rate == 0 {
+                    // Constant bit rate
+                    rotation_as_vec = unpack_constant_bit_rate_rotation(
+                        segment_range_data.add(unpack_index as usize),
+                    );
+                    sample_segment_range_ignore_mask = 0xFF; // Ignore segment range
+                    sample_clip_range_ignore_mask = 0x00;
+                } else if num_bits_at_bit_rate == num_raw_bit_rate_bits {
+                    // Raw bit rate
+                    rotation_as_vec = unpack_vector3_96_unsafe(
+                        animated_track_data,
+                        animated_track_data_bit_offset,
+                    );
+                    animated_track_data_bit_offset += 96;
+                    sample_segment_range_ignore_mask = 0xFF; // Ignore segment range
+                    sample_clip_range_ignore_mask = 0xFF; // Ignore clip range
+                } else {
+                    rotation_as_vec = unpack_vector3_uxx_unsafe(
+                        num_bits_at_bit_rate,
+                        animated_track_data,
+                        animated_track_data_bit_offset,
+                    );
+                    animated_track_data_bit_offset += num_bits_at_bit_rate * 3;
+                    sample_segment_range_ignore_mask = 0x00;
+                    sample_clip_range_ignore_mask = 0x00;
+                }
+
+                segment_range_ignore_mask |= sample_segment_range_ignore_mask << (unpack_index * 8);
+                clip_range_ignore_mask |= sample_clip_range_ignore_mask << (unpack_index * 8);
+            } else if is_rotation_format_full_supported::<S>(rotation_format) {
+                rotation_as_vec =
+                    unpack_vector4_128_unsafe(animated_track_data, animated_track_data_bit_offset);
+                animated_track_data_bit_offset += 128;
+            } else {
+                // quatf_drop_w_full or quatf_drop_largest_full
+                rotation_as_vec =
+                    unpack_vector3_96_unsafe(animated_track_data, animated_track_data_bit_offset);
+                animated_track_data_bit_offset += 96;
+            }
+
+            *output_scratch.as_mut_ptr().add(unpack_index as usize) = rotation_as_vec;
+        }
+    }
+
+    // Prefetch the next cache line even if we don't have any data left
+    // By the time we unpack again, it will have arrived in the CPU cache
+    // If our format is full precision, we have at most 4 samples per cache line
+    // If our format is drop W, we have at most 5.33 samples per cache line
+
+    // If our pointer was already aligned to a cache line before we unpacked our 4 values,
+    // it now points to the first byte of the next cache line. Any offset between 0-63 will fetch it.
+    // If our pointer had some offset into a cache line, we might have spanned 2 cache lines.
+    // If this happens, we probably already read some data from the next cache line in which
+    // case we don't need to prefetch it and we can go to the next one. Any offset after the end
+    // of this cache line will fetch it. For safety, we prefetch 63 bytes ahead.
+    // Prefetch 4 samples ahead in all levels of the CPU cache
+
+    if is_variable {
+        segment_sampling_context.format_per_track_data = format_per_track_data.wrapping_add(4);
+    }
+
+    segment_sampling_context.animated_track_data_bit_offset = animated_track_data_bit_offset;
+
+    if is_variable {
+        segment_sampling_context.segment_range_data = segment_range_data.wrapping_add(6 * 4);
+        RangeReductionMasks::new(segment_range_ignore_mask, clip_range_ignore_mask)
+    } else {
+        RangeReductionMasks::zero()
+    }
+}
+
+/// `unpack_single_animated_quat`: one rotation of a group, without the cache.
+///
+/// # Safety
+/// The sampling contexts must point into the clip and the clip must hold the samples.
+#[inline(always)]
+unsafe fn unpack_single_animated_quat<S: DecompressionSettings>(
+    context: &PersistentContext,
+    unpack_index: u32,
+    group_size: u32,
+    clip_range_data: *const u8,
+    segment_sampling_context: &SegmentSamplingContext,
+) -> Vector4f {
+    let rotation_format = get_rotation_format::<S>(context.rotation_format);
+    let num_raw_bit_rate_bits = num_raw_bit_rate_bits(get_version::<S>(context.version));
+
+    let mut segment_range_ignore_mask = 0_u32;
+    let mut clip_range_ignore_mask = 0_u32;
+
+    let format_per_track_data = segment_sampling_context.format_per_track_data;
+    let mut segment_range_data = segment_sampling_context.segment_range_data;
+    let animated_track_data = segment_sampling_context.animated_track_data;
+    let mut animated_track_data_bit_offset =
+        segment_sampling_context.animated_track_data_bit_offset;
+
+    // SAFETY: the caller guarantees the data is in bounds.
+    unsafe {
+        let mut rotation_as_vec;
+        if is_rotation_format_variable_supported::<S>(rotation_format) {
+            // Skip the samples before ours in the group
+            let mut skip_size = 0;
+            for skip_index in 0..unpack_index.min(3) {
+                let num_bits_at_bit_rate =
+                    u32::from(*format_per_track_data.add(skip_index as usize)) & 0x1F;
+                skip_size += if num_bits_at_bit_rate == num_raw_bit_rate_bits {
+                    32
+                } else {
+                    num_bits_at_bit_rate
+                };
+            }
+
+            // Skip prior samples
+            animated_track_data_bit_offset += skip_size * 3;
+
+            let num_bits_at_bit_rate =
+                u32::from(*format_per_track_data.add(unpack_index as usize)) & 0x1F;
+
+            if num_bits_at_bit_rate == 0 {
+                // Constant bit rate
+                rotation_as_vec = unpack_constant_bit_rate_rotation(
+                    segment_range_data.add(unpack_index as usize),
+                );
+                segment_range_ignore_mask = 0xFF; // Ignore segment range
+                clip_range_ignore_mask = 0x00;
+            } else if num_bits_at_bit_rate == num_raw_bit_rate_bits {
+                // Raw bit rate
+                rotation_as_vec =
+                    unpack_vector3_96_unsafe(animated_track_data, animated_track_data_bit_offset);
+                segment_range_ignore_mask = 0xFF; // Ignore segment range
+                clip_range_ignore_mask = 0xFF; // Ignore clip range
+            } else {
+                rotation_as_vec = unpack_vector3_uxx_unsafe(
+                    num_bits_at_bit_rate,
+                    animated_track_data,
+                    animated_track_data_bit_offset,
+                );
+            }
+        } else if is_rotation_format_full_supported::<S>(rotation_format) {
+            animated_track_data_bit_offset += unpack_index * 128;
+            rotation_as_vec =
+                unpack_vector4_128_unsafe(animated_track_data, animated_track_data_bit_offset);
+        } else {
+            // quatf_drop_w_full or quatf_drop_largest_full
+            animated_track_data_bit_offset += unpack_index * 96;
+            rotation_as_vec =
+                unpack_vector3_96_unsafe(animated_track_data, animated_track_data_bit_offset);
+        }
+
+        // Remap within our ranges
+        if is_rotation_format_variable_supported::<S>(rotation_format) {
+            if context.has_segments && segment_range_ignore_mask == 0 {
+                segment_range_data = segment_range_data.add(unpack_index as usize); // Offset to our sample
+                let read = |offset: usize| f32::from(*segment_range_data.add(offset));
+                let segment_range_min =
+                    Vector4f::new(read(0), read(4), read(8), 0.0).mul_scalar(INV_U8_MAX);
+                let segment_range_extent =
+                    Vector4f::new(read(12), read(16), read(20), 0.0).mul_scalar(INV_U8_MAX);
+                rotation_as_vec = rotation_as_vec.mul_add(segment_range_extent, segment_range_min);
+            }
+
+            if clip_range_ignore_mask == 0 {
+                let clip_range = clip_range_data.cast::<f32>().add(unpack_index as usize); // Offset to our sample
+                let group_size = group_size as usize;
+                let read = |offset: usize| clip_range.add(offset).read_unaligned();
+                let clip_range_min =
+                    Vector4f::new(read(0), read(group_size), read(group_size * 2), 0.0);
+                let clip_range_extent = Vector4f::new(
+                    read(group_size * 3),
+                    read(group_size * 4),
+                    read(group_size * 5),
+                    0.0,
+                );
+                rotation_as_vec = rotation_as_vec.mul_add(clip_range_extent, clip_range_min);
+            }
+        }
+
+        rotation_as_vec
+    }
+}
+
+/// `unpack_grouped_animated_vector3`
+///
+/// # Safety
+/// The sampling contexts must point into the clip and the clip must hold the samples.
+#[inline(always)]
+unsafe fn unpack_grouped_animated_vector3<A: VectorAdapter>(
+    context: &PersistentContext,
+    output_scratch: &mut [Vector4f; 4],
+    num_to_unpack: u32,
+    clip_range_data: *const u8,
+    segment_sampling_context: &mut SegmentSamplingContext,
+) {
+    let format = get_vector_format::<A>(if A::IS_SCALE {
+        context.scale_format
+    } else {
+        context.translation_format
+    });
+
+    let mut format_per_track_data = segment_sampling_context.format_per_track_data;
+    let mut segment_range_data = segment_sampling_context.segment_range_data;
+    let animated_track_data = segment_sampling_context.animated_track_data;
+    let mut animated_track_data_bit_offset =
+        segment_sampling_context.animated_track_data_bit_offset;
+    let mut clip_range_data = clip_range_data;
+
+    // SAFETY: the caller guarantees the data is in bounds.
+    unsafe {
+        for unpack_index in 0..num_to_unpack as usize {
+            let mut sample;
+            if is_vector_format_variable_supported::<A>(format) {
+                let mut num_bits_at_bit_rate = u32::from(*format_per_track_data);
+                format_per_track_data = format_per_track_data.add(1);
+
+                if num_bits_at_bit_rate == 0 {
+                    // Constant bit rate
+                    sample = unpack_vector3_u48_unsafe(segment_range_data);
+                } else {
+                    num_bits_at_bit_rate = if num_bits_at_bit_rate >= 31 {
+                        32
+                    } else {
+                        num_bits_at_bit_rate
+                    };
+                    sample = unpack_vector3_mixed_unsafe(
+                        num_bits_at_bit_rate,
+                        animated_track_data,
+                        animated_track_data_bit_offset,
+                    );
+                    animated_track_data_bit_offset += num_bits_at_bit_rate * 3;
+                }
+
+                if context.has_segments {
+                    // Constant samples and raw samples skip the segment range
+                    if num_bits_at_bit_rate & 0x1F != 0 {
+                        let segment_range_min = unpack_vector3_u24_unsafe(segment_range_data);
+                        let segment_range_extent =
+                            unpack_vector3_u24_unsafe(segment_range_data.add(3));
+                        sample = sample.mul_add(segment_range_extent, segment_range_min);
+                    }
+                    segment_range_data = segment_range_data.add(6);
+                }
+
+                // Raw samples skip the clip range
+                if num_bits_at_bit_rate & 0x20 == 0 {
+                    let clip_range_min = Vector4f::load(clip_range_data);
+                    let clip_range_extent = Vector4f::load(clip_range_data.add(12));
+                    sample = sample.mul_add(clip_range_extent, clip_range_min);
+                }
+
+                clip_range_data = clip_range_data.add(24);
+            } else if A::is_vector_format_supported(crate::core::types::VectorFormat::Vector3fFull)
+            {
+                sample =
+                    unpack_vector3_96_unsafe(animated_track_data, animated_track_data_bit_offset);
+                animated_track_data_bit_offset += 96;
+            } else {
+                sample = Vector4f::zero();
+            }
+
+            *output_scratch.as_mut_ptr().add(unpack_index) = sample;
+        }
+    }
+
+    segment_sampling_context.format_per_track_data = format_per_track_data;
+    segment_sampling_context.segment_range_data = segment_range_data;
+    segment_sampling_context.animated_track_data_bit_offset = animated_track_data_bit_offset;
+
+    prefetch(format_per_track_data.wrapping_add(60));
+    prefetch(animated_track_data.wrapping_add((animated_track_data_bit_offset / 8) as usize + 63));
+    prefetch(segment_range_data.wrapping_add(48));
+}
+
+/// `unpack_single_animated_vector3`
+///
+/// # Safety
+/// The sampling contexts must point into the clip and the clip must hold the samples.
+#[inline(always)]
+unsafe fn unpack_single_animated_vector3<A: VectorAdapter>(
+    context: &PersistentContext,
+    unpack_index: u32,
+    clip_range_data: *const u8,
+    segment_sampling_context: &SegmentSamplingContext,
+) -> Vector4f {
+    let format = get_vector_format::<A>(if A::IS_SCALE {
+        context.scale_format
+    } else {
+        context.translation_format
+    });
+    let num_raw_bit_rate_bits = num_raw_bit_rate_bits(get_version::<A::Settings>(context.version));
+
+    let format_per_track_data = segment_sampling_context.format_per_track_data;
+    let mut segment_range_data = segment_sampling_context.segment_range_data;
+    let animated_track_data = segment_sampling_context.animated_track_data;
+    let mut animated_track_data_bit_offset =
+        segment_sampling_context.animated_track_data_bit_offset;
+    let mut clip_range_data = clip_range_data;
+
+    // SAFETY: the caller guarantees the data is in bounds.
+    unsafe {
+        let range_ignore_flags;
+        let mut sample;
+        if is_vector_format_variable_supported::<A>(format) {
+            // Skip the samples before ours in the group
+            let mut skip_size = 0;
+            for skip_index in 0..unpack_index.min(3) {
+                let num_bits_at_bit_rate =
+                    u32::from(*format_per_track_data.add(skip_index as usize));
+                skip_size += if num_bits_at_bit_rate == num_raw_bit_rate_bits {
+                    32
+                } else {
+                    num_bits_at_bit_rate
+                };
+            }
+
+            // Skip prior samples
+            animated_track_data_bit_offset += skip_size * 3;
+            segment_range_data = segment_range_data.add(6 * unpack_index as usize);
+            clip_range_data = clip_range_data.add(24 * unpack_index as usize);
+
+            let num_bits_at_bit_rate = u32::from(*format_per_track_data.add(unpack_index as usize));
+
+            if num_bits_at_bit_rate == 0 {
+                // Constant bit rate
+                sample = unpack_vector3_u48_unsafe(segment_range_data);
+                range_ignore_flags = 0x01; // Skip segment only
+            } else if num_bits_at_bit_rate == num_raw_bit_rate_bits {
+                // Raw bit rate
+                sample =
+                    unpack_vector3_96_unsafe(animated_track_data, animated_track_data_bit_offset);
+                range_ignore_flags = 0x03; // Skip clip and segment
+            } else {
+                sample = unpack_vector3_uxx_unsafe(
+                    num_bits_at_bit_rate,
+                    animated_track_data,
+                    animated_track_data_bit_offset,
+                );
+                range_ignore_flags = 0x00; // Don't skip range reduction
+            }
+        } else {
+            // vector3f_full
+            animated_track_data_bit_offset += unpack_index * 96;
+            sample = unpack_vector3_96_unsafe(animated_track_data, animated_track_data_bit_offset);
+            range_ignore_flags = 0x03; // Skip clip and segment
+        }
+
+        // Remap within our ranges
+        if is_vector_format_variable_supported::<A>(format) {
+            if context.has_segments && range_ignore_flags & 0x01 == 0 {
+                let segment_range_min = unpack_vector3_u24_unsafe(segment_range_data);
+                let segment_range_extent = unpack_vector3_u24_unsafe(segment_range_data.add(3));
+                sample = sample.mul_add(segment_range_extent, segment_range_min);
+            }
+
+            if range_ignore_flags & 0x02 == 0 {
+                let clip_range_min = Vector4f::load(clip_range_data);
+                let clip_range_extent = Vector4f::load(clip_range_data.add(12));
+                sample = sample.mul_add(clip_range_extent, clip_range_min);
+            }
+        }
+
+        sample
+    }
+}
+
+/// `unpack_uniform_scale_sample`: returns the sample and the number of animated bits it uses.
+///
+/// # Safety
+/// The pointers must hold the sample data.
+#[inline(always)]
+unsafe fn unpack_uniform_scale_sample(
+    mut num_bits_at_bit_rate: u32,
+    has_segments: bool,
+    is_variable: bool,
+    segment_range_data: *const u8,
+    animated_track_data: *const u8,
+    animated_track_data_bit_offset: u32,
+    clip_range_data: *const u8,
+) -> (Vector4f, u32) {
+    // SAFETY: the caller guarantees the data is in bounds.
+    unsafe {
+        if !is_variable {
+            return (
+                Vector4f::splat(unpack_scalarf_32_unsafe(
+                    animated_track_data,
+                    animated_track_data_bit_offset,
+                )),
+                32,
+            );
+        }
+
+        let mut sample;
+        let num_animated_bits;
+        if num_bits_at_bit_rate == 0 {
+            let sample_u16 = segment_range_data.cast::<u16>().read_unaligned();
+            sample = Vector4f::splat(f32::from(sample_u16)).mul_scalar(INV_U16_MAX);
+            num_animated_bits = 0;
+        } else {
+            num_bits_at_bit_rate = if num_bits_at_bit_rate >= 31 {
+                32
+            } else {
+                num_bits_at_bit_rate
+            };
+            sample = if num_bits_at_bit_rate == 32 {
+                Vector4f::splat(unpack_scalarf_32_unsafe(
+                    animated_track_data,
+                    animated_track_data_bit_offset,
+                ))
+            } else {
+                Vector4f::splat(unpack_scalarf_uxx_unsafe(
+                    num_bits_at_bit_rate,
+                    animated_track_data,
+                    animated_track_data_bit_offset,
+                ))
+            };
+            num_animated_bits = num_bits_at_bit_rate;
+        }
+
+        if has_segments && num_bits_at_bit_rate & 0x1F != 0 {
+            let segment_range_min =
+                Vector4f::splat(f32::from(*segment_range_data)).mul_scalar(INV_U8_MAX);
+            let segment_range_extent =
+                Vector4f::splat(f32::from(*segment_range_data.add(1))).mul_scalar(INV_U8_MAX);
+            sample = sample.mul_add(segment_range_extent, segment_range_min);
+        }
+
+        if num_bits_at_bit_rate & 0x20 == 0 {
+            let clip_range_min = Vector4f::broadcast(clip_range_data);
+            let clip_range_extent = Vector4f::broadcast(clip_range_data.add(4));
+            sample = sample.mul_add(clip_range_extent, clip_range_min);
+        }
+
+        (sample, num_animated_bits)
+    }
+}
+
+/// `unpack_grouped_animated_uniform_scale`
+///
+/// # Safety
+/// The sampling contexts must point into the clip and the clip must hold the samples.
+#[inline(always)]
+unsafe fn unpack_grouped_animated_uniform_scale<A: VectorAdapter>(
+    context: &PersistentContext,
+    output_scratch: &mut [Vector4f; 4],
+    num_to_unpack: u32,
+    clip_range_data: *const u8,
+    segment_sampling_context: &mut SegmentSamplingContext,
+) {
+    let format = get_vector_format::<A>(context.scale_format);
+    let is_variable = is_vector_format_variable_supported::<A>(format);
+    let has_segments = context.has_segments;
+
+    let mut format_per_track_data = segment_sampling_context.format_per_track_data;
+    let mut segment_range_data = segment_sampling_context.segment_range_data;
+    let animated_track_data = segment_sampling_context.animated_track_data;
+    let mut animated_track_data_bit_offset =
+        segment_sampling_context.animated_track_data_bit_offset;
+    let mut clip_range_data = clip_range_data;
+
+    // SAFETY: the caller guarantees the data is in bounds.
+    unsafe {
+        for unpack_index in 0..num_to_unpack as usize {
+            let mut num_bits_at_bit_rate = 32;
+            if is_variable {
+                num_bits_at_bit_rate = u32::from(*format_per_track_data);
+                format_per_track_data = format_per_track_data.add(1);
+            }
+
+            let (sample, num_animated_bits) = unpack_uniform_scale_sample(
+                num_bits_at_bit_rate,
+                has_segments,
+                is_variable,
+                segment_range_data,
+                animated_track_data,
+                animated_track_data_bit_offset,
+                clip_range_data,
+            );
+            animated_track_data_bit_offset += num_animated_bits;
+
+            if is_variable {
+                if has_segments {
+                    segment_range_data =
+                        segment_range_data.add(UNIFORM_SCALE_SEGMENT_RANGE_DATA_SIZE);
+                }
+                clip_range_data = clip_range_data.add(UNIFORM_SCALE_CLIP_RANGE_DATA_SIZE);
+            }
+
+            *output_scratch.as_mut_ptr().add(unpack_index) = sample;
+        }
+    }
+
+    segment_sampling_context.format_per_track_data = format_per_track_data;
+    segment_sampling_context.segment_range_data = segment_range_data;
+    segment_sampling_context.animated_track_data_bit_offset = animated_track_data_bit_offset;
+
+    prefetch(format_per_track_data.wrapping_add(60));
+    prefetch(animated_track_data.wrapping_add((animated_track_data_bit_offset / 8) as usize + 63));
+    prefetch(segment_range_data.wrapping_add(48));
+}
+
+/// `unpack_single_animated_uniform_scale`
+///
+/// # Safety
+/// The sampling contexts must point into the clip and the clip must hold the samples.
+#[inline(always)]
+unsafe fn unpack_single_animated_uniform_scale<A: VectorAdapter>(
+    context: &PersistentContext,
+    unpack_index: u32,
+    clip_range_data: *const u8,
+    segment_sampling_context: &SegmentSamplingContext,
+) -> Vector4f {
+    let format = get_vector_format::<A>(context.scale_format);
+    let is_variable = is_vector_format_variable_supported::<A>(format);
+    let has_segments = context.has_segments;
+
+    let format_per_track_data = segment_sampling_context.format_per_track_data;
+    let mut segment_range_data = segment_sampling_context.segment_range_data;
+    let animated_track_data = segment_sampling_context.animated_track_data;
+    let mut animated_track_data_bit_offset =
+        segment_sampling_context.animated_track_data_bit_offset;
+    let mut clip_range_data = clip_range_data;
+
+    // SAFETY: the caller guarantees the data is in bounds.
+    unsafe {
+        let mut num_bits_at_bit_rate = 32;
+        if is_variable {
+            for skip_index in 0..unpack_index as usize {
+                let num_bits = u32::from(*format_per_track_data.add(skip_index));
+                animated_track_data_bit_offset += if num_bits >= 31 { 32 } else { num_bits };
+            }
+
+            if has_segments {
+                segment_range_data = segment_range_data
+                    .add(UNIFORM_SCALE_SEGMENT_RANGE_DATA_SIZE * unpack_index as usize);
+            }
+            clip_range_data =
+                clip_range_data.add(UNIFORM_SCALE_CLIP_RANGE_DATA_SIZE * unpack_index as usize);
+
+            num_bits_at_bit_rate = u32::from(*format_per_track_data.add(unpack_index as usize));
+        } else {
+            animated_track_data_bit_offset += unpack_index * 32;
+        }
+
+        unpack_uniform_scale_sample(
+            num_bits_at_bit_rate,
+            has_segments,
+            is_variable,
+            segment_range_data,
+            animated_track_data,
+            animated_track_data_bit_offset,
+            clip_range_data,
+        )
+        .0
+    }
+}
+
+/// `count_animated_group_bit_size`: the number of bits per component of the groups to skip in both
+/// segments.
+///
+/// # Safety
+/// Both pointers must hold `num_groups_to_skip * 4` bytes.
+#[inline(always)]
+unsafe fn count_animated_group_bit_size(
+    num_raw_bit_rate_bits: u32,
+    format_per_track_data0: *const u8,
+    format_per_track_data1: *const u8,
+    num_groups_to_skip: u32,
+) -> (u32, u32) {
+    let mut group_bit_size_per_component0 = 0;
+    let mut group_bit_size_per_component1 = 0;
+    // SAFETY: the caller guarantees the reads are in bounds.
+    unsafe {
+        for index in 0..(num_groups_to_skip * 4) as usize {
+            let num_bits_at_bit_rate0 = u32::from(*format_per_track_data0.add(index)) & 0x1F;
+            let num_bits_at_bit_rate1 = u32::from(*format_per_track_data1.add(index)) & 0x1F;
+            group_bit_size_per_component0 += if num_bits_at_bit_rate0 == num_raw_bit_rate_bits {
+                32
+            } else {
+                num_bits_at_bit_rate0
+            };
+            group_bit_size_per_component1 += if num_bits_at_bit_rate1 == num_raw_bit_rate_bits {
+                32
+            } else {
+                num_bits_at_bit_rate1
+            };
+        }
+    }
+    (group_bit_size_per_component0, group_bit_size_per_component1)
+}
+
+/// `animated_track_cache_v0`
+pub(crate) struct AnimatedTrackCache {
+    rotations: TrackCache,
+    translations: TrackCache,
+    scales: TrackCache,
+
+    clip_range_data_rotations: *const u8,
+    clip_range_data_translations: *const u8,
+    clip_range_data_scales: *const u8,
+
+    pub segment_sampling_context_rotations: [SegmentSamplingContext; 2],
+    segment_sampling_context_translations: [SegmentSamplingContext; 2],
+    segment_sampling_context_scales: [SegmentSamplingContext; 2],
+}
+
+impl AnimatedTrackCache {
+    /// `initialize`
+    #[inline(always)]
+    pub fn new<S: DecompressionSettings>(context: &PersistentContext) -> Self {
+        let transform_header_ptr = context.transform_header();
+        let segment0 = context.segment_headers[0];
+        let segment1 = context.segment_headers[1];
+        // SAFETY: the context was seeked, its segment headers point into the clip.
+        let (rotation_bit_size0, rotation_bit_size1, translation_bit_size0, translation_bit_size1) = unsafe {
+            (
+                super::context::read_u32(segment0, segment_header::ANIMATED_ROTATION_BIT_SIZE),
+                super::context::read_u32(segment1, segment_header::ANIMATED_ROTATION_BIT_SIZE),
+                super::context::read_u32(segment0, segment_header::ANIMATED_TRANSLATION_BIT_SIZE),
+                super::context::read_u32(segment1, segment_header::ANIMATED_TRANSLATION_BIT_SIZE),
+            )
+        };
+
+        let num_animated_rotation_sub_tracks =
+            context.transform_header_u32(transform_header::NUM_ANIMATED_ROTATION_SUB_TRACKS);
+        let num_animated_translation_sub_tracks =
+            context.transform_header_u32(transform_header::NUM_ANIMATED_TRANSLATION_SUB_TRACKS);
+        let num_animated_scale_sub_tracks =
+            context.transform_header_u32(transform_header::NUM_ANIMATED_SCALE_SUB_TRACKS);
+
+        let animated_track_data0 = context.animated_track_data[0];
+        let animated_track_data1 = context.animated_track_data[1];
+
+        let clip_range_data_rotations = transform_header_ptr.wrapping_add(
+            context.transform_header_u32(transform_header::CLIP_RANGE_DATA_OFFSET) as usize,
+        );
+
+        let format_per_track_data_rotations0 = context.format_per_track_data[0];
+        let segment_range_data_rotations0 = context.segment_range_data[0];
+        let animated_track_data_bit_offset_rotations0 = context.key_frame_bit_offsets[0];
+
+        let format_per_track_data_rotations1 = context.format_per_track_data[1];
+        let segment_range_data_rotations1 = context.segment_range_data[1];
+        let animated_track_data_bit_offset_rotations1 = context.key_frame_bit_offsets[1];
+
+        let segment_sampling_context_rotations = [
+            SegmentSamplingContext {
+                format_per_track_data: format_per_track_data_rotations0,
+                segment_range_data: segment_range_data_rotations0,
+                animated_track_data: animated_track_data0,
+                animated_track_data_bit_offset: animated_track_data_bit_offset_rotations0,
+            },
+            SegmentSamplingContext {
+                format_per_track_data: format_per_track_data_rotations1,
+                segment_range_data: segment_range_data_rotations1,
+                animated_track_data: animated_track_data1,
+                animated_track_data_bit_offset: animated_track_data_bit_offset_rotations1,
+            },
+        ];
+
+        let rotation_format = get_rotation_format::<S>(context.rotation_format);
+        let are_rotations_variable = is_rotation_format_variable_supported::<S>(rotation_format);
+
+        let num_animated_rotation_sub_tracks_padded =
+            num_animated_rotation_sub_tracks.next_multiple_of(4) as usize;
+
+        // Rotation metadata is padded to 4 sub-tracks (16 bytes)
+        let rotation_clip_range_data_size = if are_rotations_variable { 24 } else { 0 };
+        let clip_range_data_translations = clip_range_data_rotations.wrapping_add(
+            num_animated_rotation_sub_tracks as usize * rotation_clip_range_data_size,
+        );
+
+        let rotation_per_track_metadata_size = usize::from(are_rotations_variable);
+        let format_per_track_data_translations0 = format_per_track_data_rotations0.wrapping_add(
+            num_animated_rotation_sub_tracks_padded * rotation_per_track_metadata_size,
+        );
+        let format_per_track_data_translations1 = format_per_track_data_rotations1.wrapping_add(
+            num_animated_rotation_sub_tracks_padded * rotation_per_track_metadata_size,
+        );
+
+        let rotation_segment_range_data_size = if are_rotations_variable { 6 } else { 0 };
+        let segment_range_data_translations0 = segment_range_data_rotations0.wrapping_add(
+            num_animated_rotation_sub_tracks_padded * rotation_segment_range_data_size,
+        );
+        let segment_range_data_translations1 = segment_range_data_rotations1.wrapping_add(
+            num_animated_rotation_sub_tracks_padded * rotation_segment_range_data_size,
+        );
+
+        let animated_track_data_bit_offset_translations0 =
+            animated_track_data_bit_offset_rotations0.wrapping_add(rotation_bit_size0);
+        let animated_track_data_bit_offset_translations1 =
+            animated_track_data_bit_offset_rotations1.wrapping_add(rotation_bit_size1);
+
+        let segment_sampling_context_translations = [
+            SegmentSamplingContext {
+                format_per_track_data: format_per_track_data_translations0,
+                segment_range_data: segment_range_data_translations0,
+                animated_track_data: animated_track_data0,
+                animated_track_data_bit_offset: animated_track_data_bit_offset_translations0,
+            },
+            SegmentSamplingContext {
+                format_per_track_data: format_per_track_data_translations1,
+                segment_range_data: segment_range_data_translations1,
+                animated_track_data: animated_track_data1,
+                animated_track_data_bit_offset: animated_track_data_bit_offset_translations1,
+            },
+        ];
+
+        let mut clip_range_data_scales = core::ptr::null();
+        let mut segment_sampling_context_scales = [SegmentSamplingContext::null(); 2];
+        if context.has_scale {
+            let translation_format =
+                get_vector_format::<TranslationAdapter<S>>(context.translation_format);
+            let are_translations_variable =
+                is_vector_format_variable_supported::<TranslationAdapter<S>>(translation_format);
+
+            let translation_clip_range_data_size = if are_translations_variable { 24 } else { 0 };
+            clip_range_data_scales = clip_range_data_translations.wrapping_add(
+                num_animated_translation_sub_tracks as usize * translation_clip_range_data_size,
+            );
+
+            let translation_per_track_metadata_size = usize::from(are_translations_variable);
+            let translation_segment_range_data_size = if are_translations_variable { 6 } else { 0 };
+            let num_translations = num_animated_translation_sub_tracks as usize;
+
+            segment_sampling_context_scales = [
+                SegmentSamplingContext {
+                    format_per_track_data: format_per_track_data_translations0
+                        .wrapping_add(num_translations * translation_per_track_metadata_size),
+                    segment_range_data: segment_range_data_translations0
+                        .wrapping_add(num_translations * translation_segment_range_data_size),
+                    animated_track_data: animated_track_data0,
+                    animated_track_data_bit_offset: animated_track_data_bit_offset_translations0
+                        .wrapping_add(translation_bit_size0),
+                },
+                SegmentSamplingContext {
+                    format_per_track_data: format_per_track_data_translations1
+                        .wrapping_add(num_translations * translation_per_track_metadata_size),
+                    segment_range_data: segment_range_data_translations1
+                        .wrapping_add(num_translations * translation_segment_range_data_size),
+                    animated_track_data: animated_track_data1,
+                    animated_track_data_bit_offset: animated_track_data_bit_offset_translations1
+                        .wrapping_add(translation_bit_size1),
+                },
+            ];
+        }
+
+        Self {
+            rotations: TrackCache::new(num_animated_rotation_sub_tracks),
+            translations: TrackCache::new(num_animated_translation_sub_tracks),
+            scales: TrackCache::new(num_animated_scale_sub_tracks),
+            clip_range_data_rotations,
+            clip_range_data_translations,
+            clip_range_data_scales,
+            segment_sampling_context_rotations,
+            segment_sampling_context_translations,
+            segment_sampling_context_scales,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn clip_range_data_rotations(&self) -> *const u8 {
+        self.clip_range_data_rotations
+    }
+
+    #[inline(always)]
+    pub const fn should_unpack_rotation_group(&self) -> bool {
+        self.rotations.num_left_to_unpack != 0 && self.rotations.num_cached() < 4
+    }
+
+    /// `unpack_rotation_group`
+    #[inline(always)]
+    pub fn unpack_rotation_group<S: DecompressionSettings>(&mut self, context: &PersistentContext) {
+        let num_left_to_unpack = self.rotations.num_left_to_unpack;
+        let num_to_unpack = num_left_to_unpack.min(4);
+        self.rotations.num_left_to_unpack = num_left_to_unpack - num_to_unpack;
+
+        // Write index will be either 0 or 4 here since we always unpack 4 at a time
+        let cache_write_index = self.rotations.cache_write_index % CACHE_SIZE;
+        self.rotations.cache_write_index += num_to_unpack;
+
+        let rotation_format = get_rotation_format::<S>(context.rotation_format);
+        let is_variable = is_rotation_format_variable_supported::<S>(rotation_format);
+
+        let interpolation_alpha = context.interpolation_alpha;
+        let should_interpolate =
+            should_interpolate_samples::<S>(rotation_format, interpolation_alpha);
+
+        let mut segment_scratch = MaybeUninit::<SegmentAnimatedScratch>::uninit();
+        let segment_scratch_ptr = segment_scratch.as_mut_ptr();
+
+        let mut scratch0 = [Vector4f::zero(); 4];
+        let mut scratch1 = [Vector4f::zero(); 4];
+
+        // SAFETY: the sampling contexts point into the clip, which holds the groups we unpack. The
+        // segment scratch is fully written before it is read when the clip has segments.
+        unsafe {
+            if is_variable && context.has_segments {
+                unpack_segment_range_data(
+                    self.segment_sampling_context_rotations[0].segment_range_data,
+                    0,
+                    &mut *segment_scratch_ptr,
+                );
+
+                // We are interpolating between two segments (rare)
+                if !context.uses_single_segment {
+                    unpack_segment_range_data(
+                        self.segment_sampling_context_rotations[1].segment_range_data,
+                        1,
+                        &mut *segment_scratch_ptr,
+                    );
+                }
+
+                prefetch(
+                    self.segment_sampling_context_rotations[(cache_write_index % 2) as usize]
+                        .segment_range_data
+                        .wrapping_add(64),
+                );
+            }
+
+            let format_per_track_data_rotations0 =
+                self.segment_sampling_context_rotations[0].format_per_track_data;
+            let format_per_track_data_rotations1 =
+                self.segment_sampling_context_rotations[1].format_per_track_data;
+
+            let range_reduction_masks0 = unpack_animated_quat::<S>(
+                context,
+                &mut scratch0,
+                num_to_unpack,
+                &mut self.segment_sampling_context_rotations[0],
+            );
+            let range_reduction_masks1 = unpack_animated_quat::<S>(
+                context,
+                &mut scratch1,
+                num_to_unpack,
+                &mut self.segment_sampling_context_rotations[1],
+            );
+
+            let [
+                mut scratch0_xxxx,
+                mut scratch0_yyyy,
+                mut scratch0_zzzz,
+                mut scratch0_wwww,
+            ] = transpose_4x4(scratch0[0], scratch0[1], scratch0[2], scratch0[3]);
+            let [
+                mut scratch1_xxxx,
+                mut scratch1_yyyy,
+                mut scratch1_zzzz,
+                mut scratch1_wwww,
+            ] = transpose_4x4(scratch1[0], scratch1[1], scratch1[2], scratch1[3]);
+
+            let drops_x0: Mask4f;
+            let drops_y0: Mask4f;
+            let drops_z0: Mask4f;
+            let drops_x1: Mask4f;
+            let drops_y1: Mask4f;
+            let drops_z1: Mask4f;
+            let drops_other_than_w;
+            if is_rotation_format_drop_largest_variable_supported::<S>(rotation_format) {
+                let packed_metadata0 = format_per_track_data_rotations0
+                    .cast::<u32>()
+                    .read_unaligned();
+                let packed_metadata1 = format_per_track_data_rotations1
+                    .cast::<u32>()
+                    .read_unaligned();
+                drops_other_than_w = ((packed_metadata0 | packed_metadata1) & 0x6060_6060) != 0;
+
+                [drops_x0, drops_y0, drops_z0] =
+                    get_dropped_component_masks_x4(format_per_track_data_rotations0);
+                [drops_x1, drops_y1, drops_z1] =
+                    get_dropped_component_masks_x4(format_per_track_data_rotations1);
+            } else if is_rotation_format_drop_largest_full_supported::<S>(rotation_format) {
+                [drops_x0, drops_y0, drops_z0] =
+                    decode_dropped_component_from_floats_x4(&mut scratch0_xxxx, &mut scratch0_yyyy);
+                [drops_x1, drops_y1, drops_z1] =
+                    decode_dropped_component_from_floats_x4(&mut scratch1_xxxx, &mut scratch1_yyyy);
+                drops_other_than_w = true;
+            } else {
+                let none = Vector4f::zero();
+                [drops_x0, drops_y0, drops_z0, drops_x1, drops_y1, drops_z1] = [none; 6];
+                drops_other_than_w = false;
+            }
+
+            // If we have a variable bit rate, we perform range reduction, skip the data we used
+            if is_variable {
+                if context.has_segments {
+                    let segment_scratch_ref = &*segment_scratch_ptr;
+                    remap_segment_range_data4(
+                        segment_scratch_ref,
+                        0,
+                        range_reduction_masks0,
+                        &mut scratch0_xxxx,
+                        &mut scratch0_yyyy,
+                        &mut scratch0_zzzz,
+                    );
+                    remap_segment_range_data4(
+                        segment_scratch_ref,
+                        usize::from(!context.uses_single_segment),
+                        range_reduction_masks1,
+                        &mut scratch1_xxxx,
+                        &mut scratch1_yyyy,
+                        &mut scratch1_zzzz,
+                    );
+                }
+
+                let clip_range_data = self.clip_range_data_rotations;
+                remap_clip_range_data4(
+                    clip_range_data,
+                    num_to_unpack,
+                    range_reduction_masks0,
+                    range_reduction_masks1,
+                    &mut scratch0_xxxx,
+                    &mut scratch0_yyyy,
+                    &mut scratch0_zzzz,
+                    &mut scratch1_xxxx,
+                    &mut scratch1_yyyy,
+                    &mut scratch1_zzzz,
+                );
+
+                self.clip_range_data_rotations =
+                    clip_range_data.wrapping_add(num_to_unpack as usize * 24);
+            }
+
+            if !is_rotation_format_full_supported::<S>(rotation_format) {
+                // We cannot prefetch early as it would be too soon, do it now that we are done with the range data
+                scratch0_wwww =
+                    quat_from_positive_w_x4(scratch0_xxxx, scratch0_yyyy, scratch0_zzzz);
+
+                // Prefetch the format and range data of the next group, two groups ahead
+                if is_variable {
+                    if cache_write_index == 0 {
+                        prefetch(
+                            self.segment_sampling_context_rotations[0]
+                                .format_per_track_data
+                                .wrapping_add(64),
+                        );
+                    } else if cache_write_index == 4 {
+                        prefetch(
+                            self.segment_sampling_context_rotations[1]
+                                .format_per_track_data
+                                .wrapping_add(64),
+                        );
+                    }
+                }
+
+                scratch1_wwww =
+                    quat_from_positive_w_x4(scratch1_xxxx, scratch1_yyyy, scratch1_zzzz);
+
+                if is_variable {
+                    prefetch(self.clip_range_data_rotations.wrapping_add(64));
+                    prefetch(self.clip_range_data_rotations.wrapping_add(128));
+                }
+
+                if is_rotation_format_drop_largest_supported::<S>(rotation_format)
+                    && drops_other_than_w
+                {
+                    quat_restore_dropped_component_x4(
+                        &mut scratch0_xxxx,
+                        &mut scratch0_yyyy,
+                        &mut scratch0_zzzz,
+                        &mut scratch0_wwww,
+                        drops_x0,
+                        drops_y0,
+                        drops_z0,
+                    );
+                    quat_restore_dropped_component_x4(
+                        &mut scratch1_xxxx,
+                        &mut scratch1_yyyy,
+                        &mut scratch1_zzzz,
+                        &mut scratch1_wwww,
+                        drops_x1,
+                        drops_y1,
+                        drops_z1,
+                    );
+                }
+
+                // If we interpolate, we normalize after interpolation instead
+                if S::rotation_normalization_policy() == RotationNormalizationPolicy::Always
+                    && (S::is_per_track_rounding_supported() || !should_interpolate)
+                {
+                    quat_normalize_x4(
+                        &mut scratch0_xxxx,
+                        &mut scratch0_yyyy,
+                        &mut scratch0_zzzz,
+                        &mut scratch0_wwww,
+                    );
+                    quat_normalize_x4(
+                        &mut scratch1_xxxx,
+                        &mut scratch1_yyyy,
+                        &mut scratch1_zzzz,
+                        &mut scratch1_wwww,
+                    );
+                }
+            }
+
+            let interpolation_alpha_v = Vector4f::splat(interpolation_alpha);
+            if S::is_per_track_rounding_supported() {
+                // Cache the floor, ceil, and nearest samples for per track rounding
+                write_transposed(
+                    self.rotations
+                        .entry_ptr(SampleRoundingPolicy::Floor, cache_write_index)
+                        .cast::<Quatf>(),
+                    scratch0_xxxx,
+                    scratch0_yyyy,
+                    scratch0_zzzz,
+                    scratch0_wwww,
+                );
+                write_transposed(
+                    self.rotations
+                        .entry_ptr(SampleRoundingPolicy::Ceil, cache_write_index)
+                        .cast::<Quatf>(),
+                    scratch1_xxxx,
+                    scratch1_yyyy,
+                    scratch1_zzzz,
+                    scratch1_wwww,
+                );
+
+                let use_sample0 = interpolation_alpha_v.less_than(Vector4f::splat(0.5));
+                write_transposed(
+                    self.rotations
+                        .entry_ptr(SampleRoundingPolicy::Nearest, cache_write_index)
+                        .cast::<Quatf>(),
+                    Vector4f::select(use_sample0, scratch0_xxxx, scratch1_xxxx),
+                    Vector4f::select(use_sample0, scratch0_yyyy, scratch1_yyyy),
+                    Vector4f::select(use_sample0, scratch0_zzzz, scratch1_zzzz),
+                    Vector4f::select(use_sample0, scratch0_wwww, scratch1_wwww),
+                );
+
+                let [
+                    mut interp_xxxx,
+                    mut interp_yyyy,
+                    mut interp_zzzz,
+                    mut interp_wwww,
+                ] = quat_lerp_no_normalization_x4(
+                    scratch0_xxxx,
+                    scratch0_yyyy,
+                    scratch0_zzzz,
+                    scratch0_wwww,
+                    scratch1_xxxx,
+                    scratch1_yyyy,
+                    scratch1_zzzz,
+                    scratch1_wwww,
+                    interpolation_alpha_v,
+                );
+
+                if S::rotation_normalization_policy() >= RotationNormalizationPolicy::LerpOnly {
+                    quat_normalize_x4(
+                        &mut interp_xxxx,
+                        &mut interp_yyyy,
+                        &mut interp_zzzz,
+                        &mut interp_wwww,
+                    );
+                }
+
+                self.prefetch_next_animated_rotations();
+
+                write_transposed(
+                    self.rotations
+                        .entry_ptr(SampleRoundingPolicy::None, cache_write_index)
+                        .cast::<Quatf>(),
+                    interp_xxxx,
+                    interp_yyyy,
+                    interp_zzzz,
+                    interp_wwww,
+                );
+            } else {
+                let interp_xxxx;
+                let interp_yyyy;
+                let interp_zzzz;
+                let interp_wwww;
+                if should_interpolate {
+                    let [mut xxxx, mut yyyy, mut zzzz, mut wwww] = quat_lerp_no_normalization_x4(
+                        scratch0_xxxx,
+                        scratch0_yyyy,
+                        scratch0_zzzz,
+                        scratch0_wwww,
+                        scratch1_xxxx,
+                        scratch1_yyyy,
+                        scratch1_zzzz,
+                        scratch1_wwww,
+                        interpolation_alpha_v,
+                    );
+
+                    if S::rotation_normalization_policy() >= RotationNormalizationPolicy::LerpOnly {
+                        quat_normalize_x4(&mut xxxx, &mut yyyy, &mut zzzz, &mut wwww);
+                    }
+                    [interp_xxxx, interp_yyyy, interp_zzzz, interp_wwww] = [xxxx, yyyy, zzzz, wwww];
+                } else {
+                    // If we don't interpolate, just pick the sample we need, it is already normalized after unpacking
+                    let use_sample0 = interpolation_alpha_v.less_equal(Vector4f::zero());
+                    interp_xxxx = Vector4f::select(use_sample0, scratch0_xxxx, scratch1_xxxx);
+                    interp_yyyy = Vector4f::select(use_sample0, scratch0_yyyy, scratch1_yyyy);
+                    interp_zzzz = Vector4f::select(use_sample0, scratch0_zzzz, scratch1_zzzz);
+                    interp_wwww = Vector4f::select(use_sample0, scratch0_wwww, scratch1_wwww);
+                }
+
+                self.prefetch_next_animated_rotations();
+
+                write_transposed(
+                    self.rotations
+                        .entry_ptr(SampleRoundingPolicy::None, cache_write_index)
+                        .cast::<Quatf>(),
+                    interp_xxxx,
+                    interp_yyyy,
+                    interp_zzzz,
+                    interp_wwww,
+                );
+            }
+        }
+    }
+
+    /// Prefetches the next animated rotation data, one cache line ahead.
+    #[inline(always)]
+    fn prefetch_next_animated_rotations(&self) {
+        let animated_track_data = self.segment_sampling_context_rotations[0]
+            .animated_track_data
+            .wrapping_add(64); // One cache line ahead
+        let animated_bit_offset0 =
+            self.segment_sampling_context_rotations[0].animated_track_data_bit_offset;
+        let animated_bit_offset1 =
+            self.segment_sampling_context_rotations[1].animated_track_data_bit_offset;
+        prefetch(animated_track_data.wrapping_add((animated_bit_offset0 / 8) as usize));
+        prefetch(animated_track_data.wrapping_add((animated_bit_offset1 / 8) as usize));
+    }
+
+    /// `skip_rotation_groups`
+    #[inline(always)]
+    pub fn skip_rotation_groups<S: DecompressionSettings>(
+        &mut self,
+        context: &PersistentContext,
+        num_groups_to_skip: u32,
+    ) {
+        let num_to_skip = num_groups_to_skip * 4;
+        self.rotations.num_left_to_unpack -= num_to_skip;
+
+        let rotation_format = get_rotation_format::<S>(context.rotation_format);
+        if is_rotation_format_variable_supported::<S>(rotation_format) {
+            let format_per_track_data0 =
+                self.segment_sampling_context_rotations[0].format_per_track_data;
+            let format_per_track_data1 =
+                self.segment_sampling_context_rotations[1].format_per_track_data;
+
+            // SAFETY: the groups we skip are in the clip.
+            let (group_bit_size_per_component0, group_bit_size_per_component1) = unsafe {
+                count_animated_group_bit_size(
+                    num_raw_bit_rate_bits(get_version::<S>(context.version)),
+                    format_per_track_data0,
+                    format_per_track_data1,
+                    num_groups_to_skip,
+                )
+            };
+
+            let format_per_track_data_skip_size = num_groups_to_skip as usize * 4;
+            let segment_range_data_skip_size = num_groups_to_skip as usize * 6 * 4;
+
+            let [context0, context1] = &mut self.segment_sampling_context_rotations;
+            context0.format_per_track_data =
+                format_per_track_data0.wrapping_add(format_per_track_data_skip_size);
+            context0.segment_range_data = context0
+                .segment_range_data
+                .wrapping_add(segment_range_data_skip_size);
+            context0.animated_track_data_bit_offset += group_bit_size_per_component0 * 3;
+
+            context1.format_per_track_data =
+                format_per_track_data1.wrapping_add(format_per_track_data_skip_size);
+            context1.segment_range_data = context1
+                .segment_range_data
+                .wrapping_add(segment_range_data_skip_size);
+            context1.animated_track_data_bit_offset += group_bit_size_per_component1 * 3;
+
+            self.clip_range_data_rotations = self
+                .clip_range_data_rotations
+                .wrapping_add(24 * 4 * num_groups_to_skip as usize);
+        } else {
+            let group_bit_size = if is_rotation_format_full_supported::<S>(rotation_format) {
+                32 * 4 * 4 * num_groups_to_skip
+            } else {
+                // drop w full or drop largest full
+                32 * 3 * 4 * num_groups_to_skip
+            };
+
+            self.segment_sampling_context_rotations[0].animated_track_data_bit_offset +=
+                group_bit_size;
+            self.segment_sampling_context_rotations[1].animated_track_data_bit_offset +=
+                group_bit_size;
+        }
+    }
+
+    /// `unpack_rotation_within_group`
+    #[inline(always)]
+    pub fn unpack_rotation_within_group<S: DecompressionSettings>(
+        &self,
+        context: &PersistentContext,
+        unpack_index: u32,
+    ) -> Quatf {
+        let group_size = self.rotations.num_left_to_unpack.min(4);
+
+        // SAFETY: the sampling contexts point at the group in the clip.
+        let (sample_as_vec0, sample_as_vec1) = unsafe {
+            (
+                unpack_single_animated_quat::<S>(
+                    context,
+                    unpack_index,
+                    group_size,
+                    self.clip_range_data_rotations,
+                    &self.segment_sampling_context_rotations[0],
+                ),
+                unpack_single_animated_quat::<S>(
+                    context,
+                    unpack_index,
+                    group_size,
+                    self.clip_range_data_rotations,
+                    &self.segment_sampling_context_rotations[1],
+                ),
+            )
+        };
+
+        let rotation_format = get_rotation_format::<S>(context.rotation_format);
+        let interpolation_alpha = context.interpolation_alpha;
+        let should_interpolate =
+            should_interpolate_samples::<S>(rotation_format, interpolation_alpha);
+        let is_full = is_rotation_format_full_supported::<S>(rotation_format);
+
+        let mut sample0;
+        let mut sample1;
+        if is_full {
+            sample0 = Quatf::from_vector(sample_as_vec0);
+            sample1 = Quatf::from_vector(sample_as_vec1);
+        } else {
+            if is_rotation_format_drop_largest_variable_supported::<S>(rotation_format) {
+                // SAFETY: the format data holds the group.
+                let (metadata0, metadata1) = unsafe {
+                    (
+                        *self.segment_sampling_context_rotations[0]
+                            .format_per_track_data
+                            .add(unpack_index as usize),
+                        *self.segment_sampling_context_rotations[1]
+                            .format_per_track_data
+                            .add(unpack_index as usize),
+                    )
+                };
+                let dropped_component0 = decode_dropped_component(u32::from(metadata0) >> 5);
+                let dropped_component1 = decode_dropped_component(u32::from(metadata1) >> 5);
+                sample0 = quat_restore_dropped_component(
+                    quat_from_positive_w_stable(sample_as_vec0),
+                    dropped_component0,
+                );
+                sample1 = quat_restore_dropped_component(
+                    quat_from_positive_w_stable(sample_as_vec1),
+                    dropped_component1,
+                );
+            } else if is_rotation_format_drop_largest_full_supported::<S>(rotation_format) {
+                let (packed_sample0, dropped_component0) =
+                    decode_dropped_component_from_floats(sample_as_vec0);
+                let (packed_sample1, dropped_component1) =
+                    decode_dropped_component_from_floats(sample_as_vec1);
+                sample0 = quat_restore_dropped_component(
+                    quat_from_positive_w_stable(packed_sample0),
+                    dropped_component0,
+                );
+                sample1 = quat_restore_dropped_component(
+                    quat_from_positive_w_stable(packed_sample1),
+                    dropped_component1,
+                );
+            } else {
+                sample0 = quat_from_positive_w_stable(sample_as_vec0);
+                sample1 = quat_from_positive_w_stable(sample_as_vec1);
+            }
+
+            // If we interpolate, we normalize after interpolation instead
+            if S::rotation_normalization_policy() == RotationNormalizationPolicy::Always
+                && (S::is_per_track_rounding_supported() || !should_interpolate)
+            {
+                sample0 = quat_normalize_stable(sample0);
+                sample1 = quat_normalize_stable(sample1);
+            }
+        }
+
+        if should_interpolate {
+            if S::rotation_normalization_policy() >= RotationNormalizationPolicy::LerpOnly {
+                quat_lerp_stable(sample0, sample1, interpolation_alpha)
+            } else {
+                lerp_no_normalization(sample0, sample1, interpolation_alpha)
+            }
+        } else {
+            let mut result = if interpolation_alpha <= 0.0 {
+                sample0
+            } else {
+                sample1
+            };
+            if S::rotation_normalization_policy() == RotationNormalizationPolicy::Always && !is_full
+            {
+                result = quat_normalize_stable(result);
+            }
+            result
+        }
+    }
+
+    /// `consume_rotation`
+    #[inline(always)]
+    pub fn consume_rotation(&mut self, policy: SampleRoundingPolicy) -> Quatf {
+        Quatf::from_vector(self.rotations.consume(policy))
+    }
+
+    #[inline(always)]
+    pub const fn should_unpack_translation_group(&self) -> bool {
+        self.translations.num_left_to_unpack != 0 && self.translations.num_cached() < 4
+    }
+
+    #[inline(always)]
+    pub const fn should_unpack_scale_group(&self) -> bool {
+        self.scales.num_left_to_unpack != 0 && self.scales.num_cached() < 4
+    }
+
+    /// `unpack_translation_group` and `unpack_scale_group`
+    #[inline(always)]
+    pub fn unpack_vector_group<A: VectorAdapter>(
+        &mut self,
+        context: &PersistentContext,
+        is_uniform_scale: bool,
+    ) {
+        let (cache, clip_range_data, segment_sampling_contexts) = if A::IS_SCALE {
+            (
+                &mut self.scales,
+                &mut self.clip_range_data_scales,
+                &mut self.segment_sampling_context_scales,
+            )
+        } else {
+            (
+                &mut self.translations,
+                &mut self.clip_range_data_translations,
+                &mut self.segment_sampling_context_translations,
+            )
+        };
+
+        let num_left_to_unpack = cache.num_left_to_unpack;
+        let num_to_unpack = num_left_to_unpack.min(4);
+        cache.num_left_to_unpack = num_left_to_unpack - num_to_unpack;
+
+        // Write index will be either 0 or 4 here since we always unpack 4 at a time
+        let cache_write_index = cache.cache_write_index % CACHE_SIZE;
+        cache.cache_write_index += num_to_unpack;
+
+        let mut scratch0 = [Vector4f::zero(); 4];
+        let mut scratch1 = [Vector4f::zero(); 4];
+        let [segment_context0, segment_context1] = segment_sampling_contexts;
+
+        // SAFETY: the sampling contexts point into the clip, which holds the groups we unpack.
+        unsafe {
+            if A::IS_SCALE && is_uniform_scale {
+                unpack_grouped_animated_uniform_scale::<A>(
+                    context,
+                    &mut scratch0,
+                    num_to_unpack,
+                    *clip_range_data,
+                    segment_context0,
+                );
+                unpack_grouped_animated_uniform_scale::<A>(
+                    context,
+                    &mut scratch1,
+                    num_to_unpack,
+                    *clip_range_data,
+                    segment_context1,
+                );
+            } else {
+                unpack_grouped_animated_vector3::<A>(
+                    context,
+                    &mut scratch0,
+                    num_to_unpack,
+                    *clip_range_data,
+                    segment_context0,
+                );
+                unpack_grouped_animated_vector3::<A>(
+                    context,
+                    &mut scratch1,
+                    num_to_unpack,
+                    *clip_range_data,
+                    segment_context1,
+                );
+            }
+        }
+
+        let interpolation_alpha = Vector4f::splat(context.interpolation_alpha);
+        let use_sample0 = interpolation_alpha.less_than(Vector4f::splat(0.5));
+
+        let cache_ptr_none = cache.entry_ptr(SampleRoundingPolicy::None, cache_write_index);
+        let cache_ptr_floor = cache.entry_ptr(SampleRoundingPolicy::Floor, cache_write_index);
+        let cache_ptr_ceil = cache.entry_ptr(SampleRoundingPolicy::Ceil, cache_write_index);
+        let cache_ptr_nearest = cache.entry_ptr(SampleRoundingPolicy::Nearest, cache_write_index);
+
+        for unpack_index in 0..num_to_unpack as usize {
+            // SAFETY: `unpack_index` is below 4 and the cache has room for 4 entries after the
+            // write index.
+            unsafe {
+                let sample0 = *scratch0.as_ptr().add(unpack_index);
+                let sample1 = *scratch1.as_ptr().add(unpack_index);
+
+                if A::Settings::is_per_track_rounding_supported() {
+                    cache_ptr_floor.add(unpack_index).write(sample0);
+                    cache_ptr_ceil.add(unpack_index).write(sample1);
+                    cache_ptr_nearest.add(unpack_index).write(Vector4f::select(
+                        use_sample0,
+                        sample0,
+                        sample1,
+                    ));
+                }
+
+                cache_ptr_none.add(unpack_index).write(Vector4f::lerp_v(
+                    sample0,
+                    sample1,
+                    interpolation_alpha,
+                ));
+            }
+        }
+
+        // If we have clip range data, skip it
+        let format = get_vector_format::<A>(if A::IS_SCALE {
+            context.scale_format
+        } else {
+            context.translation_format
+        });
+        if is_vector_format_variable_supported::<A>(format) {
+            let clip_range_data_size = if A::IS_SCALE && is_uniform_scale {
+                UNIFORM_SCALE_CLIP_RANGE_DATA_SIZE
+            } else {
+                24
+            };
+            *clip_range_data =
+                clip_range_data.wrapping_add(num_to_unpack as usize * clip_range_data_size);
+
+            // Prefetch the next cache line in all levels of the CPU cache
+            prefetch(clip_range_data.wrapping_add(64));
+            prefetch(clip_range_data.wrapping_add(128));
+        }
+    }
+
+    /// `skip_translation_groups` and `skip_scale_groups`
+    #[inline(always)]
+    pub fn skip_vector_groups<A: VectorAdapter>(
+        &mut self,
+        context: &PersistentContext,
+        num_groups_to_skip: u32,
+        is_uniform_scale: bool,
+    ) {
+        let num_components: u32 = if A::IS_SCALE && is_uniform_scale {
+            1
+        } else {
+            3
+        };
+        let (cache, clip_range_data, segment_sampling_contexts) = if A::IS_SCALE {
+            (
+                &mut self.scales,
+                &mut self.clip_range_data_scales,
+                &mut self.segment_sampling_context_scales,
+            )
+        } else {
+            (
+                &mut self.translations,
+                &mut self.clip_range_data_translations,
+                &mut self.segment_sampling_context_translations,
+            )
+        };
+
+        let num_to_skip = num_groups_to_skip * 4;
+        cache.num_left_to_unpack -= num_to_skip;
+
+        let format = get_vector_format::<A>(if A::IS_SCALE {
+            context.scale_format
+        } else {
+            context.translation_format
+        });
+        let [context0, context1] = segment_sampling_contexts;
+        if is_vector_format_variable_supported::<A>(format) {
+            // SAFETY: the groups we skip are in the clip.
+            let (group_bit_size_per_component0, group_bit_size_per_component1) = unsafe {
+                count_animated_group_bit_size(
+                    num_raw_bit_rate_bits(get_version::<A::Settings>(context.version)),
+                    context0.format_per_track_data,
+                    context1.format_per_track_data,
+                    num_groups_to_skip,
+                )
+            };
+
+            let format_per_track_data_skip_size = num_groups_to_skip as usize * 4;
+            let segment_range_data_skip_size =
+                (num_groups_to_skip * 2 * num_components * 4) as usize;
+
+            context0.format_per_track_data = context0
+                .format_per_track_data
+                .wrapping_add(format_per_track_data_skip_size);
+            context0.segment_range_data = context0
+                .segment_range_data
+                .wrapping_add(segment_range_data_skip_size);
+            context0.animated_track_data_bit_offset +=
+                group_bit_size_per_component0 * num_components;
+
+            context1.format_per_track_data = context1
+                .format_per_track_data
+                .wrapping_add(format_per_track_data_skip_size);
+            context1.segment_range_data = context1
+                .segment_range_data
+                .wrapping_add(segment_range_data_skip_size);
+            context1.animated_track_data_bit_offset +=
+                group_bit_size_per_component1 * num_components;
+
+            *clip_range_data = clip_range_data
+                .wrapping_add((4 * 2 * num_components * 4 * num_groups_to_skip) as usize);
+        } else {
+            let group_bit_size = 32 * num_components * 4 * num_groups_to_skip;
+            context0.animated_track_data_bit_offset += group_bit_size;
+            context1.animated_track_data_bit_offset += group_bit_size;
+        }
+    }
+
+    /// `unpack_translation_within_group` and `unpack_scale_within_group`
+    #[inline(always)]
+    pub fn unpack_vector_within_group<A: VectorAdapter>(
+        &self,
+        context: &PersistentContext,
+        unpack_index: u32,
+        is_uniform_scale: bool,
+    ) -> Vector4f {
+        let (clip_range_data, segment_sampling_contexts) = if A::IS_SCALE {
+            (
+                self.clip_range_data_scales,
+                &self.segment_sampling_context_scales,
+            )
+        } else {
+            (
+                self.clip_range_data_translations,
+                &self.segment_sampling_context_translations,
+            )
+        };
+
+        // SAFETY: the sampling contexts point at the group in the clip.
+        let (sample0, sample1) = unsafe {
+            if A::IS_SCALE && is_uniform_scale {
+                (
+                    unpack_single_animated_uniform_scale::<A>(
+                        context,
+                        unpack_index,
+                        clip_range_data,
+                        &segment_sampling_contexts[0],
+                    ),
+                    unpack_single_animated_uniform_scale::<A>(
+                        context,
+                        unpack_index,
+                        clip_range_data,
+                        &segment_sampling_contexts[1],
+                    ),
+                )
+            } else {
+                (
+                    unpack_single_animated_vector3::<A>(
+                        context,
+                        unpack_index,
+                        clip_range_data,
+                        &segment_sampling_contexts[0],
+                    ),
+                    unpack_single_animated_vector3::<A>(
+                        context,
+                        unpack_index,
+                        clip_range_data,
+                        &segment_sampling_contexts[1],
+                    ),
+                )
+            }
+        };
+
+        Vector4f::lerp(sample0, sample1, context.interpolation_alpha)
+    }
+
+    /// `consume_translation` and `consume_scale`
+    #[inline(always)]
+    pub fn consume_vector<A: VectorAdapter>(&mut self, policy: SampleRoundingPolicy) -> Vector4f {
+        if A::IS_SCALE {
+            self.scales.consume(policy)
+        } else {
+            self.translations.consume(policy)
+        }
+    }
+}

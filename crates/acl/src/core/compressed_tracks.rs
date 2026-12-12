@@ -451,23 +451,6 @@ impl<'a> CompressedTracks<'a> {
     }
 }
 
-/// Offsets of the fields of `transform_tracks_header`, in units of `u32`.
-pub(crate) mod transform_header_field {
-    pub const NUM_SEGMENTS: usize = 0;
-    pub const NUM_ANIMATED_VARIABLE_SUB_TRACKS: usize = 1;
-    pub const NUM_ANIMATED_ROTATION_SUB_TRACKS: usize = 2;
-    pub const NUM_ANIMATED_TRANSLATION_SUB_TRACKS: usize = 3;
-    pub const NUM_ANIMATED_SCALE_SUB_TRACKS: usize = 4;
-    pub const NUM_CONSTANT_ROTATION_SAMPLES: usize = 5;
-    pub const NUM_CONSTANT_TRANSLATION_SAMPLES: usize = 6;
-    pub const NUM_CONSTANT_SCALE_SAMPLES: usize = 7;
-    pub const DATABASE_HEADER_OFFSET: usize = 8;
-    pub const SEGMENT_HEADERS_OFFSET: usize = 9;
-    pub const SUB_TRACK_TYPES_OFFSET: usize = 10;
-    pub const CONSTANT_TRACK_DATA_OFFSET: usize = 11;
-    pub const CLIP_RANGE_DATA_OFFSET: usize = 12;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

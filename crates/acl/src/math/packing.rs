@@ -1,0 +1,521 @@
+//! The unpacking functions of `acl/math/vector4_packing.h` and `acl/math/scalar_packing.h` that
+//! decompression uses.
+//!
+//! Animated samples are packed big endian at arbitrary bit offsets. The functions read whole
+//! 16 byte (or 8 byte) blocks with unaligned loads, exactly like the C++ code, so the buffer needs
+//! the 15 bytes of padding that the compressor writes after the animated data.
+//!
+//! With SSE4.1 (part of x86-64-v2) the code uses the same intrinsics as the C++ code. Otherwise a
+//! scalar version produces the same values.
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+use core::arch::x86_64::*;
+
+use super::vector4f::Vector4f;
+
+/// `1.0F / 255.0F`
+pub const INV_U8_MAX: f32 = 1.0 / 255.0;
+/// `1.0F / 65535.0F`
+pub const INV_U16_MAX: f32 = 1.0 / 65535.0;
+
+#[inline(always)]
+const fn inv_max_value(num_bits: u32) -> f32 {
+    if num_bits == 0 {
+        1.0
+    } else {
+        1.0 / ((1_u32 << num_bits) - 1) as f32
+    }
+}
+
+/// `SSEConstants_t` of `unpack_vector3_uXX_unsafe`: shift offsets of x, y, z, the number of bits to
+/// shift right, and the inverse of the largest value. The C++ table has 24 entries; `unpack_vector3_mixed_unsafe`
+/// can read entry 32 whose value it discards. Here the table has 33 entries so that read stays in bounds.
+#[repr(C, align(256))]
+struct PackedConstants([[u8; 8]; 33]);
+
+static PACKED_CONSTANTS: PackedConstants = {
+    let mut table = [[0_u8; 8]; 33];
+    let mut num_bits = 0_u32;
+    while num_bits < 24 {
+        let max_value = inv_max_value(num_bits).to_bits().to_le_bytes();
+        table[num_bits as usize] = [
+            0,
+            num_bits as u8,
+            ((num_bits % 16) * 2) as u8,
+            (32 - num_bits) as u8,
+            max_value[0],
+            max_value[1],
+            max_value[2],
+            max_value[3],
+        ];
+        num_bits += 1;
+    }
+    PackedConstants(table)
+};
+
+/// `PackedTableEntry` of `unpack_scalarf_uXX_unsafe`: the inverse of the largest value and the mask.
+struct ScalarConstant {
+    max_value: f32,
+    mask: u32,
+}
+
+static SCALAR_CONSTANTS: [ScalarConstant; 24] = {
+    let mut table = [const {
+        ScalarConstant {
+            max_value: 0.0,
+            mask: 0,
+        }
+    }; 24];
+    let mut num_bits = 0_u32;
+    while num_bits < 24 {
+        table[num_bits as usize] = ScalarConstant {
+            max_value: inv_max_value(num_bits),
+            mask: (1_u32 << num_bits) - 1,
+        };
+        num_bits += 1;
+    }
+    table
+};
+
+/// `k_swizzle_masks_z`
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+static SWIZZLE_MASKS_Z: [u64; 2] = [0x0001_0203_0405_0607, 0x0405_0607_0809_1011];
+
+/// `k_sse_selection_masks`
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+#[repr(C, align(16))]
+struct SelectionMasks([[u32; 4]; 2]);
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+static SSE_SELECTION_MASKS: SelectionMasks = SelectionMasks([[0; 4], [0xFFFF_FFFF; 4]]);
+
+#[inline(always)]
+unsafe fn load_u64_be(ptr: *const u8) -> u64 {
+    // SAFETY: the caller guarantees 8 readable bytes.
+    u64::from_be_bytes(unsafe { ptr.cast::<[u8; 8]>().read_unaligned() })
+}
+
+#[inline(always)]
+unsafe fn load_u32_be(ptr: *const u8) -> u32 {
+    // SAFETY: the caller guarantees 4 readable bytes.
+    u32::from_be_bytes(unsafe { ptr.cast::<[u8; 4]>().read_unaligned() })
+}
+
+/// Reads the 32 bits at `bit_offset` as a raw float (`unpack_scalarf_32_unsafe` core).
+#[inline(always)]
+unsafe fn read_raw_u32(data: *const u8, bit_offset: u32) -> u32 {
+    let byte_offset = (bit_offset / 8) as usize;
+    let shift_offset = bit_offset % 8;
+    // SAFETY: the caller guarantees 8 readable bytes at the byte offset.
+    let value = unsafe { load_u64_be(data.add(byte_offset)) };
+    ((value << shift_offset) >> 32) as u32
+}
+
+/// `unpack_vector4_128_unsafe`: 4 raw floats at a bit offset.
+///
+/// # Safety
+/// `vector_data` must be valid for reads of 24 bytes past `bit_offset / 8`.
+#[inline(always)]
+pub unsafe fn unpack_vector4_128_unsafe(vector_data: *const u8, bit_offset: u32) -> Vector4f {
+    // SAFETY: the caller guarantees the reads are in bounds.
+    unsafe {
+        let x = read_raw_u32(vector_data, bit_offset);
+        let y = read_raw_u32(vector_data.add(4), bit_offset);
+        let z = read_raw_u32(vector_data.add(8), bit_offset);
+        let w = read_raw_u32(vector_data.add(12), bit_offset);
+        Vector4f::new(
+            f32::from_bits(x),
+            f32::from_bits(y),
+            f32::from_bits(z),
+            f32::from_bits(w),
+        )
+    }
+}
+
+/// `unpack_vector3_96_unsafe`: 3 raw floats at a bit offset. The w component holds z.
+///
+/// # Safety
+/// `vector_data` must be valid for reads of 16 bytes past `bit_offset / 8`.
+#[inline(always)]
+pub unsafe fn unpack_vector3_96_unsafe(vector_data: *const u8, bit_offset: u32) -> Vector4f {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+    {
+        // SAFETY: the caller guarantees 16 readable bytes; SSSE3 is enabled with SSE4.1.
+        unsafe {
+            let byte_offset = (bit_offset / 8) as usize;
+            let shift_offset = bit_offset % 8;
+            let raw_bytes = _mm_loadu_si128(vector_data.add(byte_offset).cast::<__m128i>());
+            let byte_swap_mask = _mm_setr_epi32(0x0405_0607, 0x0001_0203, 0x0c0d_0e0f, 0x0809_0a0b);
+            let rev_raw_bytes = _mm_shuffle_epi8(raw_bytes, byte_swap_mask);
+            let mut xy = _mm_shuffle_epi32::<0x34>(rev_raw_bytes); // _MM_SHUFFLE(0, 3, 1, 0)
+            let mut zw = _mm_shuffle_epi32::<0xEE>(rev_raw_bytes); // _MM_SHUFFLE(3, 2, 3, 2)
+            let shift_offset_s64 = _mm_set1_epi64x(i64::from(shift_offset));
+            xy = _mm_sll_epi64(xy, shift_offset_s64);
+            zw = _mm_sll_epi64(zw, shift_offset_s64);
+            Vector4f(_mm_shuffle_ps::<0xDD>(
+                _mm_castsi128_ps(xy),
+                _mm_castsi128_ps(zw),
+            )) // _MM_SHUFFLE(3, 1, 3, 1)
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+    {
+        // SAFETY: the caller guarantees the reads are in bounds.
+        unsafe {
+            let x = f32::from_bits(read_raw_u32(vector_data, bit_offset));
+            let y = f32::from_bits(read_raw_u32(vector_data.add(4), bit_offset));
+            let z = f32::from_bits(read_raw_u32(vector_data.add(8), bit_offset));
+            Vector4f::new(x, y, z, z)
+        }
+    }
+}
+
+/// `unpack_vector3_uXX_unsafe`: 3 normalized unsigned values of `num_bits` (1 to 23) bits each.
+/// The w component holds z.
+///
+/// # Safety
+/// `vector_data` must be valid for reads of 16 bytes past `bit_offset / 8`.
+#[inline(always)]
+pub unsafe fn unpack_vector3_uxx_unsafe(
+    num_bits: u32,
+    vector_data: *const u8,
+    bit_offset: u32,
+) -> Vector4f {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+    {
+        // SAFETY: the caller guarantees 16 readable bytes.
+        unsafe { unpack_vector3_uxx_sse(num_bits, vector_data, bit_offset).0 }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+    {
+        // SAFETY: the caller guarantees the reads are in bounds.
+        unsafe { unpack_vector3_uxx_scalar(num_bits, vector_data, bit_offset) }
+    }
+}
+
+/// The lossy unpacking shared by `unpack_vector3_uXX_unsafe` and `unpack_vector3_mixed_unsafe`.
+/// Also returns the byte swapped raw bytes and the base bit offset for the mixed version.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+#[inline(always)]
+unsafe fn unpack_vector3_uxx_sse(
+    num_bits: u32,
+    vector_data: *const u8,
+    bit_offset: u32,
+) -> (Vector4f, __m128i, __m128i) {
+    // SAFETY: the caller guarantees 16 readable bytes; the table reads are in bounds because
+    // `num_bits` is at most 32 and both tables are large enough.
+    unsafe {
+        let byte_offset = (bit_offset / 8) as usize;
+        let base_bit_offset = bit_offset % 8;
+        let raw_bytes = _mm_loadu_si128(vector_data.add(byte_offset).cast::<__m128i>());
+        let byte_swap_mask = _mm_setr_epi32(0x0405_0607, 0x0001_0203, 0x0c0d_0e0f, 0x0809_0a0b);
+        let rev_raw_bytes = _mm_shuffle_epi8(raw_bytes, byte_swap_mask);
+
+        let swizzle_mask_z_index = (num_bits >> 4) as usize; // num_bits >= 16 ? 1 : 0
+        let x = rev_raw_bytes;
+        let mut y = rev_raw_bytes;
+        let swizzle_mask_z = _mm_loadl_epi64(
+            SWIZZLE_MASKS_Z
+                .as_ptr()
+                .add(swizzle_mask_z_index)
+                .cast::<__m128i>(),
+        );
+        let mut z = _mm_shuffle_epi8(raw_bytes, swizzle_mask_z);
+
+        let raw_constant_bytes_u8 = _mm_loadl_epi64(
+            PACKED_CONSTANTS
+                .0
+                .as_ptr()
+                .add(num_bits as usize)
+                .cast::<__m128i>(),
+        );
+        let raw_constant_bytes_u16 = _mm_cvtepu8_epi16(raw_constant_bytes_u8);
+        let base_bit_offset_u64 = _mm_set_epi64x(0, i64::from(base_bit_offset));
+
+        let shift_offset_y = _mm_shufflelo_epi16::<0x01>(raw_constant_bytes_u16);
+        let shift_offset_z = _mm_shufflelo_epi16::<0x02>(raw_constant_bytes_u16);
+        y = _mm_sll_epi64(y, shift_offset_y);
+        z = _mm_sll_epi64(z, shift_offset_z);
+
+        let xy = _mm_unpacklo_epi64(x, y);
+        let mut zxzy_u32 = _mm_blend_epi16::<0x33>(xy, _mm_srli_epi64::<32>(z));
+        zxzy_u32 = _mm_sll_epi32(zxzy_u32, base_bit_offset_u64);
+
+        let shift_num_bits = _mm_shufflelo_epi16::<0x03>(raw_constant_bytes_u16);
+        zxzy_u32 = _mm_srl_epi32(zxzy_u32, shift_num_bits);
+
+        let inv_max_value = _mm_castsi128_ps(_mm_shuffle_epi32::<0x55>(raw_constant_bytes_u8)); // _MM_SHUFFLE(1, 1, 1, 1)
+        let zxzy_f32 = _mm_mul_ps(_mm_cvtepi32_ps(zxzy_u32), inv_max_value);
+        let value = _mm_shuffle_ps::<0x0D>(zxzy_f32, zxzy_f32); // _MM_SHUFFLE(0, 0, 3, 1)
+        (Vector4f(value), rev_raw_bytes, base_bit_offset_u64)
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+#[inline(always)]
+unsafe fn read_bits(data: *const u8, bit_offset: u32, num_bits: u32) -> u32 {
+    // SAFETY: the caller guarantees the reads are in bounds.
+    let value = unsafe { load_u64_be(data.add((bit_offset / 8) as usize)) };
+    let shifted = value << (bit_offset % 8);
+    ((shifted >> (64 - num_bits)) & 0xFFFF_FFFF) as u32
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+#[inline(always)]
+unsafe fn unpack_vector3_uxx_scalar(
+    num_bits: u32,
+    vector_data: *const u8,
+    bit_offset: u32,
+) -> Vector4f {
+    let inv_max = inv_max_value(num_bits);
+    // SAFETY: the caller guarantees the reads are in bounds.
+    unsafe {
+        let x = read_bits(vector_data, bit_offset, num_bits) as i32 as f32 * inv_max;
+        let y = read_bits(vector_data, bit_offset + num_bits, num_bits) as i32 as f32 * inv_max;
+        let z = read_bits(vector_data, bit_offset + num_bits * 2, num_bits) as i32 as f32 * inv_max;
+        Vector4f::new(x, y, z, z)
+    }
+}
+
+/// `acl_impl::unpack_vector3_mixed_unsafe`: `num_bits` is 1 to 19 for normalized values or 32
+/// for raw floats.
+///
+/// # Safety
+/// `vector_data` must be valid for reads of 16 bytes past `bit_offset / 8`.
+#[inline(always)]
+pub unsafe fn unpack_vector3_mixed_unsafe(
+    num_bits: u32,
+    vector_data: *const u8,
+    bit_offset: u32,
+) -> Vector4f {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+    {
+        // SAFETY: the caller guarantees 16 readable bytes.
+        unsafe {
+            let (lossy_value, rev_raw_bytes, base_bit_offset_u64) =
+                unpack_vector3_uxx_sse(num_bits, vector_data, bit_offset);
+            let mut xy = _mm_shuffle_epi32::<0x34>(rev_raw_bytes); // _MM_SHUFFLE(0, 3, 1, 0)
+            let mut zw = _mm_shuffle_epi32::<0xEE>(rev_raw_bytes); // _MM_SHUFFLE(3, 2, 3, 2)
+            xy = _mm_sll_epi64(xy, base_bit_offset_u64);
+            zw = _mm_sll_epi64(zw, base_bit_offset_u64);
+            let raw_value = _mm_shuffle_ps::<0xDD>(_mm_castsi128_ps(xy), _mm_castsi128_ps(zw)); // _MM_SHUFFLE(3, 1, 3, 1)
+
+            let selection_index = (30_i64 - i64::from(num_bits)) as u64 >> 63;
+            let is_raw_value = _mm_load_ps(
+                SSE_SELECTION_MASKS
+                    .0
+                    .as_ptr()
+                    .add(selection_index as usize)
+                    .cast::<f32>(),
+            );
+            Vector4f(_mm_blendv_ps(lossy_value.0, raw_value, is_raw_value))
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+    {
+        // SAFETY: the caller guarantees the reads are in bounds.
+        unsafe {
+            if num_bits > 30 {
+                unpack_vector3_96_unsafe(vector_data, bit_offset)
+            } else {
+                unpack_vector3_uxx_scalar(num_bits, vector_data, bit_offset)
+            }
+        }
+    }
+}
+
+/// `unpack_vector3_u48_unsafe`: 3 normalized `u16` values.
+///
+/// # Safety
+/// `vector_data` must be valid for reads of 8 bytes.
+#[inline(always)]
+pub unsafe fn unpack_vector3_u48_unsafe(vector_data: *const u8) -> Vector4f {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+    {
+        // SAFETY: the caller guarantees 8 readable bytes.
+        unsafe {
+            let x16y16z16 = _mm_loadl_epi64(vector_data.cast::<__m128i>());
+            let x32y32z32 = _mm_cvtepu16_epi32(x16y16z16);
+            let value = _mm_cvtepi32_ps(x32y32z32);
+            Vector4f(_mm_mul_ps(value, _mm_set_ps1(INV_U16_MAX)))
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+    {
+        // SAFETY: the caller guarantees 8 readable bytes.
+        let raw = unsafe { vector_data.cast::<[u16; 4]>().read_unaligned() };
+        Vector4f::new(
+            f32::from(raw[0]) * INV_U16_MAX,
+            f32::from(raw[1]) * INV_U16_MAX,
+            f32::from(raw[2]) * INV_U16_MAX,
+            f32::from(raw[3]) * INV_U16_MAX,
+        )
+    }
+}
+
+/// `unpack_vector3_u24_unsafe`: 3 normalized `u8` values.
+///
+/// # Safety
+/// `vector_data` must be valid for reads of 4 bytes.
+#[inline(always)]
+pub unsafe fn unpack_vector3_u24_unsafe(vector_data: *const u8) -> Vector4f {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+    {
+        // SAFETY: the caller guarantees 4 readable bytes.
+        unsafe {
+            let x8y8z8 = _mm_cvtsi32_si128(vector_data.cast::<i32>().read_unaligned());
+            let x32y32z32 = _mm_cvtepu8_epi32(x8y8z8);
+            let value = _mm_cvtepi32_ps(x32y32z32);
+            Vector4f(_mm_mul_ps(value, _mm_set_ps1(INV_U8_MAX)))
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+    {
+        // SAFETY: the caller guarantees 4 readable bytes.
+        let raw = unsafe { vector_data.cast::<[u8; 4]>().read_unaligned() };
+        Vector4f::new(
+            f32::from(raw[0]) * INV_U8_MAX,
+            f32::from(raw[1]) * INV_U8_MAX,
+            f32::from(raw[2]) * INV_U8_MAX,
+            f32::from(raw[3]) * INV_U8_MAX,
+        )
+    }
+}
+
+/// `unpack_scalarf_32_unsafe`: a raw float at a bit offset.
+///
+/// # Safety
+/// `vector_data` must be valid for reads of 8 bytes past `bit_offset / 8`.
+#[inline(always)]
+pub unsafe fn unpack_scalarf_32_unsafe(vector_data: *const u8, bit_offset: u32) -> f32 {
+    // SAFETY: the caller guarantees 8 readable bytes.
+    f32::from_bits(unsafe { read_raw_u32(vector_data, bit_offset) })
+}
+
+/// `unpack_scalarf_uXX_unsafe`: a normalized unsigned value of `num_bits` (1 to 23) bits.
+///
+/// # Safety
+/// `vector_data` must be valid for reads of 4 bytes past `bit_offset / 8`.
+#[inline(always)]
+pub unsafe fn unpack_scalarf_uxx_unsafe(
+    num_bits: u32,
+    vector_data: *const u8,
+    bit_offset: u32,
+) -> f32 {
+    // SAFETY: `num_bits` is below 24 (caller contract) and the caller guarantees 4 readable bytes.
+    unsafe {
+        let constant = &*SCALAR_CONSTANTS.as_ptr().add(num_bits as usize);
+        let bit_shift = 32 - num_bits;
+        let byte_offset = (bit_offset / 8) as usize;
+        let vector_u32 = load_u32_be(vector_data.add(byte_offset));
+        let x32 = vector_u32 >> (bit_shift - (bit_offset % 8));
+        (x32 & constant.mask) as i32 as f32 * constant.max_value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Packs `values` of `num_bits` each, big endian, after `bit_offset` bits.
+    fn pack_bits(values: &[u32], num_bits: u32, bit_offset: u32) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 64];
+        let mut offset = bit_offset;
+        for &value in values {
+            for bit in 0..num_bits {
+                if (value >> (num_bits - 1 - bit)) & 1 != 0 {
+                    let index = (offset / 8) as usize;
+                    bytes[index] |= 0x80 >> (offset % 8);
+                }
+                offset += 1;
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn vector3_uxx_round_trips() {
+        for num_bits in 1..20 {
+            let max = (1_u32 << num_bits) - 1;
+            let values = [max, max / 3, 0];
+            for bit_offset in [0, 3, 7, 13] {
+                let bytes = pack_bits(&values, num_bits, bit_offset);
+                // SAFETY: 64 bytes is enough for all reads.
+                let v = unsafe { unpack_vector3_uxx_unsafe(num_bits, bytes.as_ptr(), bit_offset) };
+                let inv = inv_max_value(num_bits);
+                assert_eq!(
+                    v.x(),
+                    max as f32 * inv,
+                    "bits {num_bits} offset {bit_offset}"
+                );
+                assert_eq!(
+                    v.y(),
+                    (max / 3) as f32 * inv,
+                    "bits {num_bits} offset {bit_offset}"
+                );
+                assert_eq!(v.z(), 0.0, "bits {num_bits} offset {bit_offset}");
+
+                // SAFETY: as above.
+                let mixed =
+                    unsafe { unpack_vector3_mixed_unsafe(num_bits, bytes.as_ptr(), bit_offset) };
+                assert_eq!(mixed.to_array(), v.to_array());
+            }
+        }
+    }
+
+    #[test]
+    fn raw_floats_round_trip() {
+        let values = [
+            1.5_f32.to_bits(),
+            (-2.25_f32).to_bits(),
+            1.0e-3_f32.to_bits(),
+            7.0_f32.to_bits(),
+        ];
+        for bit_offset in [0, 1, 5, 8, 12] {
+            let bytes = pack_bits(&values, 32, bit_offset);
+            // SAFETY: 64 bytes is enough for all reads.
+            unsafe {
+                let v3 = unpack_vector3_96_unsafe(bytes.as_ptr(), bit_offset);
+                assert_eq!((v3.x(), v3.y(), v3.z()), (1.5, -2.25, 1.0e-3));
+                let mixed = unpack_vector3_mixed_unsafe(32, bytes.as_ptr(), bit_offset);
+                assert_eq!((mixed.x(), mixed.y(), mixed.z()), (1.5, -2.25, 1.0e-3));
+                let v4 = unpack_vector4_128_unsafe(bytes.as_ptr(), bit_offset);
+                assert_eq!(v4.to_array(), [1.5, -2.25, 1.0e-3, 7.0]);
+                assert_eq!(unpack_scalarf_32_unsafe(bytes.as_ptr(), bit_offset), 1.5);
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_uxx_round_trips() {
+        for num_bits in 1..20 {
+            let value = ((1_u32 << num_bits) - 1) / 5;
+            for bit_offset in [0, 2, 7] {
+                let bytes = pack_bits(&[value], num_bits, bit_offset);
+                // SAFETY: 64 bytes is enough for all reads.
+                let unpacked =
+                    unsafe { unpack_scalarf_uxx_unsafe(num_bits, bytes.as_ptr(), bit_offset) };
+                assert_eq!(unpacked, value as f32 * inv_max_value(num_bits));
+            }
+        }
+    }
+
+    #[test]
+    fn normalized_bytes() {
+        let bytes = [255_u8, 0, 128, 0, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        // SAFETY: 16 readable bytes.
+        unsafe {
+            let u24 = unpack_vector3_u24_unsafe(bytes.as_ptr());
+            assert_eq!((u24.x(), u24.y(), u24.z()), (1.0, 0.0, 128.0 * INV_U8_MAX));
+            let u48 = unpack_vector3_u48_unsafe(bytes.as_ptr());
+            assert_eq!(
+                (u48.x(), u48.y(), u48.z()),
+                (
+                    255.0 * INV_U16_MAX,
+                    128.0 * INV_U16_MAX,
+                    65535.0 * INV_U16_MAX
+                )
+            );
+        }
+    }
+}

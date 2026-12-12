@@ -6,5 +6,5 @@ pub mod interpolation;
 pub mod time_utils;
 pub mod types;
 
-pub use compressed_tracks::{CompressedTracks, CompressedTracksError};
+pub use compressed_tracks::{AlignedBuffer, CompressedTracks, CompressedTracksError};
 pub use types::*;

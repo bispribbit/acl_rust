@@ -11,4 +11,5 @@
 )]
 
 pub mod core;
+pub mod decompression;
 pub mod math;
