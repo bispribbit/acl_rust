@@ -1,0 +1,628 @@
+//! The parts of RTM `vector4f` and `mask4f` that ACL uses.
+//!
+//! Each function does its float operations in the same order as the RTM SSE2/SSE4 code, thus the
+//! results are bit-exact with the C++ library. In particular, `mul_add` is a multiply then an add
+//! (two roundings), not a fused multiply-add, because the reference build (x86-64-v2) has no FMA.
+//!
+//! On x86_64 the types wrap `__m128`. Other targets use a scalar fallback with the same rounding.
+
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::*;
+
+/// A 4-wide float vector (`rtm::vector4f`).
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+pub struct Vector4f(pub __m128);
+
+/// A 4-wide float vector (`rtm::vector4f`).
+#[cfg(not(target_arch = "x86_64"))]
+#[derive(Clone, Copy, Debug)]
+#[repr(C, align(16))]
+pub struct Vector4f(pub [f32; 4]);
+
+/// A 4-wide mask (`rtm::mask4f`): each lane is all ones (true) or all zeros (false).
+pub type Mask4f = Vector4f;
+
+#[cfg(target_arch = "x86_64")]
+mod imp {
+    use super::{_mm_and_ps, _mm_andnot_ps, _mm_or_ps, Vector4f};
+    use core::arch::x86_64::*;
+
+    #[inline(always)]
+    pub fn set(x: f32, y: f32, z: f32, w: f32) -> Vector4f {
+        // SAFETY: SSE2 is part of the x86_64 baseline.
+        Vector4f(unsafe { _mm_set_ps(w, z, y, x) })
+    }
+
+    #[inline(always)]
+    pub fn splat(value: f32) -> Vector4f {
+        // SAFETY: SSE2 is part of the x86_64 baseline.
+        Vector4f(unsafe { _mm_set_ps1(value) })
+    }
+
+    #[inline(always)]
+    pub fn to_array(v: Vector4f) -> [f32; 4] {
+        let mut out = [0.0_f32; 4];
+        // SAFETY: `out` holds 4 floats; the store is unaligned.
+        unsafe { _mm_storeu_ps(out.as_mut_ptr(), v.0) };
+        out
+    }
+
+    macro_rules! binary {
+        ($name:ident, $intrinsic:ident) => {
+            #[inline(always)]
+            pub fn $name(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+                // SAFETY: SSE2 is part of the x86_64 baseline.
+                Vector4f(unsafe { $intrinsic(lhs.0, rhs.0) })
+            }
+        };
+    }
+
+    binary!(add, _mm_add_ps);
+    binary!(sub, _mm_sub_ps);
+    binary!(mul, _mm_mul_ps);
+    binary!(div, _mm_div_ps);
+    binary!(and, _mm_and_ps);
+    binary!(or, _mm_or_ps);
+    binary!(xor, _mm_xor_ps);
+    binary!(equal, _mm_cmpeq_ps);
+    binary!(not_equal, _mm_cmpneq_ps);
+    binary!(less_than, _mm_cmplt_ps);
+    binary!(less_equal, _mm_cmple_ps);
+    binary!(greater_equal, _mm_cmpge_ps);
+
+    /// `!lhs & rhs`
+    #[inline(always)]
+    pub fn and_not(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+        // SAFETY: SSE2 is part of the x86_64 baseline.
+        Vector4f(unsafe { _mm_andnot_ps(lhs.0, rhs.0) })
+    }
+
+    #[inline(always)]
+    pub fn sqrt(v: Vector4f) -> Vector4f {
+        // SAFETY: SSE2 is part of the x86_64 baseline.
+        Vector4f(unsafe { _mm_sqrt_ps(v.0) })
+    }
+
+    #[inline(always)]
+    pub fn select(mask: Vector4f, if_true: Vector4f, if_false: Vector4f) -> Vector4f {
+        #[cfg(target_feature = "sse4.1")]
+        {
+            // SAFETY: the `sse4.1` target feature is enabled at compile time.
+            Vector4f(unsafe { _mm_blendv_ps(if_false.0, if_true.0, mask.0) })
+        }
+        #[cfg(not(target_feature = "sse4.1"))]
+        {
+            // SAFETY: SSE2 is part of the x86_64 baseline.
+            Vector4f(unsafe {
+                _mm_or_ps(
+                    _mm_andnot_ps(mask.0, if_false.0),
+                    _mm_and_ps(if_true.0, mask.0),
+                )
+            })
+        }
+    }
+
+    #[inline(always)]
+    pub fn any_true(mask: Vector4f) -> bool {
+        // SAFETY: SSE2 is part of the x86_64 baseline.
+        unsafe { _mm_movemask_ps(mask.0) != 0 }
+    }
+
+    #[inline(always)]
+    pub fn all_true(mask: Vector4f) -> bool {
+        // SAFETY: SSE2 is part of the x86_64 baseline.
+        unsafe { _mm_movemask_ps(mask.0) == 0xF }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+mod imp {
+    use super::Vector4f;
+
+    #[inline(always)]
+    pub fn set(x: f32, y: f32, z: f32, w: f32) -> Vector4f {
+        Vector4f([x, y, z, w])
+    }
+
+    #[inline(always)]
+    pub fn splat(value: f32) -> Vector4f {
+        Vector4f([value; 4])
+    }
+
+    #[inline(always)]
+    pub fn to_array(v: Vector4f) -> [f32; 4] {
+        v.0
+    }
+
+    #[inline(always)]
+    fn map2(lhs: Vector4f, rhs: Vector4f, f: impl Fn(f32, f32) -> f32) -> Vector4f {
+        let [a0, a1, a2, a3] = lhs.0;
+        let [b0, b1, b2, b3] = rhs.0;
+        Vector4f([f(a0, b0), f(a1, b1), f(a2, b2), f(a3, b3)])
+    }
+
+    #[inline(always)]
+    fn bits2(lhs: Vector4f, rhs: Vector4f, f: impl Fn(u32, u32) -> u32) -> Vector4f {
+        map2(lhs, rhs, |a, b| f32::from_bits(f(a.to_bits(), b.to_bits())))
+    }
+
+    #[inline(always)]
+    fn mask_of(value: bool) -> f32 {
+        f32::from_bits(if value { 0xFFFF_FFFF } else { 0 })
+    }
+
+    pub fn add(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+        map2(lhs, rhs, |a, b| a + b)
+    }
+    pub fn sub(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+        map2(lhs, rhs, |a, b| a - b)
+    }
+    pub fn mul(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+        map2(lhs, rhs, |a, b| a * b)
+    }
+    pub fn div(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+        map2(lhs, rhs, |a, b| a / b)
+    }
+    pub fn and(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+        bits2(lhs, rhs, |a, b| a & b)
+    }
+    pub fn or(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+        bits2(lhs, rhs, |a, b| a | b)
+    }
+    pub fn xor(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+        bits2(lhs, rhs, |a, b| a ^ b)
+    }
+    pub fn and_not(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+        bits2(lhs, rhs, |a, b| !a & b)
+    }
+    pub fn equal(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+        map2(lhs, rhs, |a, b| mask_of(a == b))
+    }
+    pub fn not_equal(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+        map2(lhs, rhs, |a, b| mask_of(a != b))
+    }
+    pub fn less_than(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+        map2(lhs, rhs, |a, b| mask_of(a < b))
+    }
+    pub fn less_equal(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+        map2(lhs, rhs, |a, b| mask_of(a <= b))
+    }
+    pub fn greater_equal(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+        map2(lhs, rhs, |a, b| mask_of(a >= b))
+    }
+
+    pub fn sqrt(v: Vector4f) -> Vector4f {
+        let [x, y, z, w] = v.0;
+        Vector4f([x.sqrt(), y.sqrt(), z.sqrt(), w.sqrt()])
+    }
+
+    pub fn select(mask: Vector4f, if_true: Vector4f, if_false: Vector4f) -> Vector4f {
+        or(and_not(mask, if_false), and(if_true, mask))
+    }
+
+    pub fn any_true(mask: Vector4f) -> bool {
+        mask.0.iter().any(|lane| lane.to_bits() & 0x8000_0000 != 0)
+    }
+
+    pub fn all_true(mask: Vector4f) -> bool {
+        mask.0.iter().all(|lane| lane.to_bits() & 0x8000_0000 != 0)
+    }
+}
+
+impl Vector4f {
+    #[inline(always)]
+    pub fn new(x: f32, y: f32, z: f32, w: f32) -> Self {
+        imp::set(x, y, z, w)
+    }
+
+    /// `vector_set(value)`: all lanes to the same value.
+    #[inline(always)]
+    pub fn splat(value: f32) -> Self {
+        imp::splat(value)
+    }
+
+    #[inline(always)]
+    pub fn zero() -> Self {
+        imp::splat(0.0)
+    }
+
+    /// A lane value from raw bits (for masks and sign bits).
+    #[inline(always)]
+    pub fn splat_bits(bits: u32) -> Self {
+        imp::splat(f32::from_bits(bits))
+    }
+
+    /// `vector_load`: loads 4 floats; the pointer can be unaligned.
+    ///
+    /// # Safety
+    /// `ptr` must be valid for reads of 16 bytes.
+    #[inline(always)]
+    pub unsafe fn load(ptr: *const u8) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: the caller guarantees 16 readable bytes.
+            Self(unsafe { _mm_loadu_ps(ptr.cast::<f32>()) })
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            // SAFETY: the caller guarantees 16 readable bytes.
+            Self(unsafe { ptr.cast::<[f32; 4]>().read_unaligned() })
+        }
+    }
+
+    /// `vector_load3`: loads 3 floats, the w lane is 0.0.
+    ///
+    /// # Safety
+    /// `ptr` must be valid for reads of 12 bytes.
+    #[inline(always)]
+    pub unsafe fn load3(ptr: *const u8) -> Self {
+        // SAFETY: the caller guarantees 12 readable bytes.
+        let [x, y, z] = unsafe { ptr.cast::<[f32; 3]>().read_unaligned() };
+        Self::new(x, y, z, 0.0)
+    }
+
+    /// `vector_broadcast`: all lanes to the float at `ptr`.
+    ///
+    /// # Safety
+    /// `ptr` must be valid for reads of 4 bytes.
+    #[inline(always)]
+    pub unsafe fn broadcast(ptr: *const u8) -> Self {
+        // SAFETY: the caller guarantees 4 readable bytes.
+        Self::splat(unsafe { ptr.cast::<f32>().read_unaligned() })
+    }
+
+    /// `vector_store`
+    ///
+    /// # Safety
+    /// `ptr` must be valid for writes of 16 bytes.
+    #[inline(always)]
+    pub unsafe fn store(self, ptr: *mut u8) {
+        // SAFETY: the caller guarantees 16 writable bytes.
+        unsafe { ptr.cast::<[f32; 4]>().write_unaligned(self.to_array()) };
+    }
+
+    #[inline(always)]
+    pub fn to_array(self) -> [f32; 4] {
+        imp::to_array(self)
+    }
+
+    #[inline(always)]
+    pub fn x(self) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: SSE2 is part of the x86_64 baseline.
+            unsafe { _mm_cvtss_f32(self.0) }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            self.0[0]
+        }
+    }
+
+    #[inline(always)]
+    pub fn y(self) -> f32 {
+        self.dup_y().x()
+    }
+
+    #[inline(always)]
+    pub fn z(self) -> f32 {
+        self.dup_z().x()
+    }
+
+    #[inline(always)]
+    pub fn w(self) -> f32 {
+        self.dup_w().x()
+    }
+
+    #[inline(always)]
+    pub fn add(self, rhs: Self) -> Self {
+        imp::add(self, rhs)
+    }
+
+    #[inline(always)]
+    pub fn sub(self, rhs: Self) -> Self {
+        imp::sub(self, rhs)
+    }
+
+    #[inline(always)]
+    pub fn mul(self, rhs: Self) -> Self {
+        imp::mul(self, rhs)
+    }
+
+    #[inline(always)]
+    pub fn mul_scalar(self, rhs: f32) -> Self {
+        imp::mul(self, Self::splat(rhs))
+    }
+
+    #[inline(always)]
+    pub fn div(self, rhs: Self) -> Self {
+        imp::div(self, rhs)
+    }
+
+    /// `vector_mul_add(v0, v1, v2)` = `(v0 * v1) + v2`, two roundings.
+    #[inline(always)]
+    pub fn mul_add(self, v1: Self, v2: Self) -> Self {
+        imp::add(imp::mul(self, v1), v2)
+    }
+
+    /// `vector_mul_add(v0, s1, v2)` = `(v0 * s1) + v2`, two roundings.
+    #[inline(always)]
+    pub fn mul_add_scalar(self, s1: f32, v2: Self) -> Self {
+        imp::add(imp::mul(self, Self::splat(s1)), v2)
+    }
+
+    /// `vector_neg_mul_sub(v0, v1, v2)` = `v2 - (v0 * v1)`, two roundings.
+    #[inline(always)]
+    pub fn neg_mul_sub(self, v1: Self, v2: Self) -> Self {
+        imp::sub(v2, imp::mul(self, v1))
+    }
+
+    /// `vector_neg_mul_sub(v0, s1, v2)` = `v2 - (v0 * s1)`, two roundings.
+    #[inline(always)]
+    pub fn neg_mul_sub_scalar(self, s1: f32, v2: Self) -> Self {
+        imp::sub(v2, imp::mul(self, Self::splat(s1)))
+    }
+
+    /// `vector_lerp(start, end, alpha)` = `(end * alpha) + (start - (start * alpha))`.
+    #[inline(always)]
+    pub fn lerp(start: Self, end: Self, alpha: f32) -> Self {
+        end.mul_add_scalar(alpha, start.neg_mul_sub_scalar(alpha, start))
+    }
+
+    /// `vector_lerp(start, end, alpha_v)`
+    #[inline(always)]
+    pub fn lerp_v(start: Self, end: Self, alpha: Self) -> Self {
+        end.mul_add(alpha, start.neg_mul_sub(alpha, start))
+    }
+
+    #[inline(always)]
+    pub fn sqrt(self) -> Self {
+        imp::sqrt(self)
+    }
+
+    #[inline(always)]
+    pub fn abs(self) -> Self {
+        imp::and(self, Self::splat_bits(0x7FFF_FFFF))
+    }
+
+    #[inline(always)]
+    pub fn neg(self) -> Self {
+        imp::xor(self, Self::splat_bits(0x8000_0000))
+    }
+
+    #[inline(always)]
+    pub fn and(self, rhs: Self) -> Self {
+        imp::and(self, rhs)
+    }
+
+    #[inline(always)]
+    pub fn or(self, rhs: Self) -> Self {
+        imp::or(self, rhs)
+    }
+
+    #[inline(always)]
+    pub fn xor(self, rhs: Self) -> Self {
+        imp::xor(self, rhs)
+    }
+
+    /// `!self & rhs`
+    #[inline(always)]
+    pub fn and_not(self, rhs: Self) -> Self {
+        imp::and_not(self, rhs)
+    }
+
+    #[inline(always)]
+    pub fn equal(self, rhs: Self) -> Mask4f {
+        imp::equal(self, rhs)
+    }
+
+    #[inline(always)]
+    pub fn not_equal(self, rhs: Self) -> Mask4f {
+        imp::not_equal(self, rhs)
+    }
+
+    #[inline(always)]
+    pub fn less_than(self, rhs: Self) -> Mask4f {
+        imp::less_than(self, rhs)
+    }
+
+    #[inline(always)]
+    pub fn less_equal(self, rhs: Self) -> Mask4f {
+        imp::less_equal(self, rhs)
+    }
+
+    #[inline(always)]
+    pub fn greater_equal(self, rhs: Self) -> Mask4f {
+        imp::greater_equal(self, rhs)
+    }
+
+    /// `vector_select(mask, if_true, if_false)`
+    #[inline(always)]
+    pub fn select(mask: Mask4f, if_true: Self, if_false: Self) -> Self {
+        imp::select(mask, if_true, if_false)
+    }
+
+    #[inline(always)]
+    pub fn mask_any_true(self) -> bool {
+        imp::any_true(self)
+    }
+
+    #[inline(always)]
+    pub fn mask_all_true(self) -> bool {
+        imp::all_true(self)
+    }
+
+    #[inline(always)]
+    pub fn mask_not(self) -> Self {
+        imp::xor(self, Self::splat_bits(0xFFFF_FFFF))
+    }
+
+    /// `vector_mix<X, Y, Z, W>(a, b)` where X and Y read `a` and Z and W read `b`, as `_mm_shuffle_ps`.
+    #[inline(always)]
+    pub fn shuffle<const IMM: i32>(a: Self, b: Self) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: SSE2 is part of the x86_64 baseline.
+            Self(unsafe { _mm_shuffle_ps::<IMM>(a.0, b.0) })
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let lane = |v: Self, index: i32| v.0[(index & 3) as usize];
+            Self([
+                lane(a, IMM),
+                lane(a, IMM >> 2),
+                lane(b, IMM >> 4),
+                lane(b, IMM >> 6),
+            ])
+        }
+    }
+
+    #[inline(always)]
+    pub fn dup_x(self) -> Self {
+        Self::shuffle::<0x00>(self, self)
+    }
+
+    #[inline(always)]
+    pub fn dup_y(self) -> Self {
+        Self::shuffle::<0x55>(self, self)
+    }
+
+    #[inline(always)]
+    pub fn dup_z(self) -> Self {
+        Self::shuffle::<0xAA>(self, self)
+    }
+
+    #[inline(always)]
+    pub fn dup_w(self) -> Self {
+        Self::shuffle::<0xFF>(self, self)
+    }
+
+    /// `vector_round_symmetric`: rounds half away from zero.
+    #[inline(always)]
+    pub fn round_symmetric(self) -> Self {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+        {
+            // SAFETY: the `sse4.1` target feature is enabled at compile time.
+            unsafe {
+                let sign_mask = _mm_set_ps1(-0.0);
+                let sign = _mm_and_ps(self.0, sign_mask);
+                let integer_part =
+                    _mm_round_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(self.0);
+                let abs_fraction = _mm_andnot_ps(sign_mask, _mm_sub_ps(self.0, integer_part));
+                let is_fraction_half_or_more = _mm_cmpge_ps(abs_fraction, _mm_set_ps1(0.5));
+                let bias = _mm_and_ps(is_fraction_half_or_more, _mm_or_ps(sign, _mm_set_ps1(1.0)));
+                let result = _mm_add_ps(integer_part, bias);
+                Self(_mm_or_ps(result, sign))
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+        {
+            let [x, y, z, w] = self.to_array();
+            Self::new(x.round(), y.round(), z.round(), w.round())
+        }
+    }
+}
+
+/// `RTM_MATRIXF_TRANSPOSE_4X4`: rows to columns.
+#[inline(always)]
+pub fn transpose_4x4(r0: Vector4f, r1: Vector4f, r2: Vector4f, r3: Vector4f) -> [Vector4f; 4] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is part of the x86_64 baseline.
+        unsafe {
+            let tmp0 = _mm_unpacklo_ps(r0.0, r1.0);
+            let tmp1 = _mm_unpacklo_ps(r2.0, r3.0);
+            let tmp2 = _mm_unpackhi_ps(r0.0, r1.0);
+            let tmp3 = _mm_unpackhi_ps(r2.0, r3.0);
+            [
+                Vector4f(_mm_movelh_ps(tmp0, tmp1)),
+                Vector4f(_mm_movehl_ps(tmp1, tmp0)),
+                Vector4f(_mm_movelh_ps(tmp2, tmp3)),
+                Vector4f(_mm_movehl_ps(tmp3, tmp2)),
+            ]
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let [a0, a1, a2, a3] = r0.0;
+        let [b0, b1, b2, b3] = r1.0;
+        let [c0, c1, c2, c3] = r2.0;
+        let [d0, d1, d2, d3] = r3.0;
+        [
+            Vector4f([a0, b0, c0, d0]),
+            Vector4f([a1, b1, c1, d1]),
+            Vector4f([a2, b2, c2, d2]),
+            Vector4f([a3, b3, c3, d3]),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arithmetic_matches_scalar_order() {
+        let a = Vector4f::new(1.0, -2.0, 3.5, 0.25);
+        let b = Vector4f::new(0.5, 4.0, -1.0, 8.0);
+        let c = Vector4f::new(10.0, 20.0, 30.0, 40.0);
+        assert_eq!(a.add(b).to_array(), [1.5, 2.0, 2.5, 8.25]);
+        assert_eq!(a.mul(b).to_array(), [0.5, -8.0, -3.5, 2.0]);
+        assert_eq!(a.mul_add(b, c).to_array(), [10.5, 12.0, 26.5, 42.0]);
+        assert_eq!(a.neg_mul_sub(b, c).to_array(), [9.5, 28.0, 33.5, 38.0]);
+        assert_eq!(a.abs().to_array(), [1.0, 2.0, 3.5, 0.25]);
+        assert_eq!(a.dup_z().to_array(), [3.5; 4]);
+        assert_eq!((a.x(), a.y(), a.z(), a.w()), (1.0, -2.0, 3.5, 0.25));
+    }
+
+    #[test]
+    fn lerp_uses_rtm_formula() {
+        let start = Vector4f::new(1.0, 2.0, 3.0, 4.0);
+        let end = Vector4f::new(5.0, 6.0, 7.0, 8.0);
+        let alpha = 0.3_f32;
+        let expected: Vec<f32> = [(1.0_f32, 5.0_f32), (2.0, 6.0), (3.0, 7.0), (4.0, 8.0)]
+            .iter()
+            .map(|&(s, e)| (e * alpha) + (s - (s * alpha)))
+            .collect();
+        assert_eq!(
+            Vector4f::lerp(start, end, alpha).to_array().to_vec(),
+            expected
+        );
+    }
+
+    #[test]
+    fn select_and_masks() {
+        let a = Vector4f::new(1.0, 2.0, 3.0, 4.0);
+        let b = Vector4f::new(4.0, 2.0, 1.0, 5.0);
+        let mask = a.less_than(b);
+        assert!(mask.mask_any_true());
+        assert!(!mask.mask_all_true());
+        assert_eq!(
+            Vector4f::select(mask, a, b).to_array(),
+            [1.0, 2.0, 1.0, 4.0]
+        );
+    }
+
+    #[test]
+    fn round_symmetric_rounds_half_away_from_zero() {
+        let v = Vector4f::new(-2.5, -0.4, 0.5, 1.49);
+        assert_eq!(v.round_symmetric().to_array(), [-3.0, -0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn transpose() {
+        let rows = [
+            Vector4f::new(0.0, 1.0, 2.0, 3.0),
+            Vector4f::new(4.0, 5.0, 6.0, 7.0),
+            Vector4f::new(8.0, 9.0, 10.0, 11.0),
+            Vector4f::new(12.0, 13.0, 14.0, 15.0),
+        ];
+        let [c0, c1, c2, c3] = transpose_4x4(rows[0], rows[1], rows[2], rows[3]);
+        assert_eq!(c0.to_array(), [0.0, 4.0, 8.0, 12.0]);
+        assert_eq!(c1.to_array(), [1.0, 5.0, 9.0, 13.0]);
+        assert_eq!(c2.to_array(), [2.0, 6.0, 10.0, 14.0]);
+        assert_eq!(c3.to_array(), [3.0, 7.0, 11.0, 15.0]);
+    }
+}
