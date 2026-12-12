@@ -47,3 +47,19 @@ pub fn compress_track_list(
     }
     compress_scalar_track_list(track_list, settings)
 }
+
+/// `convert_track_list(track_array, compressed_tracks)`: lossless compression that keeps the
+/// names, parents and descriptions, thus the tracks convert back to raw tracks.
+///
+/// # Errors
+/// When the track list is invalid or when some samples are not finite.
+pub fn convert_track_list(track_list: &TrackArray) -> Result<Vec<u8>, CompressError> {
+    let mut settings = CompressionSettings::default();
+    // C++ uses the legacy `vqvf` error metric in the local space and the `vqvf` runtime type
+    // otherwise: neither changes lossless compression.
+    settings.metadata.include_track_list_name = true;
+    settings.metadata.include_track_names = true;
+    settings.metadata.include_parent_track_indices = true;
+    settings.metadata.include_track_descriptions = true;
+    compress_track_list(track_list, &settings)
+}

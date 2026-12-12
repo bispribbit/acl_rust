@@ -8,7 +8,7 @@ pub mod settings;
 pub mod track;
 pub mod track_array;
 
-pub use compress::{CompressError, compress_track_list};
+pub use compress::{CompressError, compress_track_list, convert_track_list};
 pub use convert::{ConvertError, convert_to_track_array};
 pub use settings::{
     AdditiveClipFormat, CompressionDatabaseSettings, CompressionKeyframeStrippingSettings,

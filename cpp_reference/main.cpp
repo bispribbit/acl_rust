@@ -631,8 +631,6 @@ namespace
 			settings.metadata.include_track_descriptions = true;
 			settings.metadata.include_contributing_error = true;
 		}
-		acl::qvvf_transform_error_metric error_metric;
-		settings.error_metric = &error_metric;
 		for (const fs::path& path : files)
 		{
 			const std::string name = path.filename().string();
@@ -644,7 +642,9 @@ namespace
 			}
 			acl::compressed_tracks* out = nullptr;
 			acl::output_stats stats;
-			const acl::error_result result = acl::compress_track_list(allocator, tracks, settings, out, stats);
+			const acl::error_result result = std::strcmp(mode, "raw") == 0
+				? acl::convert_track_list(allocator, tracks, out)
+				: acl::compress_track_list(allocator, tracks, settings, out, stats);
 			if (result.any())
 			{
 				std::printf("%s error %s\n", name.c_str(), result.c_str());

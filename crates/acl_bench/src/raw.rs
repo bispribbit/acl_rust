@@ -303,7 +303,12 @@ pub fn compress(mode: &str, out_dir: &str, files: &[PathBuf]) -> anyhow::Result<
             println!("{name} invalid");
             continue;
         };
-        match acl::compression::compress_track_list(&tracks, &settings) {
+        let result = if mode == "raw" {
+            acl::compression::convert_track_list(&tracks)
+        } else {
+            acl::compression::compress_track_list(&tracks, &settings)
+        };
+        match result {
             Ok(bytes) => {
                 let size = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
                 let hash = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
