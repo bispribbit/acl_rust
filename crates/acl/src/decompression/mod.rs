@@ -18,7 +18,7 @@
 mod animated_cache;
 mod constant_cache;
 pub(crate) mod context;
-mod scalar;
+pub(crate) mod scalar;
 pub mod settings;
 mod steps;
 pub mod track_writer;

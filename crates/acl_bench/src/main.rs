@@ -472,6 +472,7 @@ fn main() -> anyhow::Result<()> {
             let cold = rest.first().is_some_and(|arg| arg == "--cold");
             bench(&collect_clips(if cold { &rest[1..] } else { rest })?, cold)
         }
+        Some((command, rest)) if command == "convert" => raw::convert(&collect_clips(rest)?),
         Some((command, rest)) if command == "read_raw" => raw::read_raw(&raw::collect_sjson(rest)?),
         _ => bail!(
             "usage: acl_bench info | dump [--all] | bench [--cold] <clip.acl | dir>... | read_raw <file.sjson | dir>..."

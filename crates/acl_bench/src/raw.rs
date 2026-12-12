@@ -231,3 +231,29 @@ pub fn read_raw(files: &[PathBuf]) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// `convert`: converts compressed clips back to raw tracks, prints a hash of the raw tracks.
+pub fn convert(clips: &[PathBuf]) -> anyhow::Result<()> {
+    for path in clips {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let bytes =
+            std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+        let buffer = acl::core::AlignedBuffer::from_bytes(&bytes);
+        let Ok(tracks) = acl::core::CompressedTracks::new(buffer.as_bytes(), true) else {
+            println!("{name} invalid");
+            continue;
+        };
+        match acl::compression::convert_to_track_array(tracks) {
+            Ok(list) => {
+                let mut hasher = RawHasher(Fnv1a64::new());
+                hasher.add_track_list(&list);
+                println!("{name} ok {:016x}", hasher.0.0);
+            }
+            Err(error) => println!("{name} error {error}"),
+        }
+    }
+    Ok(())
+}

@@ -10,6 +10,7 @@
 #include <acl/core/track_writer.h>
 #include <acl/decompression/decompress.h>
 #include <acl/io/clip_reader.h>
+#include <acl/compression/convert.h>
 
 #include <rtm/quatf.h>
 #include <rtm/vector4f.h>
@@ -554,6 +555,33 @@ namespace
 		}
 		return 0;
 	}
+
+	// convert: converts compressed clips back to raw tracks, prints a hash of the raw tracks
+	int convert(const std::vector<fs::path>& clips)
+	{
+		acl::ansi_allocator allocator;
+		for (const fs::path& path : clips)
+		{
+			clip_buffer clip;
+			const std::string name = path.filename().string();
+			if (!load_clip(path, clip))
+			{
+				std::printf("%s invalid\n", name.c_str());
+				continue;
+			}
+			acl::track_array track_list;
+			const acl::error_result result = acl::convert_track_list(allocator, *clip.tracks, track_list);
+			if (result.any())
+			{
+				std::printf("%s error %s\n", name.c_str(), result.c_str());
+				continue;
+			}
+			raw_hasher hasher;
+			hasher.add_track_list(track_list);
+			std::printf("%s ok %016llx\n", name.c_str(), static_cast<unsigned long long>(hasher.hash.value));
+		}
+		return 0;
+	}
 }
 
 int main(int argc, char** argv)
@@ -571,6 +599,9 @@ int main(int argc, char** argv)
 		const bool cold = std::strcmp(argv[2], "--cold") == 0;
 		return bench(collect_clips(argc, argv, cold ? 3 : 2), cold);
 	}
+
+	if (argc >= 3 && std::strcmp(argv[1], "convert") == 0)
+		return convert(collect_clips(argc, argv, 2));
 
 	if (argc >= 3 && std::strcmp(argv[1], "read_raw") == 0)
 		return read_raw(collect_files(argc, argv, 2, ".sjson"));

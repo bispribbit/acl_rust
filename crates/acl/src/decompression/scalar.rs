@@ -787,3 +787,67 @@ fn decompress_track_typed<S: DecompressionSettings, W: TrackWriter, T: ScalarSam
 
     value.write(writer, track_index);
 }
+
+/// `get_compressed_sample_interpolator`: the interpolator of a sample of compressed scalar tracks,
+/// `false` for constant and `true` for linear.
+pub(crate) fn compressed_sample_is_linear(
+    tracks: &CompressedTracks<'_>,
+    track_index: u32,
+    sample_index: u32,
+) -> bool {
+    let bytes = tracks.bytes();
+    let header = |offset: usize| {
+        bytes
+            .get(SCALAR_HEADER_OFFSET + offset..SCALAR_HEADER_OFFSET + offset + 4)
+            .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let metadata_offset = SCALAR_HEADER_OFFSET + header(scalar_header::METADATA_PER_TRACK) as usize;
+    let metadata = |index: u32| {
+        bytes
+            .get(metadata_offset + index as usize)
+            .copied()
+            .unwrap_or(0)
+    };
+    let mode = |packed: u8| (packed >> 5) & 3;
+
+    match mode(metadata(track_index)) {
+        INTERPOLATION_MODE_CONSTANT => return false,
+        INTERPOLATION_MODE_MIXED => {}
+        _ => return true,
+    }
+
+    // Each sample stores its interpolator before its value, find where the track starts in the frame
+    let bit_rates: &[u8] = if tracks.version() == CompressedTracksVersion::V02_00_00 {
+        &BIT_RATE_NUM_BITS_V0
+    } else {
+        &BIT_RATE_NUM_BITS
+    };
+    let num_components = tracks.track_type().num_scalar_components();
+    let mut track_bit_offset = 0;
+    for scan_track_index in 0..track_index {
+        let packed = metadata(scan_track_index);
+        let num_bits = u32::from(
+            bit_rates
+                .get(usize::from(packed & 31))
+                .copied()
+                .unwrap_or(0),
+        );
+        track_bit_offset += num_bits * num_components;
+        if mode(packed) == INTERPOLATION_MODE_MIXED && num_bits != 0 {
+            track_bit_offset += NUM_SAMPLE_INTERPOLATOR_BITS;
+        }
+    }
+    let bit_offset = sample_index * header(scalar_header::NUM_BITS_PER_FRAME) + track_bit_offset;
+    let animated_offset =
+        SCALAR_HEADER_OFFSET + header(scalar_header::TRACK_ANIMATED_VALUES) as usize;
+    let byte_offset = animated_offset + (bit_offset / 8) as usize;
+    let mut packed = [0_u8; 4];
+    for (i, b) in packed.iter_mut().enumerate() {
+        *b = bytes.get(byte_offset + i).copied().unwrap_or(0);
+    }
+    let packed_u32 = u32::from_be_bytes(packed);
+    let bit_shift = 32 - NUM_SAMPLE_INTERPOLATOR_BITS;
+    let interpolator =
+        (packed_u32 >> (bit_shift - (bit_offset % 8))) & ((1 << NUM_SAMPLE_INTERPOLATOR_BITS) - 1);
+    interpolator == INTERPOLATOR_LINEAR
+}

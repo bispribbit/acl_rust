@@ -155,6 +155,11 @@ impl fmt::Debug for CompressedTracks<'_> {
 }
 
 impl<'a> CompressedTracks<'a> {
+    /// The bytes of the compressed tracks.
+    pub const fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
     /// `make_compressed_tracks` followed by `is_valid(check_hash)`.
     pub fn new(bytes: &'a [u8], check_hash: bool) -> Result<Self, CompressedTracksError> {
         if bytes.len() < SUB_HEADER_OFFSET {
@@ -383,7 +388,7 @@ impl<'a> CompressedTracks<'a> {
         self.bytes.len() - OPTIONAL_METADATA_HEADER_SIZE
     }
 
-    fn metadata_field(&self, field_index: usize) -> Option<u32> {
+    pub(crate) fn metadata_field(&self, field_index: usize) -> Option<u32> {
         if !self.has_metadata() {
             return None;
         }
