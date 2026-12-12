@@ -1,0 +1,169 @@
+//! Transform types of RTM: `vqvf` (rotation, translation, 3D scale), `vqf` (rotation, translation)
+//! and `vqsf` (rotation, translation, uniform scale).
+
+use super::{Quatf, Vector4f};
+
+/// A rotation, a translation and a 3D scale (`rtm::vqvf`).
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Vqvf {
+    pub rotation: Quatf,
+    pub translation: Vector4f,
+    pub scale: Vector4f,
+}
+
+impl Vqvf {
+    pub fn identity() -> Self {
+        Self {
+            rotation: Quatf::identity(),
+            translation: Vector4f::zero(),
+            scale: Vector4f::splat(1.0),
+        }
+    }
+
+    /// `rtm::vqv_is_finite`: every component of the rotation and every xyz component is finite.
+    pub fn is_finite(&self) -> bool {
+        quat_is_finite(self.rotation)
+            && vector_is_finite3(self.translation)
+            && vector_is_finite3(self.scale)
+    }
+}
+
+impl Default for Vqvf {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+/// A rotation and a translation (`rtm::vqf`).
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Vqf {
+    pub rotation: Quatf,
+    pub translation: Vector4f,
+}
+
+impl Vqf {
+    pub fn identity() -> Self {
+        Self {
+            rotation: Quatf::identity(),
+            translation: Vector4f::zero(),
+        }
+    }
+}
+
+impl Default for Vqf {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+/// A rotation, a translation in xyz and a uniform scale in w (`rtm::vqsf`).
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Vqsf {
+    pub rotation: Quatf,
+    pub translation_scale: Vector4f,
+}
+
+impl Vqsf {
+    pub fn identity() -> Self {
+        Self {
+            rotation: Quatf::identity(),
+            translation_scale: Vector4f::new(0.0, 0.0, 0.0, 1.0),
+        }
+    }
+
+    /// `rtm::vqs_set(rotation, translation, scale)`.
+    pub fn new(rotation: Quatf, translation: Vector4f, scale: f32) -> Self {
+        let [x, y, z, _] = translation.to_array();
+        Self {
+            rotation,
+            translation_scale: Vector4f::new(x, y, z, scale),
+        }
+    }
+
+    pub fn translation(&self) -> Vector4f {
+        self.translation_scale
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.translation_scale.w()
+    }
+}
+
+impl Default for Vqsf {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+/// `rtm::quat_is_finite`.
+pub fn quat_is_finite(q: Quatf) -> bool {
+    q.to_array().iter().all(|v| v.is_finite())
+}
+
+/// `rtm::vector_is_finite3`.
+pub fn vector_is_finite3(v: Vector4f) -> bool {
+    let [x, y, z, _] = v.to_array();
+    x.is_finite() && y.is_finite() && z.is_finite()
+}
+
+/// `rtm::quat_length_squared`: `(x*x + z*z) + (y*y + w*w)`, the order of the SSE2 dot product.
+pub fn quat_length_squared(q: Quatf) -> f32 {
+    let [x, y, z, w] = q.to_array();
+    (x * x + z * z) + (y * y + w * w)
+}
+
+/// `rtm::quat_is_normalized`.
+pub fn quat_is_normalized(q: Quatf, threshold: f32) -> bool {
+    (quat_length_squared(q) - 1.0).abs() <= threshold
+}
+
+/// `rtm::quat_normalize_deterministic`: the length is computed in a fixed order and its square root
+/// in double precision, so the result is the same on every platform.
+pub fn quat_normalize_deterministic(input: Quatf) -> Quatf {
+    let [x, y, z, w] = input.to_array();
+    let x_sq = core::hint::black_box(x * x);
+    let y_sq = core::hint::black_box(y * y);
+    let z_sq = core::hint::black_box(z * z);
+    let w_sq = core::hint::black_box(w * w);
+    let sum_xy_sq = core::hint::black_box(x_sq + y_sq);
+    let sum_zw_sq = core::hint::black_box(z_sq + w_sq);
+    let len_sq = sum_xy_sq + sum_zw_sq;
+    let len = f64::from(len_sq).sqrt() as f32;
+    Quatf::from_vector(input.to_vector().div(Vector4f::splat(len)))
+}
+
+/// `rtm::quat_cast(quatd)`: rounds each component to the nearest float.
+pub fn quat_from_f64(values: [f64; 4]) -> Quatf {
+    Quatf::new(
+        values[0] as f32,
+        values[1] as f32,
+        values[2] as f32,
+        values[3] as f32,
+    )
+}
+
+/// `rtm::vector_cast(vector4d)` of an xyz vector: w is 0.
+pub fn vector3_from_f64(values: [f64; 3]) -> Vector4f {
+    Vector4f::new(values[0] as f32, values[1] as f32, values[2] as f32, 0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_deterministic() {
+        let q = quat_normalize_deterministic(Quatf::new(0.0, 0.0, 0.0, 2.0));
+        assert_eq!(q.to_array(), [0.0, 0.0, 0.0, 1.0], "unit");
+        assert!(
+            quat_is_normalized(
+                quat_normalize_deterministic(Quatf::new(1.0, 2.0, 3.0, 4.0)),
+                0.00001
+            ),
+            "normalized"
+        );
+    }
+}

@@ -4,13 +4,17 @@ use super::settings::DecompressionSettings;
 use super::track_writer::TrackWriter;
 use crate::core::compressed_tracks::CompressedTracks;
 use crate::core::interpolation::{
-    apply_rounding_policy, find_constant_interpolation_alpha, find_linear_interpolation_samples_with_sample_rate,
+    apply_rounding_policy, find_constant_interpolation_alpha,
+    find_linear_interpolation_samples_with_sample_rate,
 };
-use crate::core::types::{CompressedTracksVersion, SampleLoopingPolicy, SampleRoundingPolicy, TrackType};
+use crate::core::types::{
+    CompressedTracksVersion, SampleLoopingPolicy, SampleRoundingPolicy, TrackType,
+};
 use crate::math::Vector4f;
 use crate::math::packing::{
-    unpack_scalarf_32_unsafe, unpack_scalarf_uxx_unsafe, unpack_vector2_64_unsafe, unpack_vector2_uxx_unsafe,
-    unpack_vector3_96_unsafe, unpack_vector3_uxx_unsafe, unpack_vector4_128_unsafe, unpack_vector4_uxx_unsafe,
+    unpack_scalarf_32_unsafe, unpack_scalarf_uxx_unsafe, unpack_vector2_64_unsafe,
+    unpack_vector2_uxx_unsafe, unpack_vector3_96_unsafe, unpack_vector3_uxx_unsafe,
+    unpack_vector4_128_unsafe, unpack_vector4_uxx_unsafe,
 };
 
 /// Byte offset of the `scalar_tracks_header` from the start of the buffer.
@@ -26,9 +30,13 @@ mod scalar_header {
 }
 
 /// `k_bit_rate_num_bits_v0`: used by ACL 2.0.
-const BIT_RATE_NUM_BITS_V0: [u8; 19] = [0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 32];
+const BIT_RATE_NUM_BITS_V0: [u8; 19] = [
+    0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 32,
+];
 /// `k_bit_rate_num_bits`: used by ACL 2.1 and later.
-const BIT_RATE_NUM_BITS: [u8; 25] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 32];
+const BIT_RATE_NUM_BITS: [u8; 25] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 32,
+];
 
 /// `k_num_sample_interpolator_bits`
 const NUM_SAMPLE_INTERPOLATOR_BITS: u32 = 1;
@@ -125,17 +133,25 @@ impl ScalarContext {
     /// A pointer into the buffer from an offset relative to the scalar header.
     #[inline(always)]
     fn scalar_header_ptr(&self, offset_field: usize) -> *const u8 {
-        self.tracks.wrapping_add(SCALAR_HEADER_OFFSET + self.scalar_header_u32(offset_field) as usize)
+        self.tracks
+            .wrapping_add(SCALAR_HEADER_OFFSET + self.scalar_header_u32(offset_field) as usize)
     }
 
     #[inline(always)]
     fn bit_rate_table(&self) -> &'static [u8] {
-        if self.version() == CompressedTracksVersion::V02_00_00 { &BIT_RATE_NUM_BITS_V0 } else { &BIT_RATE_NUM_BITS }
+        if self.version() == CompressedTracksVersion::V02_00_00 {
+            &BIT_RATE_NUM_BITS_V0
+        } else {
+            &BIT_RATE_NUM_BITS
+        }
     }
 }
 
 /// `initialize_v0`. Returns false when the settings do not support the clip.
-pub(crate) fn initialize<S: DecompressionSettings>(context: &mut ScalarContext, tracks: &CompressedTracks<'_>) -> bool {
+pub(crate) fn initialize<S: DecompressionSettings>(
+    context: &mut ScalarContext,
+    tracks: &CompressedTracks<'_>,
+) -> bool {
     if !S::are_extended_samples_supported() && tracks.has_extended_samples() {
         return false;
     }
@@ -176,7 +192,11 @@ pub(crate) fn set_looping_policy<S: DecompressionSettings>(
 
 /// `seek_v0`
 #[inline(always)]
-pub(crate) fn seek<S: DecompressionSettings>(context: &mut ScalarContext, mut sample_time: f32, rounding_policy: SampleRoundingPolicy) {
+pub(crate) fn seek<S: DecompressionSettings>(
+    context: &mut ScalarContext,
+    mut sample_time: f32,
+    rounding_policy: SampleRoundingPolicy,
+) {
     let num_samples = context.num_samples();
     if num_samples == 0 {
         return; // Empty track list
@@ -194,11 +214,20 @@ pub(crate) fn seek<S: DecompressionSettings>(context: &mut ScalarContext, mut sa
     context.sample_time = sample_time;
 
     // If the wrap looping policy isn't supported, use our statically known value
-    let looping_policy = if S::is_wrapping_supported() { context.looping_policy } else { SampleLoopingPolicy::Clamp };
+    let looping_policy = if S::is_wrapping_supported() {
+        context.looping_policy
+    } else {
+        SampleLoopingPolicy::Clamp
+    };
 
     let sample_rate = context.sample_rate();
-    let samples =
-        find_linear_interpolation_samples_with_sample_rate(num_samples, sample_rate, sample_time, rounding_policy, looping_policy);
+    let samples = find_linear_interpolation_samples_with_sample_rate(
+        num_samples,
+        sample_rate,
+        sample_time,
+        rounding_policy,
+        looping_policy,
+    );
     context.interpolation_alpha = samples.interpolation_alpha;
 
     if S::are_extended_samples_supported() && context.has_extended_samples() {
@@ -226,7 +255,12 @@ pub(crate) fn seek<S: DecompressionSettings>(context: &mut ScalarContext, mut sa
 unsafe fn unpack_sample_interpolator(packed_data: *const u8, bit_offset: u32) -> u32 {
     let byte_offset = (bit_offset / 8) as usize;
     // SAFETY: the caller guarantees 4 readable bytes.
-    let packed_u32 = u32::from_be_bytes(unsafe { packed_data.add(byte_offset).cast::<[u8; 4]>().read_unaligned() });
+    let packed_u32 = u32::from_be_bytes(unsafe {
+        packed_data
+            .add(byte_offset)
+            .cast::<[u8; 4]>()
+            .read_unaligned()
+    });
     let interpolator_mask = (1 << NUM_SAMPLE_INTERPOLATOR_BITS) - 1;
     let bit_shift = 32 - NUM_SAMPLE_INTERPOLATOR_BITS;
     (packed_u32 >> (bit_shift - (bit_offset % 8))) & interpolator_mask
@@ -285,7 +319,12 @@ impl ScalarSample for f32 {
     #[inline(always)]
     unsafe fn remap(self, range: *const f32, extent_offset: usize) -> Self {
         // SAFETY: the caller guarantees the reads are in bounds.
-        let (range_min, range_extent) = unsafe { (range.read_unaligned(), range.add(extent_offset).read_unaligned()) };
+        let (range_min, range_extent) = unsafe {
+            (
+                range.read_unaligned(),
+                range.add(extent_offset).read_unaligned(),
+            )
+        };
         self * range_extent + range_min
     }
 
@@ -346,8 +385,12 @@ impl<const N: u32, const IS_VECTOR4: bool> ScalarSample for VectorSample<N, IS_V
     #[inline(always)]
     unsafe fn remap(self, range: *const f32, extent_offset: usize) -> Self {
         // SAFETY: the caller guarantees the reads are in bounds.
-        let (range_min, range_extent) =
-            unsafe { (Vector4f::load(range.cast::<u8>()), Vector4f::load(range.add(extent_offset).cast::<u8>())) };
+        let (range_min, range_extent) = unsafe {
+            (
+                Vector4f::load(range.cast::<u8>()),
+                Vector4f::load(range.add(extent_offset).cast::<u8>()),
+            )
+        };
         Self(self.0.mul_add(range_extent, range_min))
     }
 
@@ -379,7 +422,10 @@ impl<const N: u32, const IS_VECTOR4: bool> ScalarSample for VectorSample<N, IS_V
 
 /// `decompress_tracks_v0`
 #[inline(always)]
-pub(crate) fn decompress_tracks<S: DecompressionSettings, W: TrackWriter>(context: &ScalarContext, writer: &mut W) {
+pub(crate) fn decompress_tracks<S: DecompressionSettings, W: TrackWriter>(
+    context: &ScalarContext,
+    writer: &mut W,
+) {
     if context.num_tracks() == 0 {
         return; // Empty track list
     }
@@ -391,13 +437,21 @@ pub(crate) fn decompress_tracks<S: DecompressionSettings, W: TrackWriter>(contex
     let track_type = context.track_type();
     if track_type == TrackType::Float1f as u8 && S::is_track_type_supported(TrackType::Float1f) {
         decompress_tracks_typed::<S, W, f32>(context, writer);
-    } else if track_type == TrackType::Float2f as u8 && S::is_track_type_supported(TrackType::Float2f) {
+    } else if track_type == TrackType::Float2f as u8
+        && S::is_track_type_supported(TrackType::Float2f)
+    {
         decompress_tracks_typed::<S, W, VectorSample<2, false>>(context, writer);
-    } else if track_type == TrackType::Float3f as u8 && S::is_track_type_supported(TrackType::Float3f) {
+    } else if track_type == TrackType::Float3f as u8
+        && S::is_track_type_supported(TrackType::Float3f)
+    {
         decompress_tracks_typed::<S, W, VectorSample<3, false>>(context, writer);
-    } else if track_type == TrackType::Float4f as u8 && S::is_track_type_supported(TrackType::Float4f) {
+    } else if track_type == TrackType::Float4f as u8
+        && S::is_track_type_supported(TrackType::Float4f)
+    {
         decompress_tracks_typed::<S, W, VectorSample<4, false>>(context, writer);
-    } else if track_type == TrackType::Vector4f as u8 && S::is_track_type_supported(TrackType::Vector4f) {
+    } else if track_type == TrackType::Vector4f as u8
+        && S::is_track_type_supported(TrackType::Vector4f)
+    {
         decompress_tracks_typed::<S, W, VectorSample<4, true>>(context, writer);
     }
 }
@@ -420,19 +474,37 @@ impl AlphasPerPolicy {
             let ceil_alpha = apply_rounding_policy(alpha, SampleRoundingPolicy::Ceil);
             let nearest_alpha = apply_rounding_policy(alpha, SampleRoundingPolicy::Nearest);
             // In case per_track is returned, we interpolate
-            interpolation = [no_rounding_alpha, floor_alpha, ceil_alpha, nearest_alpha, no_rounding_alpha];
+            interpolation = [
+                no_rounding_alpha,
+                floor_alpha,
+                ceil_alpha,
+                nearest_alpha,
+                no_rounding_alpha,
+            ];
 
             if S::are_extended_samples_supported() {
                 let constant_none_alpha = context.constant_interpolation_alpha;
-                constant = [constant_none_alpha, floor_alpha, ceil_alpha, nearest_alpha, constant_none_alpha];
+                constant = [
+                    constant_none_alpha,
+                    floor_alpha,
+                    ceil_alpha,
+                    nearest_alpha,
+                    constant_none_alpha,
+                ];
             }
         }
-        Self { interpolation, constant }
+        Self {
+            interpolation,
+            constant,
+        }
     }
 }
 
 #[inline(always)]
-fn decompress_tracks_typed<S: DecompressionSettings, W: TrackWriter, T: ScalarSample>(context: &ScalarContext, writer: &mut W) {
+fn decompress_tracks_typed<S: DecompressionSettings, W: TrackWriter, T: ScalarSample>(
+    context: &ScalarContext,
+    writer: &mut W,
+) {
     let num_tracks = context.num_tracks();
     let interpolation_alpha = context.interpolation_alpha;
     let constant_interpolation_alpha = context.constant_interpolation_alpha;
@@ -440,8 +512,12 @@ fn decompress_tracks_typed<S: DecompressionSettings, W: TrackWriter, T: ScalarSa
     let alphas_per_policy = AlphasPerPolicy::new::<S>(context);
 
     let per_track_metadata = context.scalar_header_ptr(scalar_header::METADATA_PER_TRACK);
-    let mut constant_values = context.scalar_header_ptr(scalar_header::TRACK_CONSTANT_VALUES).cast::<f32>();
-    let mut range_values = context.scalar_header_ptr(scalar_header::TRACK_RANGE_VALUES).cast::<f32>();
+    let mut constant_values = context
+        .scalar_header_ptr(scalar_header::TRACK_CONSTANT_VALUES)
+        .cast::<f32>();
+    let mut range_values = context
+        .scalar_header_ptr(scalar_header::TRACK_RANGE_VALUES)
+        .cast::<f32>();
     let animated_values = context.scalar_header_ptr(scalar_header::TRACK_ANIMATED_VALUES);
 
     let mut track_bit_offset0 = context.key_frame_bit_offsets[0];
@@ -454,11 +530,23 @@ fn decompress_tracks_typed<S: DecompressionSettings, W: TrackWriter, T: ScalarSa
         // SAFETY: the metadata holds one byte per track.
         let metadata = unsafe { *per_track_metadata.add(track_index as usize) };
         let bit_rate = metadata & 31;
-        let interpolation_mode = if S::are_extended_samples_supported() { (metadata >> 5) & 3 } else { 0 };
+        let interpolation_mode = if S::are_extended_samples_supported() {
+            (metadata >> 5) & 3
+        } else {
+            0
+        };
         let has_sample_interpolators = interpolation_mode == INTERPOLATION_MODE_MIXED;
-        let track_interpolator =
-        if interpolation_mode == INTERPOLATION_MODE_CONSTANT { INTERPOLATOR_CONSTANT } else { INTERPOLATOR_LINEAR };
-        let num_bits_per_component = u32::from(num_bits_at_bit_rate.get(usize::from(bit_rate)).copied().unwrap_or(0));
+        let track_interpolator = if interpolation_mode == INTERPOLATION_MODE_CONSTANT {
+            INTERPOLATOR_CONSTANT
+        } else {
+            INTERPOLATOR_LINEAR
+        };
+        let num_bits_per_component = u32::from(
+            num_bits_at_bit_rate
+                .get(usize::from(bit_rate))
+                .copied()
+                .unwrap_or(0),
+        );
 
         let mut alpha = interpolation_alpha;
         let mut constant_alpha = constant_interpolation_alpha;
@@ -494,14 +582,24 @@ fn decompress_tracks_typed<S: DecompressionSettings, W: TrackWriter, T: ScalarSa
                     value0 = T::unpack_raw(animated_values, track_bit_offset0);
                     value1 = T::unpack_raw(animated_values, track_bit_offset1);
                 } else {
-                    value0 = T::unpack_uxx(num_bits_per_component, animated_values, track_bit_offset0)
-                        .remap(range_values, num_components);
-                    value1 = T::unpack_uxx(num_bits_per_component, animated_values, track_bit_offset1)
-                        .remap(range_values, num_components);
+                    value0 =
+                        T::unpack_uxx(num_bits_per_component, animated_values, track_bit_offset0)
+                            .remap(range_values, num_components);
+                    value1 =
+                        T::unpack_uxx(num_bits_per_component, animated_values, track_bit_offset1)
+                            .remap(range_values, num_components);
                     range_values = range_values.add(num_components * 2);
                 }
 
-                let value = T::lerp(value0, value1, if interpolator == INTERPOLATOR_CONSTANT { constant_alpha } else { alpha });
+                let value = T::lerp(
+                    value0,
+                    value1,
+                    if interpolator == INTERPOLATOR_CONSTANT {
+                        constant_alpha
+                    } else {
+                        alpha
+                    },
+                );
 
                 let num_sample_bits = num_bits_per_component * T::NUM_COMPONENTS;
                 track_bit_offset0 += num_sample_bits;
@@ -518,7 +616,11 @@ fn decompress_tracks_typed<S: DecompressionSettings, W: TrackWriter, T: ScalarSa
 
 /// `decompress_track_v0`
 #[inline(always)]
-pub(crate) fn decompress_track<S: DecompressionSettings, W: TrackWriter>(context: &ScalarContext, track_index: u32, writer: &mut W) {
+pub(crate) fn decompress_track<S: DecompressionSettings, W: TrackWriter>(
+    context: &ScalarContext,
+    track_index: u32,
+    writer: &mut W,
+) {
     let num_tracks = context.num_tracks();
     if num_tracks == 0 {
         return; // Empty track list
@@ -535,13 +637,21 @@ pub(crate) fn decompress_track<S: DecompressionSettings, W: TrackWriter>(context
     let track_type = context.track_type();
     if track_type == TrackType::Float1f as u8 && S::is_track_type_supported(TrackType::Float1f) {
         decompress_track_typed::<S, W, f32>(context, track_index, writer);
-    } else if track_type == TrackType::Float2f as u8 && S::is_track_type_supported(TrackType::Float2f) {
+    } else if track_type == TrackType::Float2f as u8
+        && S::is_track_type_supported(TrackType::Float2f)
+    {
         decompress_track_typed::<S, W, VectorSample<2, false>>(context, track_index, writer);
-    } else if track_type == TrackType::Float3f as u8 && S::is_track_type_supported(TrackType::Float3f) {
+    } else if track_type == TrackType::Float3f as u8
+        && S::is_track_type_supported(TrackType::Float3f)
+    {
         decompress_track_typed::<S, W, VectorSample<3, false>>(context, track_index, writer);
-    } else if track_type == TrackType::Float4f as u8 && S::is_track_type_supported(TrackType::Float4f) {
+    } else if track_type == TrackType::Float4f as u8
+        && S::is_track_type_supported(TrackType::Float4f)
+    {
         decompress_track_typed::<S, W, VectorSample<4, false>>(context, track_index, writer);
-    } else if track_type == TrackType::Vector4f as u8 && S::is_track_type_supported(TrackType::Vector4f) {
+    } else if track_type == TrackType::Vector4f as u8
+        && S::is_track_type_supported(TrackType::Vector4f)
+    {
         decompress_track_typed::<S, W, VectorSample<4, true>>(context, track_index, writer);
     }
 }
@@ -559,25 +669,41 @@ fn decompress_track_typed<S: DecompressionSettings, W: TrackWriter, T: ScalarSam
         let alpha = apply_rounding_policy(context.interpolation_alpha, policy);
         interpolation_alpha = alpha;
         if S::are_extended_samples_supported() {
-            let use_constant_none = policy == SampleRoundingPolicy::None || policy == SampleRoundingPolicy::PerTrack;
-            constant_interpolation_alpha = if use_constant_none { context.constant_interpolation_alpha } else { alpha };
+            let use_constant_none =
+                policy == SampleRoundingPolicy::None || policy == SampleRoundingPolicy::PerTrack;
+            constant_interpolation_alpha = if use_constant_none {
+                context.constant_interpolation_alpha
+            } else {
+                alpha
+            };
         }
     }
 
     let num_bits_at_bit_rate = context.bit_rate_table();
     let num_components = T::NUM_COMPONENTS as usize;
 
-    let mut constant_values = context.scalar_header_ptr(scalar_header::TRACK_CONSTANT_VALUES).cast::<f32>();
-    let mut range_values = context.scalar_header_ptr(scalar_header::TRACK_RANGE_VALUES).cast::<f32>();
+    let mut constant_values = context
+        .scalar_header_ptr(scalar_header::TRACK_CONSTANT_VALUES)
+        .cast::<f32>();
+    let mut range_values = context
+        .scalar_header_ptr(scalar_header::TRACK_RANGE_VALUES)
+        .cast::<f32>();
     let per_track_metadata = context.scalar_header_ptr(scalar_header::METADATA_PER_TRACK);
-    let num_bits_of = |metadata: u8| u32::from(num_bits_at_bit_rate.get(usize::from(metadata & 31)).copied().unwrap_or(0));
+    let num_bits_of = |metadata: u8| {
+        u32::from(
+            num_bits_at_bit_rate
+                .get(usize::from(metadata & 31))
+                .copied()
+                .unwrap_or(0),
+        )
+    };
 
     let mut track_bit_offset = 0;
     for scan_track_index in 0..track_index {
         // SAFETY: the metadata holds one byte per track.
         let metadata = unsafe { *per_track_metadata.add(scan_track_index as usize) };
-        let has_sample_interpolators =
-            S::are_extended_samples_supported() && ((metadata >> 5) & 3) == INTERPOLATION_MODE_MIXED;
+        let has_sample_interpolators = S::are_extended_samples_supported()
+            && ((metadata >> 5) & 3) == INTERPOLATION_MODE_MIXED;
         let num_bits_per_component = num_bits_of(metadata);
         track_bit_offset += num_bits_per_component * T::NUM_COMPONENTS;
         if has_sample_interpolators && num_bits_per_component != 0 {
@@ -595,10 +721,17 @@ fn decompress_track_typed<S: DecompressionSettings, W: TrackWriter, T: ScalarSam
 
     // SAFETY: the metadata holds one byte per track.
     let metadata = unsafe { *per_track_metadata.add(track_index as usize) };
-    let interpolation_mode = if S::are_extended_samples_supported() { (metadata >> 5) & 3 } else { 0 };
+    let interpolation_mode = if S::are_extended_samples_supported() {
+        (metadata >> 5) & 3
+    } else {
+        0
+    };
     let has_sample_interpolators = interpolation_mode == INTERPOLATION_MODE_MIXED;
-    let track_interpolator =
-        if interpolation_mode == INTERPOLATION_MODE_CONSTANT { INTERPOLATOR_CONSTANT } else { INTERPOLATOR_LINEAR };
+    let track_interpolator = if interpolation_mode == INTERPOLATION_MODE_CONSTANT {
+        INTERPOLATOR_CONSTANT
+    } else {
+        INTERPOLATOR_LINEAR
+    };
     let num_bits_per_component = num_bits_of(metadata);
 
     let animated_values = context.scalar_header_ptr(scalar_header::TRACK_ANIMATED_VALUES);
@@ -612,7 +745,10 @@ fn decompress_track_typed<S: DecompressionSettings, W: TrackWriter, T: ScalarSam
         } else {
             let mut interpolator = track_interpolator;
             if has_sample_interpolators {
-                interpolator = unpack_sample_interpolator(animated_values, key_frame_bit_offset0 + track_bit_offset);
+                interpolator = unpack_sample_interpolator(
+                    animated_values,
+                    key_frame_bit_offset0 + track_bit_offset,
+                );
                 track_bit_offset += NUM_SAMPLE_INTERPOLATOR_BITS;
             }
 
@@ -623,16 +759,28 @@ fn decompress_track_typed<S: DecompressionSettings, W: TrackWriter, T: ScalarSam
                 value0 = T::unpack_raw(animated_values, key_frame_bit_offset0 + track_bit_offset);
                 value1 = T::unpack_raw(animated_values, key_frame_bit_offset1 + track_bit_offset);
             } else {
-                value0 = T::unpack_uxx(num_bits_per_component, animated_values, key_frame_bit_offset0 + track_bit_offset)
-                    .remap(range_values, num_components);
-                value1 = T::unpack_uxx(num_bits_per_component, animated_values, key_frame_bit_offset1 + track_bit_offset)
-                    .remap(range_values, num_components);
+                value0 = T::unpack_uxx(
+                    num_bits_per_component,
+                    animated_values,
+                    key_frame_bit_offset0 + track_bit_offset,
+                )
+                .remap(range_values, num_components);
+                value1 = T::unpack_uxx(
+                    num_bits_per_component,
+                    animated_values,
+                    key_frame_bit_offset1 + track_bit_offset,
+                )
+                .remap(range_values, num_components);
             }
 
             T::lerp(
                 value0,
                 value1,
-                if interpolator == INTERPOLATOR_CONSTANT { constant_interpolation_alpha } else { interpolation_alpha },
+                if interpolator == INTERPOLATOR_CONSTANT {
+                    constant_interpolation_alpha
+                } else {
+                    interpolation_alpha
+                },
             )
         }
     };

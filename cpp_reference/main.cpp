@@ -9,6 +9,7 @@
 #include <acl/core/compressed_tracks.h>
 #include <acl/core/track_writer.h>
 #include <acl/decompression/decompress.h>
+#include <acl/io/clip_reader.h>
 
 #include <rtm/quatf.h>
 #include <rtm/vector4f.h>
@@ -396,6 +397,163 @@ namespace
 		}
 		return sink == 12345.0F ? 1 : 0;
 	}
+
+	// Hashes what the clip reader read: the settings, the descriptions and every sample
+	struct raw_hasher
+	{
+		fnv1a64 hash;
+
+		void add_u32(uint32_t v) { float f; std::memcpy(&f, &v, sizeof(f)); hash.add(f); }
+		void add_vector3(rtm::vector4f_arg0 v) { hash.add(rtm::vector_get_x(v)); hash.add(rtm::vector_get_y(v)); hash.add(rtm::vector_get_z(v)); }
+		void add_quat(rtm::quatf_arg0 q) { hash.add(rtm::quat_get_x(q)); hash.add(rtm::quat_get_y(q)); hash.add(rtm::quat_get_z(q)); hash.add(rtm::quat_get_w(q)); }
+		void add_floats(const void* data, uint32_t count) { const float* f = static_cast<const float*>(data); for (uint32_t i = 0; i < count; ++i) hash.add(f[i]); }
+
+		void add_settings(bool has_settings, const acl::compression_settings& settings)
+		{
+			add_u32(has_settings ? 1 : 0);
+			if (!has_settings)
+				return;
+			add_u32(uint32_t(settings.level));
+			add_u32(uint32_t(settings.rotation_format));
+			add_u32(uint32_t(settings.translation_format));
+			add_u32(uint32_t(settings.scale_format));
+			add_u32(uint32_t(settings.scalar_format));
+		}
+
+		void add_track_list(const acl::track_array& list)
+		{
+			add_u32(list.get_num_tracks());
+			add_u32(uint32_t(list.get_transform_space()));
+			hash.add(list.get_playback_scale());
+			for (const acl::track& track : list)
+			{
+				add_u32(uint32_t(track.get_type()));
+				add_u32(uint32_t(track.get_interpolator()));
+				add_u32(track.get_num_samples());
+				hash.add(track.get_num_samples() != 0 ? track.get_sample_rate() : 0.0F);
+				if (acl::acl_impl::is_transform_track_type(track.get_type()))
+				{
+					const acl::track_desc_transformf& desc = track.get_description<acl::track_desc_transformf>();
+					add_u32(desc.output_index);
+					add_u32(desc.parent_index);
+					hash.add(desc.precision);
+					hash.add(desc.shell_distance);
+					add_quat(desc.default_value.rotation);
+					add_vector3(desc.default_value.translation);
+					add_vector3(desc.default_value.scale);
+				}
+				else
+				{
+					const acl::track_desc_scalarf& desc = track.get_description<acl::track_desc_scalarf>();
+					add_u32(desc.output_index);
+					hash.add(desc.precision);
+				}
+				const uint32_t num_components = acl::get_track_num_sample_elements(track.get_type());
+				for (uint32_t sample_index = 0; sample_index < track.get_num_samples(); ++sample_index)
+				{
+					const uint8_t* sample = static_cast<const uint8_t*>(track[sample_index]);
+					switch (track.get_type())
+					{
+					case acl::track_type8::vqvf:
+					{
+						const rtm::vqvf& v = *reinterpret_cast<const rtm::vqvf*>(sample);
+						add_quat(v.rotation); add_vector3(v.translation); add_vector3(v.scale);
+						break;
+					}
+					case acl::track_type8::vqf:
+					{
+						const rtm::vqf& v = *reinterpret_cast<const rtm::vqf*>(sample);
+						add_quat(v.rotation); add_vector3(v.translation);
+						break;
+					}
+					case acl::track_type8::vqsf:
+					{
+						const rtm::vqsf& v = *reinterpret_cast<const rtm::vqsf*>(sample);
+						add_quat(v.rotation); add_floats(&v.translation_scale, 4);
+						break;
+					}
+					default:
+						if (track.get_interpolator() == acl::track_interpolator_t::extended)
+						{
+							add_u32(uint32_t(*reinterpret_cast<const acl::sample_interpolator_t*>(sample)));
+							const size_t value_offset = track.get_type() == acl::track_type8::vector4f ? 16 : 4;
+							add_floats(sample + value_offset, num_components);
+						}
+						else
+							add_floats(sample, num_components);
+						break;
+					}
+				}
+			}
+		}
+	};
+
+	std::vector<fs::path> collect_files(int argc, char** argv, int first_arg, const char* extension)
+	{
+		std::vector<fs::path> files;
+		for (int arg_index = first_arg; arg_index < argc; ++arg_index)
+		{
+			const fs::path path(argv[arg_index]);
+			if (fs::is_directory(path))
+			{
+				std::vector<fs::path> dir_files;
+				for (const fs::directory_entry& entry : fs::directory_iterator(path))
+					if (entry.path().string().size() > std::strlen(extension) && entry.path().string().compare(entry.path().string().size() - std::strlen(extension), std::strlen(extension), extension) == 0)
+						dir_files.push_back(entry.path());
+				std::sort(dir_files.begin(), dir_files.end());
+				files.insert(files.end(), dir_files.begin(), dir_files.end());
+			}
+			else
+				files.push_back(path);
+		}
+		return files;
+	}
+
+	// read_raw: reads SJSON raw clips and track lists, prints a hash of what was read
+	int read_raw(const std::vector<fs::path>& files)
+	{
+		acl::ansi_allocator allocator;
+		for (const fs::path& path : files)
+		{
+			std::ifstream file(path, std::ios::binary);
+			std::vector<char> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+			acl::clip_reader reader(allocator, bytes.data(), bytes.size());
+			const std::string name = path.filename().string();
+			raw_hasher hasher;
+			bool ok = false;
+			const acl::sjson_file_type type = reader.get_file_type();
+			if (type == acl::sjson_file_type::raw_clip)
+			{
+				acl::sjson_raw_clip clip;
+				ok = reader.read_raw_clip(clip);
+				if (ok)
+				{
+					hasher.add_settings(clip.has_settings, clip.settings);
+					hasher.add_u32(uint32_t(clip.additive_format));
+					hasher.add_track_list(clip.track_list);
+					hasher.add_track_list(clip.additive_base_track_list);
+				}
+			}
+			else if (type == acl::sjson_file_type::raw_track_list)
+			{
+				acl::sjson_raw_track_list list;
+				ok = reader.read_raw_track_list(list);
+				if (ok)
+				{
+					hasher.add_settings(list.has_settings, list.settings);
+					hasher.add_track_list(list.track_list);
+				}
+			}
+			if (ok)
+				std::printf("%s ok %016llx\n", name.c_str(), static_cast<unsigned long long>(hasher.hash.value));
+			else
+			{
+				const acl::clip_reader_error error = reader.get_error();
+				std::printf("%s error %u %u %u\n", name.c_str(), error.error, error.line, error.column);
+			}
+		}
+		return 0;
+	}
 }
 
 int main(int argc, char** argv)
@@ -414,6 +572,9 @@ int main(int argc, char** argv)
 		return bench(collect_clips(argc, argv, cold ? 3 : 2), cold);
 	}
 
-	std::fprintf(stderr, "usage: acl_cpp_reference dump [--all] | bench [--cold] <clip.acl | dir>...\n");
+	if (argc >= 3 && std::strcmp(argv[1], "read_raw") == 0)
+		return read_raw(collect_files(argc, argv, 2, ".sjson"));
+
+	std::fprintf(stderr, "usage: acl_cpp_reference dump [--all] | bench [--cold] <clip.acl | dir>... | read_raw <file.sjson | dir>...\n");
 	return 2;
 }

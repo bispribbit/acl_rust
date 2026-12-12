@@ -1,0 +1,233 @@
+//! `read_raw`: reads SJSON raw clips and track lists, prints a hash of what was read.
+//! `cpp_reference read_raw` prints the same hashes with the C++ clip reader.
+
+use std::path::{Path, PathBuf};
+
+use acl::compression::{CompressionSettings, TrackArray, TrackSamples};
+use acl::io::clip_reader::ClipReaderErrorKind;
+use acl::io::{ClipReader, SjsonFileType};
+use acl::math::{Quatf, Vector4f};
+use anyhow::Context as _;
+
+use crate::Fnv1a64;
+
+struct RawHasher(Fnv1a64);
+
+impl RawHasher {
+    fn add(&mut self, value: f32) {
+        self.0.add(value);
+    }
+
+    fn add_u32(&mut self, value: u32) {
+        self.0.add(f32::from_bits(value));
+    }
+
+    fn add_vector3(&mut self, v: Vector4f) {
+        let [x, y, z, _] = v.to_array();
+        self.add(x);
+        self.add(y);
+        self.add(z);
+    }
+
+    fn add_quat(&mut self, q: Quatf) {
+        for v in q.to_array() {
+            self.add(v);
+        }
+    }
+
+    fn add_settings(&mut self, settings: Option<&CompressionSettings>) {
+        self.add_u32(u32::from(settings.is_some()));
+        if let Some(settings) = settings {
+            self.add_u32(settings.level as u32);
+            self.add_u32(settings.rotation_format as u32);
+            self.add_u32(settings.translation_format as u32);
+            self.add_u32(settings.scale_format as u32);
+            self.add_u32(settings.scalar_format as u32);
+        }
+    }
+
+    fn add_track_list(&mut self, list: &TrackArray) {
+        self.add_u32(list.num_tracks());
+        self.add_u32(list.transform_space() as u32);
+        self.add(list.playback_scale());
+        for track in list.tracks() {
+            self.add_u32(track.track_type() as u32);
+            self.add_u32(track.interpolator() as u32);
+            self.add_u32(track.num_samples());
+            self.add(if track.num_samples() != 0 {
+                track.sample_rate()
+            } else {
+                0.0
+            });
+            if let Some(desc) = track
+                .transform_desc()
+                .filter(|_| track.track_type().is_transform())
+            {
+                self.add_u32(desc.output_index);
+                self.add_u32(desc.parent_index);
+                self.add(desc.precision);
+                self.add(desc.shell_distance);
+                self.add_quat(desc.default_value.rotation);
+                self.add_vector3(desc.default_value.translation);
+                self.add_vector3(desc.default_value.scale);
+            } else if let Some(desc) = track.scalar_desc() {
+                self.add_u32(desc.output_index);
+                self.add(desc.precision);
+            } else {
+                // An empty placeholder track: C++ default tracks are float1f with a transform description
+                let desc = track.transform_desc().copied().unwrap_or_default();
+                self.add_u32(desc.output_index);
+                self.add(0.00001);
+            }
+            self.add_samples(track.samples());
+        }
+    }
+
+    fn add_samples(&mut self, samples: &TrackSamples) {
+        macro_rules! floats {
+            ($v:expr) => {
+                for s in $v {
+                    for c in s {
+                        self.add(*c);
+                    }
+                }
+            };
+        }
+        macro_rules! floats_ex {
+            ($v:expr) => {
+                for s in $v {
+                    self.add_u32(s.interpolator as u32);
+                    for c in &s.value {
+                        self.add(*c);
+                    }
+                }
+            };
+        }
+        match samples {
+            TrackSamples::Float1(v) => v.iter().for_each(|s| self.add(*s)),
+            TrackSamples::Float2(v) => floats!(v),
+            TrackSamples::Float3(v) => floats!(v),
+            TrackSamples::Float4(v) => floats!(v),
+            TrackSamples::Vector4(v) => v
+                .iter()
+                .for_each(|s| s.to_array().into_iter().for_each(|c| self.add(c))),
+            TrackSamples::Vqv(v) => {
+                for s in v {
+                    self.add_quat(s.rotation);
+                    self.add_vector3(s.translation);
+                    self.add_vector3(s.scale);
+                }
+            }
+            TrackSamples::Vq(v) => {
+                for s in v {
+                    self.add_quat(s.rotation);
+                    self.add_vector3(s.translation);
+                }
+            }
+            TrackSamples::Vqs(v) => {
+                for s in v {
+                    self.add_quat(s.rotation);
+                    s.translation_scale
+                        .to_array()
+                        .into_iter()
+                        .for_each(|c| self.add(c));
+                }
+            }
+            TrackSamples::Float1Ex(v) => {
+                for s in v {
+                    self.add_u32(s.interpolator as u32);
+                    self.add(s.value);
+                }
+            }
+            TrackSamples::Float2Ex(v) => floats_ex!(v),
+            TrackSamples::Float3Ex(v) => floats_ex!(v),
+            TrackSamples::Float4Ex(v) => floats_ex!(v),
+            TrackSamples::Vector4Ex(v) => {
+                for s in v {
+                    self.add_u32(s.interpolator as u32);
+                    s.value.to_array().into_iter().for_each(|c| self.add(c));
+                }
+            }
+        }
+    }
+}
+
+/// The `.sjson` files of the arguments; directories are listed, sorted.
+pub fn collect_sjson(args: &[String]) -> anyhow::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for arg in args {
+        let path = PathBuf::from(arg);
+        if path.is_dir() {
+            let mut dir_files = Vec::new();
+            for entry in std::fs::read_dir(&path)
+                .with_context(|| format!("cannot list {}", path.display()))?
+            {
+                let entry_path = entry?.path();
+                if entry_path.to_string_lossy().ends_with(".sjson") {
+                    dir_files.push(entry_path);
+                }
+            }
+            dir_files.sort();
+            files.extend(dir_files);
+        } else {
+            files.push(path);
+        }
+    }
+    Ok(files)
+}
+
+fn error_code(kind: ClipReaderErrorKind) -> u32 {
+    // The numbering of clip_reader_error: the parser errors, then the clip reader errors after Last (19)
+    match kind {
+        ClipReaderErrorKind::Parser(kind) => kind as u32,
+        ClipReaderErrorKind::UnsupportedVersion => 19,
+        ClipReaderErrorKind::NoParentBoneWithThatName => 20,
+        ClipReaderErrorKind::NoBoneWithThatName => 21,
+        ClipReaderErrorKind::UnsignedIntegerExpected => 22,
+        ClipReaderErrorKind::InvalidCompressionSetting => 23,
+        ClipReaderErrorKind::InvalidAdditiveClipFormat => 24,
+        ClipReaderErrorKind::PositiveValueExpected => 25,
+        ClipReaderErrorKind::InvalidTrackType => 26,
+        ClipReaderErrorKind::InvalidTrackInterpolator => 27,
+        ClipReaderErrorKind::InvalidTransformSpace => 28,
+    }
+}
+
+fn read_one(path: &Path) -> anyhow::Result<String> {
+    let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut reader = ClipReader::new(&bytes);
+    let mut hasher = RawHasher(Fnv1a64::new());
+    let result = match reader.file_type() {
+        SjsonFileType::RawClip => reader.read_raw_clip().map(|clip| {
+            hasher.add_settings(clip.settings.as_ref());
+            hasher.add_u32(clip.additive_format as u32);
+            hasher.add_track_list(&clip.track_list);
+            hasher.add_track_list(&clip.additive_base_track_list);
+        }),
+        SjsonFileType::RawTrackList => reader.read_raw_track_list().map(|list| {
+            hasher.add_settings(list.settings.as_ref());
+            hasher.add_track_list(&list.track_list);
+        }),
+        SjsonFileType::Unknown => return Ok(format!("{name} error unknown")),
+    };
+    Ok(match result {
+        Ok(()) => format!("{name} ok {:016x}", hasher.0.0),
+        Err(error) => format!(
+            "{name} error {} {} {}",
+            error_code(error.kind),
+            error.line,
+            error.column
+        ),
+    })
+}
+
+pub fn read_raw(files: &[PathBuf]) -> anyhow::Result<()> {
+    for path in files {
+        println!("{}", read_one(path)?);
+    }
+    Ok(())
+}

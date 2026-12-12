@@ -15,7 +15,8 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_executable(acl_cpp_reference main.cpp)
-target_include_directories(acl_cpp_reference PRIVATE "${ACL_DIR}/includes" "${ACL_DIR}/external/rtm/includes")
+target_include_directories(acl_cpp_reference PRIVATE "${ACL_DIR}/includes" "${ACL_DIR}/external/rtm/includes" "${ACL_DIR}/external/sjson-cpp/includes")
+target_compile_definitions(acl_cpp_reference PRIVATE ACL_USE_SJSON)
 
 # The same instruction set as the Rust build (x86-64-v2: SSE4.2 and POPCNT, no AVX), as ACL's own
 # CMake does with ACL_ISA_LEVEL=v2.

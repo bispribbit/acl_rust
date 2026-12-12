@@ -419,7 +419,11 @@ pub unsafe fn unpack_scalarf_uxx_unsafe(
 /// # Safety
 /// `vector_data` must be valid for reads of 4 bytes past the byte of each component.
 #[inline(always)]
-unsafe fn read_uxx_components<const N: usize>(num_bits: u32, vector_data: *const u8, mut bit_offset: u32) -> [u32; N] {
+unsafe fn read_uxx_components<const N: usize>(
+    num_bits: u32,
+    vector_data: *const u8,
+    mut bit_offset: u32,
+) -> [u32; N] {
     let bit_shift = 32 - num_bits;
     let mut components = [0_u32; N];
     for component in &mut components {
@@ -437,7 +441,11 @@ unsafe fn read_uxx_components<const N: usize>(num_bits: u32, vector_data: *const
 /// `num_bits` must be below 24 and `vector_data` must be valid for reads of 4 bytes past the byte
 /// of each component.
 #[inline(always)]
-pub unsafe fn unpack_vector4_uxx_unsafe(num_bits: u32, vector_data: *const u8, bit_offset: u32) -> Vector4f {
+pub unsafe fn unpack_vector4_uxx_unsafe(
+    num_bits: u32,
+    vector_data: *const u8,
+    bit_offset: u32,
+) -> Vector4f {
     // SAFETY: `num_bits` is below 24 and the reads are in bounds (caller contract).
     unsafe {
         let constant = &*SCALAR_CONSTANTS.as_ptr().add(num_bits as usize);
@@ -460,7 +468,11 @@ pub unsafe fn unpack_vector4_uxx_unsafe(num_bits: u32, vector_data: *const u8, b
 /// `num_bits` must be below 24 and `vector_data` must be valid for reads of 4 bytes past the byte
 /// of each component.
 #[inline(always)]
-pub unsafe fn unpack_vector2_uxx_unsafe(num_bits: u32, vector_data: *const u8, bit_offset: u32) -> Vector4f {
+pub unsafe fn unpack_vector2_uxx_unsafe(
+    num_bits: u32,
+    vector_data: *const u8,
+    bit_offset: u32,
+) -> Vector4f {
     // SAFETY: `num_bits` is below 24 and the reads are in bounds (caller contract).
     unsafe {
         let constant = &*SCALAR_CONSTANTS.as_ptr().add(num_bits as usize);
@@ -483,8 +495,18 @@ pub unsafe fn unpack_vector2_64_unsafe(vector_data: *const u8, bit_offset: u32) 
     // SAFETY: the caller guarantees 12 readable bytes.
     let (x_u64, y_u64) = unsafe {
         (
-            u64::from_be_bytes(vector_data.add(byte_offset).cast::<[u8; 8]>().read_unaligned()),
-            u64::from_be_bytes(vector_data.add(byte_offset + 4).cast::<[u8; 8]>().read_unaligned()),
+            u64::from_be_bytes(
+                vector_data
+                    .add(byte_offset)
+                    .cast::<[u8; 8]>()
+                    .read_unaligned(),
+            ),
+            u64::from_be_bytes(
+                vector_data
+                    .add(byte_offset + 4)
+                    .cast::<[u8; 8]>()
+                    .read_unaligned(),
+            ),
         )
     };
     let x = f32::from_bits(((x_u64 << shift_offset) >> 32) as u32);
@@ -614,8 +636,15 @@ mod tests {
                     )
                 };
                 let expected = values.map(|value| value as f32 * inv);
-                assert_eq!(v4.to_array(), expected, "bits {num_bits} offset {bit_offset}");
-                assert_eq!(v2.to_array(), [expected[0], expected[1], expected[0], expected[1]]);
+                assert_eq!(
+                    v4.to_array(),
+                    expected,
+                    "bits {num_bits} offset {bit_offset}"
+                );
+                assert_eq!(
+                    v2.to_array(),
+                    [expected[0], expected[1], expected[0], expected[1]]
+                );
             }
         }
     }

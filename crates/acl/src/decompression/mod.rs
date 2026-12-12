@@ -17,7 +17,7 @@
 
 mod animated_cache;
 mod constant_cache;
-mod context;
+pub(crate) mod context;
 mod scalar;
 pub mod settings;
 mod steps;
@@ -28,8 +28,8 @@ use core::marker::PhantomData;
 
 use animated_cache::AnimatedTrackCache;
 use constant_cache::ConstantTrackCache;
-use scalar::ScalarContext;
 use context::{PersistentContext, prefetch, transform_header};
+use scalar::ScalarContext;
 pub use settings::{
     AllFeaturesDecompressionSettings, DecompressionSettings, DefaultScalarDecompressionSettings,
     DefaultTransformDecompressionSettings, RotationNormalizationPolicy,
@@ -63,11 +63,17 @@ pub enum InitializeError {
 impl fmt::Display for InitializeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
-            Self::UnsupportedTrackType => "the decompression settings do not support the track type",
+            Self::UnsupportedTrackType => {
+                "the decompression settings do not support the track type"
+            }
             Self::UnsupportedVersion => "the decompression settings do not support the version",
-            Self::UnsupportedFormat => "the decompression settings do not support a format of the clip",
+            Self::UnsupportedFormat => {
+                "the decompression settings do not support a format of the clip"
+            }
             Self::DatabaseNotSupported => "clips with a database are not supported",
-            Self::ExtendedSamplesNotSupported => "the decompression settings do not support extended samples",
+            Self::ExtendedSamplesNotSupported => {
+                "the decompression settings do not support extended samples"
+            }
         };
         f.write_str(message)
     }
@@ -115,7 +121,9 @@ impl<S: DecompressionSettings> Default for DecompressionContext<'_, S> {
 
 impl<S: DecompressionSettings> fmt::Debug for DecompressionContext<'_, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DecompressionContext").field("tracks", &self.tracks).finish_non_exhaustive()
+        f.debug_struct("DecompressionContext")
+            .field("tracks", &self.tracks)
+            .finish_non_exhaustive()
     }
 }
 
@@ -133,7 +141,11 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
     /// Whether the context is bound to a track list, read from the persistent context in use.
     #[inline(always)]
     fn is_bound(&self) -> bool {
-        if self.uses_scalar_path() { self.scalar_context.is_initialized() } else { !self.context.tracks.is_null() }
+        if self.uses_scalar_path() {
+            self.scalar_context.is_initialized()
+        } else {
+            !self.context.tracks.is_null()
+        }
     }
 
     /// The scalar path is taken only when the settings support scalar tracks.
@@ -190,7 +202,11 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
 
     /// The looping policy used when seeking.
     pub fn looping_policy(&self) -> SampleLoopingPolicy {
-        if self.uses_scalar_path() { self.scalar_context.looping_policy } else { self.context.looping_policy }
+        if self.uses_scalar_path() {
+            self.scalar_context.looping_policy
+        } else {
+            self.context.looping_policy
+        }
     }
 
     /// Overrides the looping policy of the compressed clip, if the settings support wrapping.

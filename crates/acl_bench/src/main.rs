@@ -7,7 +7,10 @@
 //! `cpp_reference/main.cpp` has the same `dump` and `bench` commands with the same output, using
 //! the C++ library: keep both in sync.
 
-#![expect(unsafe_code, reason = "rdtsc timing and volatile cache flushing, as cpp_reference does")]
+#![expect(
+    unsafe_code,
+    reason = "rdtsc timing and volatile cache flushing, as cpp_reference does"
+)]
 
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
@@ -162,12 +165,20 @@ impl TrackWriter for DumpWriter {
 
 impl Fnv1a64 {
     /// A transform track, or the `num_scalar_components` components of a scalar track.
-    fn add_dump_track(&mut self, writer: &DumpWriter, track_index: usize, num_scalar_components: usize) {
+    fn add_dump_track(
+        &mut self,
+        writer: &DumpWriter,
+        track_index: usize,
+        num_scalar_components: usize,
+    ) {
         if num_scalar_components == 0 {
             self.add_track(&writer.0, track_index);
         } else {
             let value = writer.0.translations[track_index];
-            for component in [value.x(), value.y(), value.z(), value.w()].into_iter().take(num_scalar_components) {
+            for component in [value.x(), value.y(), value.z(), value.w()]
+                .into_iter()
+                .take(num_scalar_components)
+            {
                 self.add(component);
             }
         }
@@ -212,7 +223,11 @@ fn dump<S: DecompressionSettings>(clips: &[PathBuf]) -> anyhow::Result<()> {
         let num_tracks = tracks.num_tracks() as usize;
         let times = dump_sample_times(&tracks);
         let track_type = tracks.track_type();
-        let num_scalar_components = if track_type.is_transform() { 0 } else { track_type.num_scalar_components() as usize };
+        let num_scalar_components = if track_type.is_transform() {
+            0
+        } else {
+            track_type.num_scalar_components() as usize
+        };
 
         let mut pose_hash = Fnv1a64::new();
         let mut writer = DumpWriter(PoseWriter::new(tracks.num_tracks()));
@@ -232,7 +247,11 @@ fn dump<S: DecompressionSettings>(clips: &[PathBuf]) -> anyhow::Result<()> {
             context.seek(time, SampleRoundingPolicy::None);
             for track_index in 0..tracks.num_tracks() {
                 context.decompress_track(track_index, &mut single_writer);
-                track_hash.add_dump_track(&single_writer, track_index as usize, num_scalar_components);
+                track_hash.add_dump_track(
+                    &single_writer,
+                    track_index as usize,
+                    num_scalar_components,
+                );
             }
         }
 
@@ -329,11 +348,16 @@ struct PageAlignedClip {
 
 impl PageAlignedClip {
     fn load(path: &Path) -> anyhow::Result<Self> {
-        let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+        let bytes =
+            std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
         let mut storage = vec![0_u8; bytes.len() + 8192];
         let offset = storage.as_ptr().align_offset(4096);
         storage[offset..offset + bytes.len()].copy_from_slice(&bytes);
-        Ok(Self { storage, offset, len: bytes.len() })
+        Ok(Self {
+            storage,
+            offset,
+            len: bytes.len(),
+        })
     }
 
     fn as_bytes(&self) -> &[u8] {
@@ -412,7 +436,9 @@ fn bench(clips: &[PathBuf], cold: bool) -> anyhow::Result<()> {
                         context.decompress_tracks(&mut writer);
                         black_box(&mut writer);
                     }
-                    samples.push((read_tsc() - start) as f64 * ns_per_tick / f64::from(NUM_BENCH_SAMPLES));
+                    samples.push(
+                        (read_tsc() - start) as f64 * ns_per_tick / f64::from(NUM_BENCH_SAMPLES),
+                    );
                 }
             }
 
@@ -422,6 +448,8 @@ fn bench(clips: &[PathBuf], cold: bool) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+mod raw;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -444,6 +472,9 @@ fn main() -> anyhow::Result<()> {
             let cold = rest.first().is_some_and(|arg| arg == "--cold");
             bench(&collect_clips(if cold { &rest[1..] } else { rest })?, cold)
         }
-        _ => bail!("usage: acl_bench info | dump [--all] | bench [--cold] <clip.acl | dir>..."),
+        Some((command, rest)) if command == "read_raw" => raw::read_raw(&raw::collect_sjson(rest)?),
+        _ => bail!(
+            "usage: acl_bench info | dump [--all] | bench [--cold] <clip.acl | dir>... | read_raw <file.sjson | dir>..."
+        ),
     }
 }

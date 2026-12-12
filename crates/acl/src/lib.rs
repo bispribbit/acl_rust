@@ -10,6 +10,8 @@
     reason = "SIMD intrinsics and raw-pointer decompression, as in the C++ library"
 )]
 
+pub mod compression;
 pub mod core;
 pub mod decompression;
+pub mod io;
 pub mod math;

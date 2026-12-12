@@ -2,7 +2,9 @@
 
 pub mod packing;
 pub mod quatf;
+pub mod transform;
 pub mod vector4f;
 
 pub use quatf::Quatf;
+pub use transform::{Vqf, Vqsf, Vqvf};
 pub use vector4f::{Mask4f, Vector4f};

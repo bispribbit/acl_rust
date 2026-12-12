@@ -131,7 +131,10 @@ pub(crate) struct PersistentContext {
     pub interpolation_alpha: f32,
 }
 
-const _: () = assert!(size_of::<PersistentContext>() == 128, "two cache lines, as in C++");
+const _: () = assert!(
+    size_of::<PersistentContext>() == 128,
+    "two cache lines, as in C++"
+);
 
 impl Default for PersistentContext {
     fn default() -> Self {
