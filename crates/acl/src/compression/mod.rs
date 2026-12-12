@@ -1,10 +1,14 @@
 //! Compression: the raw tracks and settings to compress (`acl/compression`).
 
+mod compress;
 pub mod convert;
+mod metadata;
+mod scalar;
 pub mod settings;
 pub mod track;
 pub mod track_array;
 
+pub use compress::{CompressError, compress_track_list};
 pub use convert::{ConvertError, convert_to_track_array};
 pub use settings::{
     AdditiveClipFormat, CompressionDatabaseSettings, CompressionKeyframeStrippingSettings,

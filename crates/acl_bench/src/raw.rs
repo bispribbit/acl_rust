@@ -257,3 +257,66 @@ pub fn convert(clips: &[PathBuf]) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// Loads raw tracks from a compressed clip (.acl) or an sjson clip or track list.
+fn load_raw_tracks(path: &std::path::Path) -> Option<acl::compression::TrackArray> {
+    let bytes = std::fs::read(path).ok()?;
+    if path.extension().is_some_and(|e| e == "acl") {
+        let buffer = acl::core::AlignedBuffer::from_bytes(&bytes);
+        let tracks = acl::core::CompressedTracks::new(buffer.as_bytes(), true).ok()?;
+        return acl::compression::convert_to_track_array(tracks).ok();
+    }
+    let mut reader = acl::io::ClipReader::new(&bytes);
+    match reader.file_type() {
+        acl::io::SjsonFileType::RawClip => reader.read_raw_clip().ok().map(|clip| clip.track_list),
+        acl::io::SjsonFileType::RawTrackList => reader
+            .read_raw_track_list()
+            .ok()
+            .map(|list| list.track_list),
+        _ => None,
+    }
+}
+
+/// `compress <raw|default|metadata> <out dir or -> <inputs>`: compresses raw tracks, prints the
+/// size and hash of the output and writes it to `<out dir>/<name>.bin`.
+pub fn compress(mode: &str, out_dir: &str, files: &[PathBuf]) -> anyhow::Result<()> {
+    use acl::compression::CompressionSettings;
+    let mut settings = if mode == "raw" {
+        CompressionSettings::default()
+    } else {
+        CompressionSettings::default_settings()
+    };
+    if mode == "metadata" {
+        let metadata = &mut settings.metadata;
+        metadata.include_track_list_name = true;
+        metadata.include_track_names = true;
+        metadata.include_parent_track_indices = true;
+        metadata.include_track_descriptions = true;
+        metadata.include_contributing_error = true;
+    }
+    for path in files {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let Some(tracks) = load_raw_tracks(path) else {
+            println!("{name} invalid");
+            continue;
+        };
+        match acl::compression::compress_track_list(&tracks, &settings) {
+            Ok(bytes) => {
+                let size = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                let hash = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                println!("{name} ok {size} {hash:08x}");
+                if out_dir != "-" {
+                    std::fs::write(
+                        std::path::Path::new(out_dir).join(format!("{name}.bin")),
+                        &bytes,
+                    )?;
+                }
+            }
+            Err(error) => println!("{name} error {error}"),
+        }
+    }
+    Ok(())
+}

@@ -472,6 +472,15 @@ fn main() -> anyhow::Result<()> {
             let cold = rest.first().is_some_and(|arg| arg == "--cold");
             bench(&collect_clips(if cold { &rest[1..] } else { rest })?, cold)
         }
+        Some((command, rest)) if command == "compress" && rest.len() >= 3 => {
+            let mut files = collect_clips(&rest[2..])?;
+            for path in raw::collect_sjson(&rest[2..])? {
+                if !path.is_dir() && !files.contains(&path) {
+                    files.push(path);
+                }
+            }
+            raw::compress(&rest[0], &rest[1], &files)
+        }
         Some((command, rest)) if command == "convert" => raw::convert(&collect_clips(rest)?),
         Some((command, rest)) if command == "read_raw" => raw::read_raw(&raw::collect_sjson(rest)?),
         _ => bail!(

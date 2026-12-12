@@ -11,6 +11,7 @@
 #include <acl/decompression/decompress.h>
 #include <acl/io/clip_reader.h>
 #include <acl/compression/convert.h>
+#include <acl/compression/compress.h>
 
 #include <rtm/quatf.h>
 #include <rtm/vector4f.h>
@@ -582,6 +583,83 @@ namespace
 		}
 		return 0;
 	}
+
+	// Loads raw tracks from a compressed clip (.acl) or an sjson clip or track list
+	bool load_raw_tracks(acl::iallocator& allocator, const fs::path& path, acl::track_array& out_tracks)
+	{
+		if (path.extension() == ".acl")
+		{
+			clip_buffer clip;
+			if (!load_clip(path, clip))
+				return false;
+			return acl::convert_track_list(allocator, *clip.tracks, out_tracks).empty();
+		}
+		std::ifstream file(path, std::ios::binary);
+		std::vector<char> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+		acl::clip_reader reader(allocator, bytes.data(), bytes.size());
+		const acl::sjson_file_type type = reader.get_file_type();
+		if (type == acl::sjson_file_type::raw_clip)
+		{
+			acl::sjson_raw_clip clip;
+			if (!reader.read_raw_clip(clip))
+				return false;
+			out_tracks = std::move(clip.track_list);
+			return true;
+		}
+		if (type == acl::sjson_file_type::raw_track_list)
+		{
+			acl::sjson_raw_track_list list;
+			if (!reader.read_raw_track_list(list))
+				return false;
+			out_tracks = std::move(list.track_list);
+			return true;
+		}
+		return false;
+	}
+
+	// compress <raw|default|metadata> <out dir or -> <inputs>: compresses raw tracks, prints the size
+	// and hash of the output and writes it to <out dir>/<name>.bin
+	int compress(const char* mode, const char* out_dir, const std::vector<fs::path>& files)
+	{
+		acl::ansi_allocator allocator;
+		acl::compression_settings settings = std::strcmp(mode, "raw") == 0 ? acl::get_raw_compression_settings() : acl::get_default_compression_settings();
+		if (std::strcmp(mode, "metadata") == 0)
+		{
+			settings.metadata.include_track_list_name = true;
+			settings.metadata.include_track_names = true;
+			settings.metadata.include_parent_track_indices = true;
+			settings.metadata.include_track_descriptions = true;
+			settings.metadata.include_contributing_error = true;
+		}
+		acl::qvvf_transform_error_metric error_metric;
+		settings.error_metric = &error_metric;
+		for (const fs::path& path : files)
+		{
+			const std::string name = path.filename().string();
+			acl::track_array tracks;
+			if (!load_raw_tracks(allocator, path, tracks))
+			{
+				std::printf("%s invalid\n", name.c_str());
+				continue;
+			}
+			acl::compressed_tracks* out = nullptr;
+			acl::output_stats stats;
+			const acl::error_result result = acl::compress_track_list(allocator, tracks, settings, out, stats);
+			if (result.any())
+			{
+				std::printf("%s error %s\n", name.c_str(), result.c_str());
+				continue;
+			}
+			std::printf("%s ok %u %08x\n", name.c_str(), out->get_size(), out->get_hash());
+			if (std::strcmp(out_dir, "-") != 0)
+			{
+				std::ofstream file(fs::path(out_dir) / (name + ".bin"), std::ios::binary);
+				file.write(reinterpret_cast<const char*>(out), out->get_size());
+			}
+			allocator.deallocate(out, out->get_size());
+		}
+		return 0;
+	}
 }
 
 int main(int argc, char** argv)
@@ -598,6 +676,15 @@ int main(int argc, char** argv)
 	{
 		const bool cold = std::strcmp(argv[2], "--cold") == 0;
 		return bench(collect_clips(argc, argv, cold ? 3 : 2), cold);
+	}
+
+	if (argc >= 5 && std::strcmp(argv[1], "compress") == 0)
+	{
+		std::vector<fs::path> files = collect_files(argc, argv, 4, ".acl");
+		for (const fs::path& path : collect_files(argc, argv, 4, ".sjson"))
+			if (fs::is_directory(path) == false && std::find(files.begin(), files.end(), path) == files.end())
+				files.push_back(path);
+		return compress(argv[2], argv[3], files);
 	}
 
 	if (argc >= 3 && std::strcmp(argv[1], "convert") == 0)
