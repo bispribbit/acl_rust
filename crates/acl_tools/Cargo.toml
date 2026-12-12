@@ -1,0 +1,13 @@
+[package]
+name = "acl_tools"
+version = "0.1.0"
+description = "Data preparation tools for the ACL port (CMU ASF/AMC to ACL sjson)"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
