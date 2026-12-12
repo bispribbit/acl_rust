@@ -7,15 +7,18 @@
 //! `cpp_reference/main.cpp` has the same `dump` and `bench` commands with the same output, using
 //! the C++ library: keep both in sync.
 
+#![expect(unsafe_code, reason = "rdtsc timing and volatile cache flushing, as cpp_reference does")]
+
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use acl::core::{AlignedBuffer, CompressedTracks, SampleLoopingPolicy, SampleRoundingPolicy};
 use acl::decompression::{
     AllFeaturesDecompressionSettings, DecompressionContext, DecompressionSettings,
-    DefaultTransformDecompressionSettings, PoseWriter,
+    DefaultTransformDecompressionSettings, PoseWriter, TrackWriter,
 };
+use acl::math::{Quatf, Vector4f};
 use anyhow::{Context as _, bail};
 
 type Context<'a> = DecompressionContext<'a, DefaultTransformDecompressionSettings>;
@@ -119,6 +122,58 @@ impl Fnv1a64 {
     }
 }
 
+/// The writer of `dump`: a pose, and scalar samples in the translation slot, as `cpp_reference`
+/// stores them.
+struct DumpWriter(PoseWriter);
+
+impl TrackWriter for DumpWriter {
+    fn write_rotation(&mut self, track_index: u32, rotation: Quatf) {
+        self.0.write_rotation(track_index, rotation);
+    }
+
+    fn write_translation(&mut self, track_index: u32, translation: Vector4f) {
+        self.0.write_translation(track_index, translation);
+    }
+
+    fn write_scale(&mut self, track_index: u32, scale: Vector4f) {
+        self.0.write_scale(track_index, scale);
+    }
+
+    fn write_float1(&mut self, track_index: u32, value: f32) {
+        self.0.translations[track_index as usize] = Vector4f::splat(value);
+    }
+
+    fn write_float2(&mut self, track_index: u32, value: Vector4f) {
+        self.0.translations[track_index as usize] = value;
+    }
+
+    fn write_float3(&mut self, track_index: u32, value: Vector4f) {
+        self.0.translations[track_index as usize] = value;
+    }
+
+    fn write_float4(&mut self, track_index: u32, value: Vector4f) {
+        self.0.translations[track_index as usize] = value;
+    }
+
+    fn write_vector4(&mut self, track_index: u32, value: Vector4f) {
+        self.0.translations[track_index as usize] = value;
+    }
+}
+
+impl Fnv1a64 {
+    /// A transform track, or the `num_scalar_components` components of a scalar track.
+    fn add_dump_track(&mut self, writer: &DumpWriter, track_index: usize, num_scalar_components: usize) {
+        if num_scalar_components == 0 {
+            self.add_track(&writer.0, track_index);
+        } else {
+            let value = writer.0.translations[track_index];
+            for component in [value.x(), value.y(), value.z(), value.w()].into_iter().take(num_scalar_components) {
+                self.add(component);
+            }
+        }
+    }
+}
+
 /// The sample times of a clip: every key frame and every midpoint between key frames.
 fn dump_sample_times(tracks: &CompressedTracks<'_>) -> Vec<f32> {
     let num_samples = tracks.num_samples_per_track();
@@ -156,26 +211,28 @@ fn dump<S: DecompressionSettings>(clips: &[PathBuf]) -> anyhow::Result<()> {
 
         let num_tracks = tracks.num_tracks() as usize;
         let times = dump_sample_times(&tracks);
+        let track_type = tracks.track_type();
+        let num_scalar_components = if track_type.is_transform() { 0 } else { track_type.num_scalar_components() as usize };
 
         let mut pose_hash = Fnv1a64::new();
-        let mut writer = PoseWriter::new(tracks.num_tracks());
+        let mut writer = DumpWriter(PoseWriter::new(tracks.num_tracks()));
         for policy in POLICIES {
             for &time in &times {
                 context.seek(time, policy);
                 context.decompress_tracks(&mut writer);
                 for track_index in 0..num_tracks {
-                    pose_hash.add_track(&writer, track_index);
+                    pose_hash.add_dump_track(&writer, track_index, num_scalar_components);
                 }
             }
         }
 
         let mut track_hash = Fnv1a64::new();
-        let mut single_writer = PoseWriter::new(tracks.num_tracks());
+        let mut single_writer = DumpWriter(PoseWriter::new(tracks.num_tracks()));
         for &time in &times {
             context.seek(time, SampleRoundingPolicy::None);
             for track_index in 0..tracks.num_tracks() {
                 context.decompress_track(track_index, &mut single_writer);
-                track_hash.add_track(&single_writer, track_index as usize);
+                track_hash.add_dump_track(&single_writer, track_index as usize, num_scalar_components);
             }
         }
 
@@ -230,9 +287,39 @@ fn median(mut values: Vec<f64>) -> f64 {
     }
 }
 
+/// Serialized `rdtsc`, as `cpp_reference` reads it.
+#[inline(always)]
+fn read_tsc() -> u64 {
+    use core::arch::x86_64::{_mm_lfence, _rdtsc};
+    // SAFETY: SSE2 and rdtsc are part of the x86_64 baseline.
+    unsafe {
+        _mm_lfence();
+        let tsc = _rdtsc();
+        _mm_lfence();
+        tsc
+    }
+}
+
+fn calibrate_ns_per_tick() -> f64 {
+    let start_time = Instant::now();
+    let start_tsc = read_tsc();
+    while start_time.elapsed() < Duration::from_millis(200) {}
+    let end_tsc = read_tsc();
+    start_time.elapsed().as_nanos() as f64 / (end_tsc - start_tsc) as f64
+}
+
+/// Writes one byte per cache line with plain stores, as `cpp_reference` does.
+fn flush_cpu_cache(flush_buffer: &mut [u8], value: u8) {
+    for offset in (0..flush_buffer.len()).step_by(64) {
+        // SAFETY: the offset is in bounds.
+        unsafe { core::ptr::write_volatile(flush_buffer.as_mut_ptr().add(offset), value) };
+    }
+}
+
 fn bench(clips: &[PathBuf], cold: bool) -> anyhow::Result<()> {
     let mut flush_buffer = vec![0_u8; if cold { FLUSH_BUFFER_SIZE } else { 0 }];
     let mut flush_value = 1_u8;
+    let ns_per_tick = calibrate_ns_per_tick();
 
     for path in clips {
         let buffer = load(path)?;
@@ -244,6 +331,13 @@ fn bench(clips: &[PathBuf], cold: bool) -> anyhow::Result<()> {
             continue;
         }
 
+        // A second copy of the clip warms up the code cache and the output pose after each flush,
+        // as the ACL benchmark does: only the data of the measured clip is cold
+        let warm_buffer = load(path)?;
+        let warm_tracks = CompressedTracks::new(warm_buffer.as_bytes(), false)?;
+        let mut warm_context = Context::new();
+        warm_context.initialize(warm_tracks)?;
+
         let mut writer = PoseWriter::new(tracks.num_tracks());
         let duration = tracks.duration(SampleLoopingPolicy::AsCompressed);
 
@@ -254,14 +348,16 @@ fn bench(clips: &[PathBuf], cold: bool) -> anyhow::Result<()> {
 
             if cold {
                 for &time in &times {
-                    flush_buffer.fill(flush_value);
-                    black_box(&mut flush_buffer);
+                    flush_cpu_cache(&mut flush_buffer, flush_value);
                     flush_value = flush_value.wrapping_add(1);
-                    let start = Instant::now();
+                    warm_context.seek(time, SampleRoundingPolicy::None);
+                    warm_context.decompress_tracks(&mut writer);
+
+                    let start = read_tsc();
                     context.seek(black_box(time), SampleRoundingPolicy::None);
                     context.decompress_tracks(&mut writer);
                     black_box(&mut writer);
-                    samples.push(start.elapsed().as_nanos() as f64);
+                    samples.push((read_tsc() - start) as f64 * ns_per_tick);
                 }
             } else {
                 // Warm up the caches
@@ -271,13 +367,13 @@ fn bench(clips: &[PathBuf], cold: bool) -> anyhow::Result<()> {
                 }
 
                 for _ in 0..NUM_WARM_PASSES {
-                    let start = Instant::now();
+                    let start = read_tsc();
                     for &time in &times {
                         context.seek(black_box(time), SampleRoundingPolicy::None);
                         context.decompress_tracks(&mut writer);
                         black_box(&mut writer);
                     }
-                    samples.push(start.elapsed().as_nanos() as f64 / f64::from(NUM_BENCH_SAMPLES));
+                    samples.push((read_tsc() - start) as f64 * ns_per_tick / f64::from(NUM_BENCH_SAMPLES));
                 }
             }
 

@@ -1,15 +1,85 @@
-# rust-setup
-A depot to start a Rust monorepo with good defaults.
+# acl_rust
 
-The settings are heavily inspired by https://github.com/legion-labs/legion/tree/main
+A Rust port of the [Animation Compression Library](https://github.com/nfrechette/acl) (ACL) v2.2.0 by Nicholas Frechette.
 
-# License
-This repository is free, open source and permissively licensed. All code in this repository is dual-licensed under either:
+The compressed format is the same as in the C++ library, so a clip that the C++ library compresses can be decompressed here. The decompression code follows the C++ SSE code path closely, using the same intrinsics in the same order. On the same input it gives bit-identical output, and it runs at the same speed.
 
- - MIT License (LICENSE-MIT or http://opensource.org/licenses/MIT)
- - Apache License, Version 2.0 (LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0)
+## Status
 
-at your option. This means you can select the license you prefer!
+| Part | State |
+| --- | --- |
+| Compressed format reader (`compressed_tracks`, format versions 7 to 13: ACL 2.0 and later; tested on 12 and 13) | Done |
+| RTM math used by decompression (SSE4.2, no FMA) | Done |
+| Transform decompression (`vqvf`, `vqf`, `vqsf`): seek, `decompress_tracks`, `decompress_track` | Done, bit-exact with C++ |
+| Database (streaming) decompression | Not yet |
+| Scalar track decompression (`float1f` to `float4f`, `vector4f`, extended samples) | Done, bit-exact with C++ |
+| Compression | Not yet |
 
-# Your contributions
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+## Usage
+
+```rust
+use acl::core::{AlignedBuffer, CompressedTracks, SampleRoundingPolicy};
+use acl::decompression::{DecompressionContext, DefaultTransformDecompressionSettings, PoseWriter};
+
+let buffer = AlignedBuffer::from_bytes(&std::fs::read("clip.acl")?);
+let tracks = CompressedTracks::new(buffer.as_bytes(), false)?;
+
+let mut context = DecompressionContext::<DefaultTransformDecompressionSettings>::new();
+context.initialize(tracks)?;
+context.seek(0.5, SampleRoundingPolicy::None);
+
+let mut pose = PoseWriter::new(tracks.num_tracks());
+context.decompress_tracks(&mut pose);
+```
+
+As in C++, `TrackWriter` lets you write the output straight into your own pose format. `DecompressionSettings` removes the code for formats and features you don't use at compile time.
+
+The build targets `x86-64-v2` (SSE4.2 and POPCNT, see `.cargo/config.toml`), which is the instruction set of ACL's `ACL_ISA_LEVEL=v2`.
+
+## Validation against the C++ library
+
+[`cpp_reference`](cpp_reference) is a small C++ program built on the C++ library. It has the same `dump` and `bench` commands as `acl_bench`.
+
+- `dump` decompresses every clip at every key frame and every midpoint between key frames, with each of the four rounding policies. It also runs `decompress_track` on every track, then prints a hash of the output values.
+- `dump --all` does the same with the settings that support every format and feature, such as full-precision formats, per-track rounding and the `always` rotation normalization policy.
+
+Results:
+
+- **CMU (2,514 clips, default compression settings)**: identical output on every clip, with both the default and all-features settings.
+- **Regression clips (62 clips: 53 transform clips and 9 scalar track lists, compressed with each of the 23 configs of `acl/test_data`, plus the raw inputs)**: identical output on all 1,490 clips with the all-features settings, scalar track lists with extended samples included.
+
+```sh
+cmake -S cpp_reference -B target/cpp_reference -DACL_DIR=<path to the acl clone>
+cmake --build target/cpp_reference --config Release
+cargo build --release -p acl_bench
+
+target/release/acl_bench dump <dir of .acl clips> > rust.txt
+target/cpp_reference/Release/acl_cpp_reference dump <dir of .acl clips> > cpp.txt
+```
+
+## Performance
+
+Both tools time `seek` followed by `decompress_tracks` at 100 sample times over each clip, played forward, backward and in random order:
+
+- **Warm CPU cache**: the median of 50 passes.
+- **Cold CPU cache**: one byte per cache line of a 32 MB buffer is written before each decompression, then a second copy of the clip is decompressed to warm up the code and the output pose, as the ACL benchmark does. The median of the 100 times is reported.
+
+Times come from a serialized `rdtsc`, converted to nanoseconds.
+
+The C++ build is MSVC 2022 with `/O2 /arch:SSE4.2`, the same flags as ACL's CMake with `ACL_ISA_LEVEL=v2`. The Rust build is the release profile.
+
+**CMU, 2,514 clips, warm CPU cache (median over clips, best of 3 runs per clip):**
+
+| Playback | C++ | Rust | Rust / C++ |
+| --- | --- | --- | --- |
+| Forward | 485.0 ns | 486.0 ns | 1.002 |
+| Backward | 485.0 ns | 486.0 ns | 1.002 |
+| Random | 486.0 ns | 487.0 ns | 1.003 |
+
+<!-- COLD_RESULTS -->
+
+The CMU clips were converted from the public ASF/AMC files with [`cmu2acl`](crates/acl_tools) and compressed with the C++ `acl_compressor` ([`scripts/compress_with_cpp.sh`](scripts/compress_with_cpp.sh)). The ACL v2.2.0 release post used a different conversion of the CMU database, and the Paragon data it used is not public. The absolute numbers here therefore differ from that post; the comparison between C++ and Rust uses the same clips on the same machine.
+
+## License
+
+The port is dual-licensed under [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option. ACL and RTM are MIT-licensed; their notices are in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

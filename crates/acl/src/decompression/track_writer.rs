@@ -101,6 +101,50 @@ pub trait TrackWriter {
     /// [`TrackWriter::HAS_UNIFORM_SCALE_WRITER`] is true.
     #[inline(always)]
     fn write_uniform_scale(&mut self, _track_index: u32, _scale: f32) {}
+
+    // Scalar tracks
+
+    #[inline(always)]
+    fn skip_track_float1(&self, _track_index: u32) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    fn skip_track_float2(&self, _track_index: u32) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    fn skip_track_float3(&self, _track_index: u32) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    fn skip_track_float4(&self, _track_index: u32) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    fn skip_track_vector4(&self, _track_index: u32) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    fn write_float1(&mut self, _track_index: u32, _value: f32) {}
+
+    /// The x and y components of `value` hold the sample.
+    #[inline(always)]
+    fn write_float2(&mut self, _track_index: u32, _value: Vector4f) {}
+
+    /// The x, y and z components of `value` hold the sample.
+    #[inline(always)]
+    fn write_float3(&mut self, _track_index: u32, _value: Vector4f) {}
+
+    #[inline(always)]
+    fn write_float4(&mut self, _track_index: u32, _value: Vector4f) {}
+
+    #[inline(always)]
+    fn write_vector4(&mut self, _track_index: u32, _value: Vector4f) {}
 }
 
 /// `acl_impl::write_scale`

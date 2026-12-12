@@ -23,6 +23,7 @@ pub(crate) mod tracks_header {
     pub const NUM_SAMPLES: usize = 20;
     pub const SAMPLE_RATE: usize = 24;
     pub const MISC_PACKED: usize = 28;
+    pub const TRACK_TYPE: usize = 15;
 }
 
 /// Byte offsets of the `transform_tracks_header` fields from the transform header.
@@ -80,7 +81,7 @@ pub(crate) fn prefetch(ptr: *const u8) {
 
 /// `rtm::scalar_clamp`, with the semantics of `minss`/`maxss` on x86.
 #[inline(always)]
-fn scalar_clamp(input: f32, min: f32, max: f32) -> f32 {
+pub(crate) fn scalar_clamp(input: f32, min: f32, max: f32) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
         use core::arch::x86_64::*;

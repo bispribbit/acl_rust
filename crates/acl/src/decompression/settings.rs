@@ -67,6 +67,12 @@ pub trait DecompressionSettings {
     fn rotation_normalization_policy() -> RotationNormalizationPolicy {
         RotationNormalizationPolicy::Always
     }
+
+    /// Whether scalar tracks can store per-sample interpolators (extended samples).
+    #[inline(always)]
+    fn are_extended_samples_supported() -> bool {
+        true
+    }
 }
 
 /// `acl::decompression_settings`: supports every format and feature.
@@ -74,6 +80,22 @@ pub trait DecompressionSettings {
 pub struct AllFeaturesDecompressionSettings;
 
 impl DecompressionSettings for AllFeaturesDecompressionSettings {}
+
+/// `acl::default_scalar_decompression_settings`: scalar tracks only, without per-track rounding.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefaultScalarDecompressionSettings;
+
+impl DecompressionSettings for DefaultScalarDecompressionSettings {
+    #[inline(always)]
+    fn is_track_type_supported(track_type: TrackType) -> bool {
+        !track_type.is_transform()
+    }
+
+    #[inline(always)]
+    fn is_per_track_rounding_supported() -> bool {
+        false
+    }
+}
 
 /// `acl::default_transform_decompression_settings`: the formats of the default compression
 /// settings only, as used by the ACL benchmarks.

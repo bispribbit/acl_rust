@@ -1,5 +1,6 @@
-//! Transform track decompression: port of `acl/decompression/decompress.h` for transform tracks
-//! (`decompression_context`, `decompress_tracks_v0` and `decompress_track_v0`).
+//! Decompression: port of `acl/decompression/decompress.h` (`decompression_context`) for
+//! transform tracks (`decompress_tracks_v0` and `decompress_track_v0` of
+//! `decompression.transform.h`) and scalar tracks (`decompression.scalar.h`).
 //!
 //! ```no_run
 //! use acl::core::{AlignedBuffer, CompressedTracks, SampleRoundingPolicy};
@@ -17,6 +18,7 @@
 mod animated_cache;
 mod constant_cache;
 mod context;
+mod scalar;
 pub mod settings;
 mod steps;
 pub mod track_writer;
@@ -26,10 +28,11 @@ use core::marker::PhantomData;
 
 use animated_cache::AnimatedTrackCache;
 use constant_cache::ConstantTrackCache;
+use scalar::ScalarContext;
 use context::{PersistentContext, prefetch, transform_header};
 pub use settings::{
-    AllFeaturesDecompressionSettings, DecompressionSettings, DefaultTransformDecompressionSettings,
-    RotationNormalizationPolicy,
+    AllFeaturesDecompressionSettings, DecompressionSettings, DefaultScalarDecompressionSettings,
+    DefaultTransformDecompressionSettings, RotationNormalizationPolicy,
 };
 use settings::{ScaleAdapter, TranslationAdapter};
 use steps::SubTrackTypes;
@@ -45,8 +48,6 @@ use crate::math::{Quatf, Vector4f};
 /// Why a decompression context cannot be initialized with a compressed track list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InitializeError {
-    /// The track list is not a transform track list.
-    NotTransformTracks,
     /// The settings do not support the track type.
     UnsupportedTrackType,
     /// The settings do not support the version.
@@ -55,20 +56,18 @@ pub enum InitializeError {
     UnsupportedFormat,
     /// The clip has samples stored in a database, which is not supported.
     DatabaseNotSupported,
+    /// The scalar tracks have extended samples and the settings do not support them.
+    ExtendedSamplesNotSupported,
 }
 
 impl fmt::Display for InitializeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
-            Self::NotTransformTracks => "the track list does not contain transform tracks",
-            Self::UnsupportedTrackType => {
-                "the decompression settings do not support the track type"
-            }
+            Self::UnsupportedTrackType => "the decompression settings do not support the track type",
             Self::UnsupportedVersion => "the decompression settings do not support the version",
-            Self::UnsupportedFormat => {
-                "the decompression settings do not support a format of the clip"
-            }
+            Self::UnsupportedFormat => "the decompression settings do not support a format of the clip",
             Self::DatabaseNotSupported => "clips with a database are not supported",
+            Self::ExtendedSamplesNotSupported => "the decompression settings do not support extended samples",
         };
         f.write_str(message)
     }
@@ -76,9 +75,30 @@ impl fmt::Display for InitializeError {
 
 impl core::error::Error for InitializeError {}
 
-/// `acl::decompression_context` for transform tracks.
+/// Whether the settings support any scalar track type: false makes the scalar code disappear.
+#[inline(always)]
+fn supports_scalar_tracks<S: DecompressionSettings>() -> bool {
+    S::is_track_type_supported(TrackType::Float1f)
+        || S::is_track_type_supported(TrackType::Float2f)
+        || S::is_track_type_supported(TrackType::Float3f)
+        || S::is_track_type_supported(TrackType::Float4f)
+        || S::is_track_type_supported(TrackType::Vector4f)
+}
+
+/// Whether the settings support any transform track type: false makes the transform code disappear.
+#[inline(always)]
+fn supports_transform_tracks<S: DecompressionSettings>() -> bool {
+    S::is_track_type_supported(TrackType::Vqvf)
+        || S::is_track_type_supported(TrackType::Vqf)
+        || S::is_track_type_supported(TrackType::Vqsf)
+}
+
+/// `acl::decompression_context`: decompresses transform tracks (`vqvf`, `vqf`, `vqsf`) or scalar
+/// tracks (`float1f` to `float4f`, `vector4f`), as the settings allow.
 pub struct DecompressionContext<'a, S: DecompressionSettings> {
     context: PersistentContext,
+    scalar_context: ScalarContext,
+    is_scalar: bool,
     tracks: Option<CompressedTracks<'a>>,
     _settings: PhantomData<fn() -> S>,
 }
@@ -91,10 +111,7 @@ impl<S: DecompressionSettings> Default for DecompressionContext<'_, S> {
 
 impl<S: DecompressionSettings> fmt::Debug for DecompressionContext<'_, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DecompressionContext")
-            .field("tracks", &self.tracks)
-            .field("sample_time", &self.context.sample_time)
-            .finish_non_exhaustive()
+        f.debug_struct("DecompressionContext").field("tracks", &self.tracks).finish_non_exhaustive()
     }
 }
 
@@ -102,17 +119,28 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
     pub fn new() -> Self {
         Self {
             context: PersistentContext::default(),
+            scalar_context: ScalarContext::default(),
+            is_scalar: false,
             tracks: None,
             _settings: PhantomData,
         }
     }
 
+    /// The scalar path is taken only when the settings support scalar tracks.
+    #[inline(always)]
+    fn uses_scalar_path(&self) -> bool {
+        if !supports_scalar_tracks::<S>() {
+            return false;
+        }
+        if !supports_transform_tracks::<S>() {
+            return true;
+        }
+        self.is_scalar
+    }
+
     /// Binds the context to a compressed track list. Seek before decompressing.
     pub fn initialize(&mut self, tracks: CompressedTracks<'a>) -> Result<(), InitializeError> {
         let track_type = tracks.track_type();
-        if !track_type.is_transform() {
-            return Err(InitializeError::NotTransformTracks);
-        }
         if !S::is_track_type_supported(track_type) {
             return Err(InitializeError::UnsupportedTrackType);
         }
@@ -124,14 +152,20 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
         if tracks.has_database() {
             return Err(InitializeError::DatabaseNotSupported);
         }
-        if !S::is_rotation_format_supported(tracks.rotation_format())
-            || !S::is_translation_format_supported(tracks.translation_format())
-            || (tracks.has_scale() && !S::is_scale_format_supported(tracks.scale_format()))
-        {
-            return Err(InitializeError::UnsupportedFormat);
+
+        if track_type.is_transform() {
+            if !S::is_rotation_format_supported(tracks.rotation_format())
+                || !S::is_translation_format_supported(tracks.translation_format())
+                || (tracks.has_scale() && !S::is_scale_format_supported(tracks.scale_format()))
+            {
+                return Err(InitializeError::UnsupportedFormat);
+            }
+            context::initialize::<S>(&mut self.context, &tracks);
+        } else if !scalar::initialize::<S>(&mut self.scalar_context, &tracks) {
+            return Err(InitializeError::ExtendedSamplesNotSupported);
         }
 
-        context::initialize::<S>(&mut self.context, &tracks);
+        self.is_scalar = !track_type.is_transform();
         self.tracks = Some(tracks);
         Ok(())
     }
@@ -145,14 +179,18 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
     }
 
     /// The looping policy used when seeking.
-    pub const fn looping_policy(&self) -> SampleLoopingPolicy {
-        self.context.looping_policy
+    pub fn looping_policy(&self) -> SampleLoopingPolicy {
+        if self.uses_scalar_path() { self.scalar_context.looping_policy } else { self.context.looping_policy }
     }
 
     /// Overrides the looping policy of the compressed clip, if the settings support wrapping.
     pub fn set_looping_policy(&mut self, policy: SampleLoopingPolicy) {
         if let Some(tracks) = &self.tracks {
-            context::set_looping_policy::<S>(&mut self.context, tracks, policy);
+            if self.uses_scalar_path() {
+                scalar::set_looping_policy::<S>(&mut self.scalar_context, tracks, policy);
+            } else {
+                context::set_looping_policy::<S>(&mut self.context, tracks, policy);
+            }
         }
     }
 
@@ -162,16 +200,24 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
         if self.tracks.is_none() {
             return;
         }
-        context::seek::<S>(&mut self.context, sample_time, rounding_policy);
+        if self.uses_scalar_path() {
+            scalar::seek::<S>(&mut self.scalar_context, sample_time, rounding_policy);
+        } else {
+            context::seek::<S>(&mut self.context, sample_time, rounding_policy);
+        }
     }
 
-    /// `decompress_tracks`: writes every track of the pose at the sample time.
+    /// `decompress_tracks`: writes every track at the sample time.
     #[inline]
     pub fn decompress_tracks<W: TrackWriter>(&self, writer: &mut W) {
         if self.tracks.is_none() {
             return;
         }
-        decompress_tracks_v0::<S, W>(&self.context, writer);
+        if self.uses_scalar_path() {
+            scalar::decompress_tracks::<S, W>(&self.scalar_context, writer);
+        } else {
+            decompress_tracks_v0::<S, W>(&self.context, writer);
+        }
     }
 
     /// `decompress_track`: writes a single track at the sample time.
@@ -180,7 +226,11 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
         if self.tracks.is_none() {
             return;
         }
-        decompress_track_v0::<S, W>(&self.context, track_index, writer);
+        if self.uses_scalar_path() {
+            scalar::decompress_track::<S, W>(&self.scalar_context, track_index, writer);
+        } else {
+            decompress_track_v0::<S, W>(&self.context, track_index, writer);
+        }
     }
 }
 

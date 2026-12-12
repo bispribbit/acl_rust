@@ -13,6 +13,12 @@
 #include <rtm/quatf.h>
 #include <rtm/vector4f.h>
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <x86intrin.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -44,6 +50,13 @@ namespace
 		void RTM_SIMD_CALL write_rotation(uint32_t track_index, rtm::quatf_arg0 rotation) { rotations[track_index] = rotation; }
 		void RTM_SIMD_CALL write_translation(uint32_t track_index, rtm::vector4f_arg0 translation) { translations[track_index] = translation; }
 		void RTM_SIMD_CALL write_scale(uint32_t track_index, rtm::vector4f_arg0 scale) { scales[track_index] = scale; }
+
+		// Scalar tracks: the value goes in the translation slot
+		void RTM_SIMD_CALL write_float1(uint32_t track_index, rtm::scalarf_arg0 value) { translations[track_index] = rtm::vector_set(rtm::scalar_cast(value)); }
+		void RTM_SIMD_CALL write_float2(uint32_t track_index, rtm::vector4f_arg0 value) { translations[track_index] = value; }
+		void RTM_SIMD_CALL write_float3(uint32_t track_index, rtm::vector4f_arg0 value) { translations[track_index] = value; }
+		void RTM_SIMD_CALL write_float4(uint32_t track_index, rtm::vector4f_arg0 value) { translations[track_index] = value; }
+		void RTM_SIMD_CALL write_vector4(uint32_t track_index, rtm::vector4f_arg0 value) { translations[track_index] = value; }
 	};
 
 	struct fnv1a64
@@ -59,6 +72,15 @@ namespace
 				value ^= (bits >> (i * 8)) & 0xFF;
 				value *= 0x100000001b3ULL;
 			}
+		}
+
+		// The components of a scalar track sample
+		void add_scalar_track(const pose_writer& writer, uint32_t track_index, uint32_t num_components)
+		{
+			const rtm::vector4f value = writer.translations[track_index];
+			const float components[4] = { rtm::vector_get_x(value), rtm::vector_get_y(value), rtm::vector_get_z(value), rtm::vector_get_w(value) };
+			for (uint32_t component_index = 0; component_index < num_components; ++component_index)
+				add(components[component_index]);
 		}
 
 		void add_track(const pose_writer& writer, uint32_t track_index)
@@ -153,9 +175,9 @@ namespace
 			}
 
 			const acl::compressed_tracks& tracks = *clip.tracks;
-			if (!acl::acl_impl::is_transform_track_type(tracks.get_track_type()) || tracks.has_database())
+			if (tracks.has_database() || !decompression_settings_type::is_track_type_supported(tracks.get_track_type()))
 			{
-				// The Rust port decompresses transform tracks without a database
+				// The Rust port does not support databases yet, and the settings select the track types
 				std::printf("%s unsupported\n", path.stem().string().c_str());
 				continue;
 			}
@@ -169,6 +191,15 @@ namespace
 
 			const uint32_t num_tracks = tracks.get_num_tracks();
 			const std::vector<float> times = dump_sample_times(tracks);
+			const bool is_transform = acl::acl_impl::is_transform_track_type(tracks.get_track_type());
+			const uint32_t num_scalar_components = is_transform ? 0 : acl::get_track_num_sample_elements(tracks.get_track_type());
+			auto add_track = [&](fnv1a64& hash, const pose_writer& writer, uint32_t track_index)
+			{
+				if (is_transform)
+					hash.add_track(writer, track_index);
+				else
+					hash.add_scalar_track(writer, track_index, num_scalar_components);
+			};
 
 			fnv1a64 pose_hash;
 			pose_writer writer(num_tracks);
@@ -179,7 +210,7 @@ namespace
 					context.seek(time, policy);
 					context.decompress_tracks(writer);
 					for (uint32_t track_index = 0; track_index < num_tracks; ++track_index)
-						pose_hash.add_track(writer, track_index);
+						add_track(pose_hash, writer, track_index);
 				}
 			}
 
@@ -191,7 +222,7 @@ namespace
 				for (uint32_t track_index = 0; track_index < num_tracks; ++track_index)
 				{
 					context.decompress_track(track_index, single_writer);
-					track_hash.add_track(single_writer, track_index);
+					add_track(track_hash, single_writer, track_index);
 				}
 			}
 
@@ -227,9 +258,31 @@ namespace
 		return times;
 	}
 
-	double now_ns()
+	// Same as acl_bench: serialized rdtsc, converted to nanoseconds with a calibrated frequency
+	uint64_t read_tsc()
 	{
-		return double(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+		_mm_lfence();
+		const uint64_t tsc = __rdtsc();
+		_mm_lfence();
+		return tsc;
+	}
+
+	double calibrate_ns_per_tick()
+	{
+		const auto start_time = std::chrono::steady_clock::now();
+		const uint64_t start_tsc = read_tsc();
+		while (std::chrono::steady_clock::now() - start_time < std::chrono::milliseconds(200)) {}
+		const uint64_t end_tsc = read_tsc();
+		const double elapsed_ns = double(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start_time).count());
+		return elapsed_ns / double(end_tsc - start_tsc);
+	}
+
+	// Same as acl_bench: writes one byte per cache line, with plain stores
+	void flush_cpu_cache(std::vector<uint8_t>& flush_buffer, uint8_t value)
+	{
+		volatile uint8_t* buffer = flush_buffer.data();
+		for (size_t offset = 0; offset < flush_buffer.size(); offset += 64)
+			buffer[offset] = value;
 	}
 
 	double median(std::vector<double> values)
@@ -244,6 +297,7 @@ namespace
 		std::vector<uint8_t> flush_buffer(cold ? k_flush_buffer_size : 0);
 		uint8_t flush_value = 1;
 		volatile float sink = 0.0F;
+		const double ns_per_tick = calibrate_ns_per_tick();
 
 		for (const fs::path& path : clips)
 		{
@@ -255,6 +309,13 @@ namespace
 			acl::decompression_context<acl::default_transform_decompression_settings> context;
 			if (!context.initialize(tracks))
 				continue;
+
+			// A second copy of the clip warms up the code cache and the output pose after each flush,
+			// as the ACL benchmark does: only the data of the measured clip is cold
+			clip_buffer warm_clip;
+			load_clip(path, warm_clip);
+			acl::decompression_context<acl::default_transform_decompression_settings> warm_context;
+			warm_context.initialize(*warm_clip.tracks);
 
 			pose_writer writer(tracks.get_num_tracks());
 			const float duration = tracks.get_duration();
@@ -269,11 +330,14 @@ namespace
 				{
 					for (float time : times)
 					{
-						std::memset(flush_buffer.data(), flush_value++, flush_buffer.size());
-						const double start = now_ns();
+						flush_cpu_cache(flush_buffer, flush_value++);
+						warm_context.seek(time, acl::sample_rounding_policy::none);
+						warm_context.decompress_tracks(writer);
+
+						const uint64_t start = read_tsc();
 						context.seek(time, acl::sample_rounding_policy::none);
 						context.decompress_tracks(writer);
-						samples.push_back(now_ns() - start);
+						samples.push_back(double(read_tsc() - start) * ns_per_tick);
 						sink = sink + rtm::quat_get_x(writer.rotations[0]);
 					}
 				}
@@ -288,13 +352,13 @@ namespace
 
 					for (uint32_t pass = 0; pass < k_num_warm_passes; ++pass)
 					{
-						const double start = now_ns();
+						const uint64_t start = read_tsc();
 						for (float time : times)
 						{
 							context.seek(time, acl::sample_rounding_policy::none);
 							context.decompress_tracks(writer);
 						}
-						samples.push_back((now_ns() - start) / double(k_num_bench_samples));
+						samples.push_back(double(read_tsc() - start) * ns_per_tick / double(k_num_bench_samples));
 						sink = sink + rtm::quat_get_x(writer.rotations[0]);
 					}
 				}
