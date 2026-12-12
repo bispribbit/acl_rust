@@ -213,6 +213,7 @@ impl VectorFormat {
 
 /// How sample times past the last sample behave (`sample_looping_policy`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum SampleLoopingPolicy {
     /// Also known as non-looping.
     Clamp = 0,
@@ -222,6 +223,7 @@ pub enum SampleLoopingPolicy {
 
 /// How to round the interpolation alpha (`sample_rounding_policy`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum SampleRoundingPolicy {
     None = 0,
     Floor = 1,

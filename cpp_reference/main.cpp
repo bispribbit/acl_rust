@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -114,8 +115,9 @@ namespace
 		if (!file)
 			return false;
 		std::vector<char> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-		clip.storage.assign(bytes.size() + 64, 0);
-		uint8_t* aligned = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(clip.storage.data()) + 15) & ~uintptr_t(15));
+		// Same as acl_bench: the clip starts a page and has its own pages
+		clip.storage.assign(bytes.size() + 8192, 0);
+		uint8_t* aligned = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(clip.storage.data()) + 4095) & ~uintptr_t(4095));
 		std::memcpy(aligned, bytes.data(), bytes.size());
 		clip.tracks = reinterpret_cast<acl::compressed_tracks*>(aligned);
 		return clip.tracks->is_valid(true).empty();
@@ -292,12 +294,24 @@ namespace
 		return values.size() % 2 != 0 ? values[mid] : (values[mid - 1] + values[mid]) * 0.5;
 	}
 
+	using bench_context_t = acl::decompression_context<acl::default_transform_decompression_settings>;
+
+	// Same as acl_bench: each context gets its own pages, so warming one never warms the other
+	struct alignas(4096) isolated_context
+	{
+		bench_context_t value;
+	};
+
 	int bench(const std::vector<fs::path>& clips, bool cold)
 	{
 		std::vector<uint8_t> flush_buffer(cold ? k_flush_buffer_size : 0);
 		uint8_t flush_value = 1;
 		volatile float sink = 0.0F;
 		const double ns_per_tick = calibrate_ns_per_tick();
+		// ACL_BENCH_SEEK_ONLY=1: time only the seek of the cold measurements (investigation aid)
+		const bool seek_only = std::getenv("ACL_BENCH_SEEK_ONLY") != nullptr;
+		// ACL_BENCH_DECOMPRESS_ONLY=1: seek before the flush, time only decompress_tracks (investigation aid)
+		const bool decompress_only = std::getenv("ACL_BENCH_DECOMPRESS_ONLY") != nullptr;
 
 		for (const fs::path& path : clips)
 		{
@@ -306,7 +320,8 @@ namespace
 				continue;
 
 			const acl::compressed_tracks& tracks = *clip.tracks;
-			acl::decompression_context<acl::default_transform_decompression_settings> context;
+			std::unique_ptr<isolated_context> context_storage = std::make_unique<isolated_context>();
+			bench_context_t& context = context_storage->value;
 			if (!context.initialize(tracks))
 				continue;
 
@@ -314,7 +329,8 @@ namespace
 			// as the ACL benchmark does: only the data of the measured clip is cold
 			clip_buffer warm_clip;
 			load_clip(path, warm_clip);
-			acl::decompression_context<acl::default_transform_decompression_settings> warm_context;
+			std::unique_ptr<isolated_context> warm_context_storage = std::make_unique<isolated_context>();
+			bench_context_t& warm_context = warm_context_storage->value;
 			warm_context.initialize(*warm_clip.tracks);
 
 			pose_writer writer(tracks.get_num_tracks());
@@ -330,14 +346,24 @@ namespace
 				{
 					for (float time : times)
 					{
+						if (decompress_only)
+							context.seek(time, acl::sample_rounding_policy::none);
 						flush_cpu_cache(flush_buffer, flush_value++);
 						warm_context.seek(time, acl::sample_rounding_policy::none);
 						warm_context.decompress_tracks(writer);
 
 						const uint64_t start = read_tsc();
 						context.seek(time, acl::sample_rounding_policy::none);
-						context.decompress_tracks(writer);
-						samples.push_back(double(read_tsc() - start) * ns_per_tick);
+						if (seek_only)
+						{
+							samples.push_back(double(read_tsc() - start) * ns_per_tick);
+							context.decompress_tracks(writer);
+						}
+						else
+						{
+							context.decompress_tracks(writer);
+							samples.push_back(double(read_tsc() - start) * ns_per_tick);
+						}
 						sink = sink + rtm::quat_get_x(writer.rotations[0]);
 					}
 				}

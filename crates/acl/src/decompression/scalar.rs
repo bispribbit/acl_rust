@@ -41,8 +41,10 @@ const INTERPOLATION_MODE_CONSTANT: u8 = 2;
 const INTERPOLATOR_CONSTANT: u32 = 0;
 const INTERPOLATOR_LINEAR: u32 = 1;
 
-/// `persistent_scalar_decompression_context_v0`
+/// `persistent_scalar_decompression_context_v0`: `tracks` first (null when not initialized), one
+/// cache line.
 #[derive(Clone, Copy, Debug)]
+#[repr(C, align(64))]
 pub(crate) struct ScalarContext {
     tracks: *const u8,
     /// Only used when the wrap loop policy isn't supported
@@ -71,6 +73,11 @@ impl Default for ScalarContext {
 }
 
 impl ScalarContext {
+    #[inline(always)]
+    pub fn is_initialized(&self) -> bool {
+        !self.tracks.is_null()
+    }
+
     #[inline(always)]
     fn read_u32(&self, offset: usize) -> u32 {
         // SAFETY: the context was initialized with a valid buffer, which holds its headers.

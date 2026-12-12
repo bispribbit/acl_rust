@@ -316,26 +316,57 @@ fn flush_cpu_cache(flush_buffer: &mut [u8], value: u8) {
     }
 }
 
+/// A context on its own pages, as in `cpp_reference`: warming one never warms the other.
+#[repr(C, align(4096))]
+struct Isolated<T>(T);
+
+/// A clip on its own pages, at the start of a page, as in `cpp_reference`.
+struct PageAlignedClip {
+    storage: Vec<u8>,
+    offset: usize,
+    len: usize,
+}
+
+impl PageAlignedClip {
+    fn load(path: &Path) -> anyhow::Result<Self> {
+        let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+        let mut storage = vec![0_u8; bytes.len() + 8192];
+        let offset = storage.as_ptr().align_offset(4096);
+        storage[offset..offset + bytes.len()].copy_from_slice(&bytes);
+        Ok(Self { storage, offset, len: bytes.len() })
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.storage[self.offset..self.offset + self.len]
+    }
+}
+
 fn bench(clips: &[PathBuf], cold: bool) -> anyhow::Result<()> {
     let mut flush_buffer = vec![0_u8; if cold { FLUSH_BUFFER_SIZE } else { 0 }];
     let mut flush_value = 1_u8;
     let ns_per_tick = calibrate_ns_per_tick();
+    // ACL_BENCH_SEEK_ONLY=1: time only the seek of the cold measurements (investigation aid)
+    let seek_only = std::env::var_os("ACL_BENCH_SEEK_ONLY").is_some();
+    // ACL_BENCH_DECOMPRESS_ONLY=1: seek before the flush, time only decompress_tracks (investigation aid)
+    let decompress_only = std::env::var_os("ACL_BENCH_DECOMPRESS_ONLY").is_some();
 
     for path in clips {
-        let buffer = load(path)?;
+        let buffer = PageAlignedClip::load(path)?;
         let Ok(tracks) = CompressedTracks::new(buffer.as_bytes(), true) else {
             continue;
         };
-        let mut context = Context::new();
+        let mut context_storage = Box::new(Isolated(Context::new()));
+        let context = &mut context_storage.0;
         if context.initialize(tracks).is_err() {
             continue;
         }
 
         // A second copy of the clip warms up the code cache and the output pose after each flush,
         // as the ACL benchmark does: only the data of the measured clip is cold
-        let warm_buffer = load(path)?;
+        let warm_buffer = PageAlignedClip::load(path)?;
         let warm_tracks = CompressedTracks::new(warm_buffer.as_bytes(), false)?;
-        let mut warm_context = Context::new();
+        let mut warm_context_storage = Box::new(Isolated(Context::new()));
+        let warm_context = &mut warm_context_storage.0;
         warm_context.initialize(warm_tracks)?;
 
         let mut writer = PoseWriter::new(tracks.num_tracks());
@@ -348,16 +379,24 @@ fn bench(clips: &[PathBuf], cold: bool) -> anyhow::Result<()> {
 
             if cold {
                 for &time in &times {
+                    if decompress_only {
+                        context.seek(time, SampleRoundingPolicy::None);
+                    }
                     flush_cpu_cache(&mut flush_buffer, flush_value);
                     flush_value = flush_value.wrapping_add(1);
                     warm_context.seek(time, SampleRoundingPolicy::None);
                     warm_context.decompress_tracks(&mut writer);
 
                     let start = read_tsc();
-                    context.seek(black_box(time), SampleRoundingPolicy::None);
-                    context.decompress_tracks(&mut writer);
-                    black_box(&mut writer);
-                    samples.push((read_tsc() - start) as f64 * ns_per_tick);
+                    context.seek(time, SampleRoundingPolicy::None);
+                    if seek_only {
+                        samples.push((read_tsc() - start) as f64 * ns_per_tick);
+                        context.decompress_tracks(&mut writer);
+                    } else {
+                        context.decompress_tracks(&mut writer);
+                        black_box(&mut writer);
+                        samples.push((read_tsc() - start) as f64 * ns_per_tick);
+                    }
                 }
             } else {
                 // Warm up the caches

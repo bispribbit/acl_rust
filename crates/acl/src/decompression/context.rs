@@ -101,7 +101,11 @@ pub(crate) fn scalar_clamp(input: f32, min: f32, max: f32) -> f32 {
 }
 
 /// `persistent_transform_decompression_context_v0`
+///
+/// Laid out like the C++ struct: the fields that seek and decompression read share two cache
+/// lines, and `tracks` comes first (null when not initialized).
 #[derive(Clone, Copy, Debug)]
+#[repr(C, align(64))]
 pub(crate) struct PersistentContext {
     /// Start of the compressed tracks, null when not initialized.
     pub tracks: *const u8,
@@ -126,6 +130,8 @@ pub(crate) struct PersistentContext {
     pub key_frame_bit_offsets: [u32; 2],
     pub interpolation_alpha: f32,
 }
+
+const _: () = assert!(size_of::<PersistentContext>() == 128, "two cache lines, as in C++");
 
 impl Default for PersistentContext {
     fn default() -> Self {

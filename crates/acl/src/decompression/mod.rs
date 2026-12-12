@@ -95,11 +95,15 @@ fn supports_transform_tracks<S: DecompressionSettings>() -> bool {
 
 /// `acl::decompression_context`: decompresses transform tracks (`vqvf`, `vqf`, `vqsf`) or scalar
 /// tracks (`float1f` to `float4f`, `vector4f`), as the settings allow.
+///
+/// As in C++, the transform context comes first and its `tracks` pointer tells whether the
+/// context is initialized: seeking and decompressing touch as few cache lines as possible.
+#[repr(C)]
 pub struct DecompressionContext<'a, S: DecompressionSettings> {
     context: PersistentContext,
     scalar_context: ScalarContext,
-    is_scalar: bool,
     tracks: Option<CompressedTracks<'a>>,
+    is_scalar: bool,
     _settings: PhantomData<fn() -> S>,
 }
 
@@ -124,6 +128,12 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
             tracks: None,
             _settings: PhantomData,
         }
+    }
+
+    /// Whether the context is bound to a track list, read from the persistent context in use.
+    #[inline(always)]
+    fn is_bound(&self) -> bool {
+        if self.uses_scalar_path() { self.scalar_context.is_initialized() } else { !self.context.tracks.is_null() }
     }
 
     /// The scalar path is taken only when the settings support scalar tracks.
@@ -197,7 +207,7 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
     /// Seeks to a sample time in seconds.
     #[inline]
     pub fn seek(&mut self, sample_time: f32, rounding_policy: SampleRoundingPolicy) {
-        if self.tracks.is_none() {
+        if !self.is_bound() {
             return;
         }
         if self.uses_scalar_path() {
@@ -210,7 +220,7 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
     /// `decompress_tracks`: writes every track at the sample time.
     #[inline]
     pub fn decompress_tracks<W: TrackWriter>(&self, writer: &mut W) {
-        if self.tracks.is_none() {
+        if !self.is_bound() {
             return;
         }
         if self.uses_scalar_path() {
@@ -223,7 +233,7 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
     /// `decompress_track`: writes a single track at the sample time.
     #[inline]
     pub fn decompress_track<W: TrackWriter>(&self, track_index: u32, writer: &mut W) {
-        if self.tracks.is_none() {
+        if !self.is_bound() {
             return;
         }
         if self.uses_scalar_path() {

@@ -68,15 +68,25 @@ Times come from a serialized `rdtsc`, converted to nanoseconds.
 
 The C++ build is MSVC 2022 with `/O2 /arch:SSE4.2`, the same flags as ACL's CMake with `ACL_ISA_LEVEL=v2`. The Rust build is the release profile.
 
-**CMU, 2,514 clips, warm CPU cache (median over clips, best of 3 runs per clip):**
+Each context and each clip sits on its own 4 KB-aligned pages in both tools, so warming one never warms another.
+
+**CMU, 2,514 clips, warm CPU cache**: median over clips of the best of 3 runs per clip; the ratio is total Rust time over total C++ time.
 
 | Playback | C++ | Rust | Rust / C++ |
 | --- | --- | --- | --- |
-| Forward | 485.0 ns | 486.0 ns | 1.002 |
-| Backward | 485.0 ns | 486.0 ns | 1.002 |
-| Random | 486.0 ns | 487.0 ns | 1.003 |
+| Forward | 489.3 ns | 492.5 ns | 1.009 |
+| Backward | 489.0 ns | 492.4 ns | 1.009 |
+| Random | 490.1 ns | 493.9 ns | 1.010 |
 
-<!-- COLD_RESULTS -->
+**CMU, every 10th clip (252 clips), cold CPU cache**: best of 2 runs per clip.
+
+| Playback | C++ | Rust | Rust / C++ |
+| --- | --- | --- | --- |
+| Forward | 751.4 ns | 761.4 ns | 1.024 |
+| Backward | 731.4 ns | 751.4 ns | 1.025 |
+| Random | 756.4 ns | 761.4 ns | 1.016 |
+
+Per clip, the cold ratio spreads from about 0.86 to 1.20 (5th to 95th percentile). A single cold measurement is noisy, so compare the totals.
 
 The CMU clips were converted from the public ASF/AMC files with [`cmu2acl`](crates/acl_tools) and compressed with the C++ `acl_compressor` ([`scripts/compress_with_cpp.sh`](scripts/compress_with_cpp.sh)). The ACL v2.2.0 release post used a different conversion of the CMU database, and the Paragon data it used is not public. The absolute numbers here therefore differ from that post; the comparison between C++ and Rust uses the same clips on the same machine.
 
