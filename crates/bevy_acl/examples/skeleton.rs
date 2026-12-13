@@ -34,7 +34,8 @@ struct ClipSource(Handle<AclClip>);
 struct Joints {
     entities: Vec<Entity>,
     parents: Vec<Option<usize>>,
-    framed: bool,
+    /// The size of the skeleton, measured once it is posed: it sets the camera distance.
+    size: Option<f32>,
 }
 
 fn main() {
@@ -124,6 +125,14 @@ fn spawn_skeleton(
     joints.parents = (0..num_tracks)
         .map(|track| clip.parent_track_index(track).map(|parent| parent as usize))
         .collect();
+    info!(
+        "{} tracks have a parent track",
+        joints
+            .parents
+            .iter()
+            .filter(|parent| parent.is_some())
+            .count()
+    );
     joints.entities = (0..num_tracks)
         .map(|track| {
             let name = clip.track_name(track);
@@ -176,35 +185,35 @@ fn controls(keys: Res<ButtonInput<KeyCode>>, mut players: Query<&mut AclPlayer>)
     }
 }
 
-/// Points the camera at the skeleton once it is posed. Clips come in any unit (CMU clips are in
-/// centimeters), thus the distance follows the size of the skeleton.
+/// Keeps the camera on the skeleton. Clips come in any unit (CMU clips are in centimeters), thus
+/// the distance follows the size of the skeleton, measured once it is posed.
 fn frame_camera(
     mut joints: ResMut<Joints>,
     globals: Query<&GlobalTransform>,
     mut camera: Single<&mut Transform, With<Camera3d>>,
     time: Res<Time>,
 ) {
-    if joints.framed || joints.entities.is_empty() || time.elapsed_secs() < 0.5 {
+    if joints.entities.is_empty() || time.elapsed_secs() < 0.25 {
         return;
     }
-    let points: Vec<Vec3> = joints
+    let mut points = joints
         .entities
         .iter()
         .filter_map(|entity| globals.get(*entity).ok())
-        .map(GlobalTransform::translation)
-        .collect();
-    let Some(first) = points.first() else {
+        .map(GlobalTransform::translation);
+    let Some(first) = points.next() else {
         return;
     };
-    let (min, max) = points
-        .iter()
-        .fold((*first, *first), |(min, max), p| (min.min(*p), max.max(*p)));
+    let (min, max) = points.fold((first, first), |(min, max), p| (min.min(p), max.max(p)));
     let center = (min + max) * 0.5;
-    let size = (max - min).max_element().max(0.01);
+    let size = *joints.size.get_or_insert_with(|| {
+        let size = (max - min).max_element().max(0.01);
+        info!("skeleton size {size}, centered on {center}");
+        size
+    });
     // Look from the side, slightly above, with Y up
     **camera = Transform::from_translation(center + Vec3::new(0.6, 0.4, 1.6) * size * 1.5)
         .looking_at(center, Vec3::Y);
-    joints.framed = true;
 }
 
 fn draw_skeleton(joints: Res<Joints>, globals: Query<&GlobalTransform>, mut gizmos: Gizmos) {
@@ -230,7 +239,7 @@ fn draw_skeleton(joints: Res<Joints>, globals: Query<&GlobalTransform>, mut gizm
         }
         gizmos.cross(
             Isometry3d::from_translation(child),
-            0.01,
+            0.02 * joints.size.unwrap_or(1.0),
             Color::srgb(0.4, 0.8, 1.0),
         );
     }
