@@ -1,5 +1,17 @@
 //! Port of `persistent_transform_decompression_context_v0`, `initialize_v0` and `seek_v0` of
 //! `acl/decompression/impl/decompression.transform.h`.
+#![expect(
+    clippy::float_cmp,
+    reason = "bit-exact port: these comparisons are exact in the C++ library, a tolerance would change the output"
+)]
+#![expect(
+    clippy::cast_ptr_alignment,
+    reason = "every cast pointer is read with read_unaligned, _mm_loadu_* or _mm_loadl_epi64, which accept any alignment"
+)]
+#![expect(
+    clippy::inline_always,
+    reason = "hot path: mirrors the C++ forced inlining; without it the compiler may not inline across the decompression and bit rate search loops"
+)]
 
 use super::settings::{
     DecompressionSettings, ScaleAdapter, TranslationAdapter, get_rotation_format, get_vector_format,
@@ -18,7 +30,7 @@ use crate::core::types::{
 };
 
 /// Byte offsets of the `tracks_header` fields from the start of the buffer.
-pub(crate) mod tracks_header {
+pub mod tracks_header {
     pub const NUM_TRACKS: usize = 16;
     pub const NUM_SAMPLES: usize = 20;
     pub const SAMPLE_RATE: usize = 24;
@@ -27,7 +39,7 @@ pub(crate) mod tracks_header {
 }
 
 /// Byte offsets of the `transform_tracks_header` fields from the transform header.
-pub(crate) mod transform_header {
+pub mod transform_header {
     pub const NUM_SEGMENTS: usize = 0;
     pub const NUM_ANIMATED_VARIABLE_SUB_TRACKS: usize = 4;
     pub const NUM_ANIMATED_ROTATION_SUB_TRACKS: usize = 8;
@@ -42,7 +54,7 @@ pub(crate) mod transform_header {
 }
 
 /// Byte offsets of the `segment_header` fields.
-pub(crate) mod segment_header {
+pub mod segment_header {
     pub const ANIMATED_POSE_BIT_SIZE: usize = 0;
     pub const ANIMATED_ROTATION_BIT_SIZE: usize = 4;
     pub const ANIMATED_TRANSLATION_BIT_SIZE: usize = 8;
@@ -56,21 +68,21 @@ pub(crate) mod segment_header {
 /// # Safety
 /// The 4 bytes must be readable.
 #[inline(always)]
-pub(crate) unsafe fn read_u32(ptr: *const u8, offset: usize) -> u32 {
+pub const unsafe fn read_u32(ptr: *const u8, offset: usize) -> u32 {
     // SAFETY: the caller guarantees 4 readable bytes.
     unsafe { ptr.add(offset).cast::<u32>().read_unaligned() }
 }
 
 /// `memory_prefetch`: a hint, the address does not need to be valid.
 #[inline(always)]
-pub(crate) fn prefetch(ptr: *const u8) {
+pub fn prefetch(ptr: *const u8) {
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: prefetching never faults, even on an invalid address.
         unsafe {
             core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
                 ptr.cast::<i8>(),
-            )
+            );
         };
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -81,10 +93,10 @@ pub(crate) fn prefetch(ptr: *const u8) {
 
 /// `rtm::scalar_clamp`, with the semantics of `minss`/`maxss` on x86.
 #[inline(always)]
-pub(crate) fn scalar_clamp(input: f32, min: f32, max: f32) -> f32 {
+pub fn scalar_clamp(input: f32, min: f32, max: f32) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
-        use core::arch::x86_64::*;
+        use core::arch::x86_64::{_mm_cvtss_f32, _mm_max_ss, _mm_min_ss, _mm_set_ss};
         // SAFETY: SSE2 is part of the x86_64 baseline.
         unsafe {
             _mm_cvtss_f32(_mm_min_ss(
@@ -106,7 +118,7 @@ pub(crate) fn scalar_clamp(input: f32, min: f32, max: f32) -> f32 {
 /// lines, and `tracks` comes first (null when not initialized).
 #[derive(Clone, Copy, Debug)]
 #[repr(C, align(64))]
-pub(crate) struct PersistentContext {
+pub struct PersistentContext {
     /// Start of the compressed tracks, null when not initialized.
     pub tracks: *const u8,
     pub tracks_hash: u32,
@@ -165,37 +177,37 @@ impl Default for PersistentContext {
 
 impl PersistentContext {
     #[inline(always)]
-    pub fn transform_header(&self) -> *const u8 {
+    pub const fn transform_header(&self) -> *const u8 {
         self.tracks.wrapping_add(SUB_HEADER_OFFSET)
     }
 
     /// A `u32` field of the `tracks_header`.
     #[inline(always)]
-    pub fn tracks_header_u32(&self, offset: usize) -> u32 {
+    pub const fn tracks_header_u32(&self, offset: usize) -> u32 {
         // SAFETY: the context is initialized with a valid buffer, which holds the whole header.
         unsafe { read_u32(self.tracks, offset) }
     }
 
     /// A `u32` field of the `transform_tracks_header`.
     #[inline(always)]
-    pub fn transform_header_u32(&self, offset: usize) -> u32 {
+    pub const fn transform_header_u32(&self, offset: usize) -> u32 {
         // SAFETY: the context is initialized with a valid buffer, which holds the whole header.
         unsafe { read_u32(self.transform_header(), offset) }
     }
 
     #[inline(always)]
-    pub fn num_tracks(&self) -> u32 {
+    pub const fn num_tracks(&self) -> u32 {
         self.tracks_header_u32(tracks_header::NUM_TRACKS)
     }
 
     #[inline(always)]
-    pub fn track_type(&self) -> u8 {
+    pub const fn track_type(&self) -> u8 {
         // SAFETY: the context is initialized with a valid buffer, which holds the whole header.
         unsafe { *self.tracks.add(15) }
     }
 
     #[inline(always)]
-    pub fn default_scale(&self) -> f32 {
+    pub const fn default_scale(&self) -> f32 {
         if self.tracks_header_u32(tracks_header::MISC_PACKED) & 2 != 0 {
             1.0
         } else {
@@ -204,7 +216,7 @@ impl PersistentContext {
     }
 
     #[inline(always)]
-    pub fn has_uniform_scale(&self) -> bool {
+    pub const fn has_uniform_scale(&self) -> bool {
         self.track_type() == TrackType::Vqsf as u8
     }
 
@@ -213,7 +225,10 @@ impl PersistentContext {
     /// # Safety
     /// `segment_header` must point to a segment header of this clip.
     #[inline(always)]
-    unsafe fn segment_data(&self, segment_header: *const u8) -> (*const u8, *const u8, *const u8) {
+    const unsafe fn segment_data(
+        &self,
+        segment_header: *const u8,
+    ) -> (*const u8, *const u8, *const u8) {
         // SAFETY: the caller guarantees a valid segment header; offsets come from the valid buffer.
         unsafe {
             let segment_data_offset =
@@ -236,7 +251,7 @@ impl PersistentContext {
 
     /// `get_segment_range_data_size`
     #[inline(always)]
-    fn segment_range_data_size(&self) -> usize {
+    const fn segment_range_data_size(&self) -> usize {
         if self.transform_header_u32(transform_header::NUM_SEGMENTS) <= 1 {
             return 0;
         }
@@ -250,13 +265,13 @@ impl PersistentContext {
     }
 
     #[inline(always)]
-    fn scale_format_raw(&self) -> VectorFormat {
+    const fn scale_format_raw(&self) -> VectorFormat {
         VectorFormat::from_u8(((self.tracks_header_u32(tracks_header::MISC_PACKED) >> 2) & 1) as u8)
     }
 }
 
 /// `initialize_v0`
-pub(crate) fn initialize<S: DecompressionSettings>(
+pub fn initialize<S: DecompressionSettings>(
     context: &mut PersistentContext,
     tracks: &CompressedTracks<'_>,
 ) {
@@ -286,7 +301,7 @@ pub(crate) fn initialize<S: DecompressionSettings>(
 }
 
 /// `set_looping_policy_v0`
-pub(crate) fn set_looping_policy<S: DecompressionSettings>(
+pub fn set_looping_policy<S: DecompressionSettings>(
     context: &mut PersistentContext,
     tracks: &CompressedTracks<'_>,
     mut policy: SampleLoopingPolicy,
@@ -305,7 +320,7 @@ pub(crate) fn set_looping_policy<S: DecompressionSettings>(
 
 /// `seek_v0`
 #[inline(always)]
-pub(crate) fn seek<S: DecompressionSettings>(
+pub fn seek<S: DecompressionSettings>(
     context: &mut PersistentContext,
     mut sample_time: f32,
     rounding_policy: SampleRoundingPolicy,
@@ -553,6 +568,6 @@ pub(crate) fn seek<S: DecompressionSettings>(
         ));
 
         context.segment_headers = [segment_header0, segment_header1];
-        let _ = tracks;
+        _ = tracks;
     }
 }

@@ -1,6 +1,18 @@
 //! The passes of transform compression before quantization: port of `optimize_looping.transform.h`,
 //! `convert_rotation.transform.h`, `compact.transform.h`, `drop_component.transform.h`,
 //! `normalize.transform.h` and `segment.transform.h`.
+#![expect(
+    clippy::float_cmp,
+    reason = "bit-exact port: these comparisons are exact in the C++ library, a tolerance would change the output"
+)]
+#![expect(
+    clippy::neg_cmp_op_on_partial_ord,
+    reason = "hot path: the negated comparisons keep the NaN behavior of the C++ comparisons they port"
+)]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "hot path: bounds-checked access costs measurable speed against the C++ library; indices come from the clip layout"
+)]
 
 use super::clip_context::{
     ClipContext, INVALID_BIT_RATE, SegmentContext, SpaceContext, StreamFormat, TrackStream,
@@ -19,10 +31,11 @@ use crate::math::quatf::{
 };
 use crate::math::transform::Vqvf;
 use crate::math::{Quatf, Vector4f};
+use core::ops::{Add as _, Mul as _, Sub as _};
 
 /// `compression_segmenting_settings`
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct SegmentingSettings {
+pub struct SegmentingSettings {
     pub ideal_num_samples: u32,
     pub max_num_samples: u32,
 }
@@ -38,31 +51,31 @@ impl Default for SegmentingSettings {
 
 /// `range_reduction_flags8`
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct RangeReduction {
+pub struct RangeReduction {
     pub rotations: bool,
     pub translations: bool,
     pub scales: bool,
 }
 
 impl RangeReduction {
-    pub fn any(self) -> bool {
+    pub const fn any(self) -> bool {
         self.rotations || self.translations || self.scales
     }
 }
 
 /// `k_segment_range_reduction_num_bits_per_component`
-pub(crate) const SEGMENT_RANGE_REDUCTION_NUM_BITS_PER_COMPONENT: u32 = 8;
+pub const SEGMENT_RANGE_REDUCTION_NUM_BITS_PER_COMPONENT: u32 = 8;
 /// `k_segment_range_reduction_num_bytes_per_component`
-pub(crate) const SEGMENT_RANGE_REDUCTION_NUM_BYTES_PER_COMPONENT: u32 = 1;
+pub const SEGMENT_RANGE_REDUCTION_NUM_BYTES_PER_COMPONENT: u32 = 1;
 
 /// `rtm::quat_ensure_positive_w` (SSE: the sign of w flips every component).
-pub(crate) fn quat_ensure_positive_w(input: Quatf) -> Quatf {
+pub fn quat_ensure_positive_w(input: Quatf) -> Quatf {
     let sign = input.0.and(Vector4f::splat(-0.0)).dup_w();
     Quatf::from_vector(input.0.xor(sign))
 }
 
-fn vector_set_w(v: Vector4f, w: f32) -> Vector4f {
-    let [x, y, z, _] = v.to_array();
+fn vector_set_w(vector: Vector4f, w: f32) -> Vector4f {
+    let [x, y, z, _] = vector.to_array();
     Vector4f::new(x, y, z, w)
 }
 
@@ -79,7 +92,7 @@ fn vector_all_equal3(lhs: Vector4f, rhs: Vector4f) -> bool {
 // optimize_looping.transform.h
 
 /// `is_clip_looping` with the clip context adapter.
-pub(crate) fn is_clip_looping(
+pub fn is_clip_looping(
     raw_clip: &ClipContext,
     space_context: &SpaceContext,
     error_metric: &ErrorMetric,
@@ -172,7 +185,7 @@ pub(crate) fn is_clip_looping(
 }
 
 /// `get_signed_scale_floor`
-pub(crate) fn signed_scale_floor(raw_scale: Vector4f, scale_floor: Vector4f) -> Vector4f {
+pub fn signed_scale_floor(raw_scale: Vector4f, scale_floor: Vector4f) -> Vector4f {
     let (s, f) = (raw_scale.to_array(), scale_floor.to_array());
     Vector4f::new(
         if s[0] < 0.0 { -f[0] } else { f[0] },
@@ -183,7 +196,7 @@ pub(crate) fn signed_scale_floor(raw_scale: Vector4f, scale_floor: Vector4f) -> 
 }
 
 /// `clamp_scale_to_floor(scale, scale_floor, signed_scale_floor)`
-pub(crate) fn clamp_scale_to_signed_floor(
+pub fn clamp_scale_to_signed_floor(
     scale: Vector4f,
     scale_floor: Vector4f,
     signed_floor: Vector4f,
@@ -198,7 +211,7 @@ pub(crate) fn clamp_scale_to_signed_floor(
 }
 
 /// `optimize_looping`
-pub(crate) fn optimize_looping(
+pub fn optimize_looping(
     context: &mut ClipContext,
     space_context: &SpaceContext,
     settings: &CompressionSettings,
@@ -235,7 +248,7 @@ pub(crate) fn optimize_looping(
 // convert_rotation.transform.h
 
 /// `convert_rotation_streams`
-pub(crate) fn convert_rotation_streams(context: &mut ClipContext, rotation_format: RotationFormat) {
+pub fn convert_rotation_streams(context: &mut ClipContext, rotation_format: RotationFormat) {
     let high_precision_format = rotation_format.variant().highest_precision();
     for segment in &mut context.segments {
         for bone_stream in &mut segment.bone_streams {
@@ -267,7 +280,7 @@ pub(crate) fn convert_rotation_streams(context: &mut ClipContext, rotation_forma
 // normalize.transform.h
 
 /// `calculate_track_range`
-pub(crate) fn calculate_track_range(stream: &TrackStream, is_vector4: bool) -> TrackStreamRange {
+pub fn calculate_track_range(stream: &TrackStream, is_vector4: bool) -> TrackStreamRange {
     let num_samples = stream.num_samples;
     if num_samples == 0 {
         return TrackStreamRange::from_min_max(Vector4f::zero(), Vector4f::zero());
@@ -323,12 +336,12 @@ fn extract_bone_ranges(segment: &SegmentContext, has_scale: bool) -> Vec<Transfo
 }
 
 /// `extract_clip_bone_ranges`
-pub(crate) fn extract_clip_bone_ranges(context: &mut ClipContext) {
+pub fn extract_clip_bone_ranges(context: &mut ClipContext) {
     context.ranges = extract_bone_ranges(&context.segments[0], context.has_scale);
 }
 
 /// `extract_segment_bone_ranges`
-pub(crate) fn extract_segment_bone_ranges(context: &mut ClipContext) {
+pub fn extract_segment_bone_ranges(context: &mut ClipContext) {
     let one = Vector4f::splat(1.0);
     let zero = Vector4f::zero();
     let max_range_value_flt = ((1u32 << SEGMENT_RANGE_REDUCTION_NUM_BITS_PER_COMPONENT) - 1) as f32;
@@ -455,9 +468,9 @@ fn normalize_streams(
 }
 
 /// `normalize_clip_streams`
-pub(crate) fn normalize_clip_streams(context: &mut ClipContext, range_reduction: RangeReduction) {
+pub fn normalize_clip_streams(context: &mut ClipContext, range_reduction: RangeReduction) {
     let has_scale = context.has_scale;
-    let ranges = std::mem::take(&mut context.ranges);
+    let ranges = core::mem::take(&mut context.ranges);
     normalize_streams(
         &mut context.segments[0].bone_streams,
         &ranges,
@@ -471,14 +484,11 @@ pub(crate) fn normalize_clip_streams(context: &mut ClipContext, range_reduction:
 }
 
 /// `normalize_segment_streams`
-pub(crate) fn normalize_segment_streams(
-    context: &mut ClipContext,
-    range_reduction: RangeReduction,
-) {
+pub fn normalize_segment_streams(context: &mut ClipContext, range_reduction: RangeReduction) {
     let has_scale = context.has_scale;
     let has_uniform_scale = context.has_uniform_scale;
     for segment in &mut context.segments {
-        let ranges = std::mem::take(&mut segment.ranges);
+        let ranges = core::mem::take(&mut segment.ranges);
         normalize_streams(
             &mut segment.bone_streams,
             &ranges,
@@ -519,7 +529,7 @@ pub(crate) fn normalize_segment_streams(
 }
 
 /// `get_range_reduction_rotation_size`
-pub(crate) fn range_reduction_rotation_size(rotation_format: RotationFormat) -> u32 {
+pub const fn range_reduction_rotation_size(rotation_format: RotationFormat) -> u32 {
     match rotation_format {
         RotationFormat::QuatfFull => 4 * 8,
         _ => 4 * 6,
@@ -527,7 +537,7 @@ pub(crate) fn range_reduction_rotation_size(rotation_format: RotationFormat) -> 
 }
 
 /// `get_clip_range_data_size`
-pub(crate) fn clip_range_data_size(
+pub fn clip_range_data_size(
     clip: &ClipContext,
     range_reduction: RangeReduction,
     rotation_format: RotationFormat,
@@ -672,7 +682,7 @@ impl<'a> ConstantTestContext<'a> {
         if parent_index == INVALID_TRACK_INDEX {
             return; // The root has no parent: its local and object space transforms are equal
         }
-        let mut chain = std::mem::take(&mut self.chain_indices);
+        let mut chain = core::mem::take(&mut self.chain_indices);
         chain.clear();
         let mut chain_index = parent_index;
         while chain_index != INVALID_TRACK_INDEX {
@@ -746,7 +756,7 @@ fn make_constant(stream: &mut TrackStream, value: Vector4f) {
 }
 
 /// `compact_constant_streams`
-pub(crate) fn compact_constant_streams(
+pub fn compact_constant_streams(
     context: &mut ClipContext,
     space_context: &SpaceContext,
     track_list: &TrackArray,
@@ -917,9 +927,9 @@ pub(crate) fn compact_constant_streams(
 // drop_component.transform.h and segment.transform.h
 
 /// `split_samples_per_segment`: the number of samples of each segment, `None` without segmenting.
-pub(crate) fn split_samples_per_segment(
+pub fn split_samples_per_segment(
     num_samples: u32,
-    settings: &SegmentingSettings,
+    settings: SegmentingSettings,
 ) -> Option<Vec<u32>> {
     if num_samples <= settings.max_num_samples {
         return None;
@@ -977,9 +987,9 @@ fn find_dropped_rotation_component(
 }
 
 /// `select_dropped_rotation_components`
-pub(crate) fn select_dropped_rotation_components(
+pub fn select_dropped_rotation_components(
     context: &mut ClipContext,
-    segmenting_settings: &SegmentingSettings,
+    segmenting_settings: SegmentingSettings,
     rotation_format: RotationFormat,
 ) {
     if rotation_format.variant() != RotationVariant::QuatDropLargest {
@@ -1063,12 +1073,12 @@ fn segment_stream(
 }
 
 /// `segment_streams`
-pub(crate) fn segment_streams(clip: &mut ClipContext, settings: &SegmentingSettings) {
+pub fn segment_streams(clip: &mut ClipContext, settings: SegmentingSettings) {
     let Some(num_samples_per_segment) = split_samples_per_segment(clip.num_samples, settings)
     else {
         return;
     };
-    let clip_segment = std::mem::take(&mut clip.segments);
+    let clip_segment = core::mem::take(&mut clip.segments);
     let clip_segment = &clip_segment[0];
     let num_bones = clip.num_bones as usize;
     let mut clip_sample_index = 0;
@@ -1120,8 +1130,6 @@ pub(crate) fn segment_streams(clip: &mut ClipContext, settings: &SegmentingSetti
         }
         clip.segments.push(SegmentContext {
             bone_streams,
-            num_bones: clip.num_bones,
-            num_samples_allocated: num_samples_in_segment,
             num_samples: num_samples_in_segment,
             clip_sample_offset: clip_sample_index,
             segment_index: segment_index as u32,

@@ -3,6 +3,15 @@
 //! default and all-features settings. The clips are small so that the test also runs under Miri, which checks the
 //! `unsafe` code of decompression: `cargo +nightly miri test -p acl --test decompression_paths`.
 
+#![expect(
+    clippy::tests_outside_test_module,
+    reason = "an integration test is a test crate of its own"
+)]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "test helpers, like the tests that clippy.toml allows to index: a panic fails the test"
+)]
+
 use acl::compression::{
     CompressionLevel, CompressionSettings, ExtendedSample, SampleInterpolator, Track, TrackArray,
     TrackDescScalar, TrackDescTransform, TrackSamples, compress_track_list,
@@ -122,7 +131,7 @@ fn transform(bone: u32, sample: u32) -> Vqvf {
             let angle = t * (1.0 + b) * 0.5;
             let (s, c) = angle.sin_cos();
             let scale = if bone == 3 {
-                Vector4f::new(1.0 + t, 1.0 - 0.5 * t, 1.0, 0.0)
+                Vector4f::new(1.0 + t, 0.5f32.mul_add(-t, 1.0), 1.0, 0.0)
             } else {
                 Vector4f::splat(1.0)
             };
@@ -239,9 +248,13 @@ fn decompress_all<S: DecompressionSettings>(tracks: CompressedTracks<'_>) {
                 skipped
                     .transforms
                     .iter()
-                    .all(|t| t.rotation.to_vector().x().is_finite())
+                    .all(|t| t.rotation.to_vector().x().is_finite()),
+                "every decompressed rotation is finite"
             );
-            assert!(skipped.values.iter().all(|v| v.x().is_finite()));
+            assert!(
+                skipped.values.iter().all(|v| v.x().is_finite()),
+                "every decompressed scalar is finite"
+            );
         }
     }
 }
@@ -356,7 +369,7 @@ fn scalar_tracks(
                 precision: 0.0001,
             };
             let value = |sample: u32| -> [f32; 4] {
-                std::array::from_fn(|c| scalar_value(track, sample, c as u32))
+                core::array::from_fn(|c| scalar_value(track, sample, c as u32))
             };
             let interpolator = |sample: u32| {
                 if sample % 3 == 1 {
@@ -490,7 +503,7 @@ fn transform_segments_and_groups() {
                         sample
                     };
                     let mut value = transform(2 + bone % 2, sample);
-                    value.translation = value.translation.add(Vector4f::splat(bone as f32));
+                    value.translation = value.translation + Vector4f::splat(bone as f32);
                     if bone == 4 {
                         value.scale = Vector4f::new(2.0, 2.0, 2.0, 0.0);
                     }

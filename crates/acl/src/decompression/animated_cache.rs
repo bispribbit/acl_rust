@@ -1,6 +1,18 @@
 //! Port of `acl/decompression/impl/animated_track_cache.transform.h`,
 //! `steps/animated_unpack_vec3.h` and `steps/animated_unpack_uniform_scale.h` (the SSE 4-wide
 //! path, without the AVX 8-wide variant).
+#![expect(
+    clippy::cast_ptr_alignment,
+    reason = "every cast pointer is read with read_unaligned, _mm_loadu_* or _mm_loadl_epi64, which accept any alignment"
+)]
+#![expect(
+    clippy::inline_always,
+    reason = "hot path: mirrors the C++ forced inlining; without it the compiler may not inline across the decompression and bit rate search loops"
+)]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "hot path: bounds-checked access costs measurable speed against the C++ library; indices come from the clip layout"
+)]
 
 use core::mem::MaybeUninit;
 
@@ -62,7 +74,10 @@ fn num_raw_bit_rate_bits(version: CompressedTracksVersion) -> u32 {
 /// clip masks.
 #[cfg(target_arch = "x86_64")]
 mod masks {
-    use core::arch::x86_64::*;
+    use core::arch::x86_64::{
+        __m128i, _mm_castsi128_ps, _mm_set_epi32, _mm_setzero_si128, _mm_unpackhi_epi16,
+        _mm_unpacklo_epi8, _mm_unpacklo_epi16,
+    };
 
     use crate::math::{Mask4f, Vector4f};
 
@@ -152,21 +167,21 @@ struct SegmentAnimatedScratch {
 
 /// `segment_animated_sampling_context_v0`
 #[derive(Clone, Copy)]
-pub(crate) struct SegmentSamplingContext {
+pub struct SegmentSamplingContext {
     /// Metadata of the current sub-track
     pub format_per_track_data: *const u8,
     /// Range information (or constant sample if bit rate is 0) of the current sub-track in this segment
     pub segment_range_data: *const u8,
     /// Base of animated sample data, constant and doesn't change after init
-    animated_track_data: *const u8,
+    pub animated_track_data: *const u8,
     /// Bit offset of the current animated sub-track
-    animated_track_data_bit_offset: u32,
+    pub animated_track_data_bit_offset: u32,
 }
 
 impl SegmentSamplingContext {
     /// The animated data of the current key frame.
     #[inline(always)]
-    pub fn frame_animated_data(&self) -> *const u8 {
+    pub const fn frame_animated_data(&self) -> *const u8 {
         self.animated_track_data
             .wrapping_add((self.animated_track_data_bit_offset / 8) as usize)
     }
@@ -182,7 +197,7 @@ impl SegmentSamplingContext {
 }
 
 /// `track_cache_v0` with 8 entries and 4 rounding modes.
-struct TrackCache {
+pub struct TrackCache {
     cached_samples: MaybeUninit<[[Vector4f; CACHE_SIZE as usize]; NUM_ROUNDING_MODES]>,
     cache_write_index: u32,
     cache_read_index: u32,
@@ -207,19 +222,19 @@ impl TrackCache {
 
     /// Pointer to the entry of a rounding mode; the index is below 8 and 4 more entries fit.
     #[inline(always)]
-    fn entry_ptr(&mut self, policy: SampleRoundingPolicy, cache_index: u32) -> *mut Vector4f {
+    const fn entry_ptr(&mut self, policy: SampleRoundingPolicy, cache_index: u32) -> *mut Vector4f {
         entry_ptr_from(self.base_ptr(), policy, cache_index)
     }
 
     /// The pointer that every entry pointer derives from: pointers to several entries that live at the same time
     /// must come from one `base_ptr`, since each `&mut self` call invalidates the pointers of the previous one.
     #[inline(always)]
-    fn base_ptr(&mut self) -> *mut Vector4f {
+    const fn base_ptr(&mut self) -> *mut Vector4f {
         self.cached_samples.as_mut_ptr().cast::<Vector4f>()
     }
 
     #[inline(always)]
-    fn consume(&mut self, policy: SampleRoundingPolicy) -> Vector4f {
+    const fn consume(&mut self, policy: SampleRoundingPolicy) -> Vector4f {
         let cache_read_index = self.cache_read_index;
         self.cache_read_index += 1;
         let index =
@@ -247,7 +262,11 @@ unsafe fn unpack_segment_range_data(
 ) {
     #[cfg(target_arch = "x86_64")]
     let (min_xxxx, min_yyyy, min_zzzz, extent_xxxx, extent_yyyy, extent_zzzz) = {
-        use core::arch::x86_64::*;
+        use core::arch::x86_64::{
+            __m128i, _mm_cvtepi32_ps, _mm_loadl_epi64, _mm_loadu_si128, _mm_mul_ps, _mm_set_ps1,
+            _mm_setzero_si128, _mm_unpackhi_epi8, _mm_unpackhi_epi16, _mm_unpacklo_epi8,
+            _mm_unpacklo_epi16,
+        };
         // SAFETY: the caller guarantees 24 readable bytes; SSE2 is part of the x86_64 baseline.
         unsafe {
             let min_xxxx_yyyy_zzzz_extent_xxxx_u8 =
@@ -848,19 +867,19 @@ unsafe fn unpack_uniform_scale_sample(
             );
         }
 
-        let mut sample;
-        let num_animated_bits;
-        if num_bits_at_bit_rate == 0 {
+        let (mut sample, num_animated_bits) = if num_bits_at_bit_rate == 0 {
             let sample_u16 = segment_range_data.cast::<u16>().read_unaligned();
-            sample = Vector4f::splat(f32::from(sample_u16)).mul_scalar(INV_U16_MAX);
-            num_animated_bits = 0;
+            (
+                Vector4f::splat(f32::from(sample_u16)).mul_scalar(INV_U16_MAX),
+                0,
+            )
         } else {
             num_bits_at_bit_rate = if num_bits_at_bit_rate >= 31 {
                 32
             } else {
                 num_bits_at_bit_rate
             };
-            sample = if num_bits_at_bit_rate == 32 {
+            let sample = if num_bits_at_bit_rate == 32 {
                 Vector4f::splat(unpack_scalarf_32_unsafe(
                     animated_track_data,
                     animated_track_data_bit_offset,
@@ -872,8 +891,8 @@ unsafe fn unpack_uniform_scale_sample(
                     animated_track_data_bit_offset,
                 ))
             };
-            num_animated_bits = num_bits_at_bit_rate;
-        }
+            (sample, num_bits_at_bit_rate)
+        };
 
         if has_segments && num_bits_at_bit_rate & 0x1F != 0 {
             let segment_range_min =
@@ -981,8 +1000,7 @@ unsafe fn unpack_single_animated_uniform_scale<A: VectorAdapter>(
 
     // SAFETY: the caller guarantees the data is in bounds.
     unsafe {
-        let mut num_bits_at_bit_rate = 32;
-        if is_variable {
+        let num_bits_at_bit_rate = if is_variable {
             for skip_index in 0..unpack_index as usize {
                 let num_bits = u32::from(*format_per_track_data.add(skip_index));
                 animated_track_data_bit_offset += if num_bits >= 31 { 32 } else { num_bits };
@@ -995,10 +1013,11 @@ unsafe fn unpack_single_animated_uniform_scale<A: VectorAdapter>(
             clip_range_data =
                 clip_range_data.add(UNIFORM_SCALE_CLIP_RANGE_DATA_SIZE * unpack_index as usize);
 
-            num_bits_at_bit_rate = u32::from(*format_per_track_data.add(unpack_index as usize));
+            u32::from(*format_per_track_data.add(unpack_index as usize))
         } else {
             animated_track_data_bit_offset += unpack_index * 32;
-        }
+            32
+        };
 
         unpack_uniform_scale_sample(
             num_bits_at_bit_rate,
@@ -1048,18 +1067,18 @@ unsafe fn count_animated_group_bit_size(
 }
 
 /// `animated_track_cache_v0`
-pub(crate) struct AnimatedTrackCache {
-    rotations: TrackCache,
-    translations: TrackCache,
-    scales: TrackCache,
+pub struct AnimatedTrackCache {
+    pub rotations: TrackCache,
+    pub translations: TrackCache,
+    pub scales: TrackCache,
 
-    clip_range_data_rotations: *const u8,
-    clip_range_data_translations: *const u8,
-    clip_range_data_scales: *const u8,
+    pub clip_range_data_rotations: *const u8,
+    pub clip_range_data_translations: *const u8,
+    pub clip_range_data_scales: *const u8,
 
     pub segment_sampling_context_rotations: [SegmentSamplingContext; 2],
-    segment_sampling_context_translations: [SegmentSamplingContext; 2],
-    segment_sampling_context_scales: [SegmentSamplingContext; 2],
+    pub segment_sampling_context_translations: [SegmentSamplingContext; 2],
+    pub segment_sampling_context_scales: [SegmentSamplingContext; 2],
 }
 
 impl AnimatedTrackCache {
@@ -1164,16 +1183,14 @@ impl AnimatedTrackCache {
             },
         ];
 
-        let mut clip_range_data_scales = core::ptr::null();
-        let mut segment_sampling_context_scales = [SegmentSamplingContext::null(); 2];
-        if context.has_scale {
+        let (clip_range_data_scales, segment_sampling_context_scales) = if context.has_scale {
             let translation_format =
                 get_vector_format::<TranslationAdapter<S>>(context.translation_format);
             let are_translations_variable =
                 is_vector_format_variable_supported::<TranslationAdapter<S>>(translation_format);
 
             let translation_clip_range_data_size = if are_translations_variable { 24 } else { 0 };
-            clip_range_data_scales = clip_range_data_translations.wrapping_add(
+            let clip_range_data_scales = clip_range_data_translations.wrapping_add(
                 num_animated_translation_sub_tracks as usize * translation_clip_range_data_size,
             );
 
@@ -1181,7 +1198,7 @@ impl AnimatedTrackCache {
             let translation_segment_range_data_size = if are_translations_variable { 6 } else { 0 };
             let num_translations = num_animated_translation_sub_tracks as usize;
 
-            segment_sampling_context_scales = [
+            let segment_sampling_context_scales = [
                 SegmentSamplingContext {
                     format_per_track_data: format_per_track_data_translations0
                         .wrapping_add(num_translations * translation_per_track_metadata_size),
@@ -1201,7 +1218,10 @@ impl AnimatedTrackCache {
                         .wrapping_add(translation_bit_size1),
                 },
             ];
-        }
+            (clip_range_data_scales, segment_sampling_context_scales)
+        } else {
+            (core::ptr::null(), [SegmentSamplingContext::null(); 2])
+        };
 
         Self {
             rotations: TrackCache::new(num_animated_rotation_sub_tracks),
@@ -1756,7 +1776,7 @@ impl AnimatedTrackCache {
 
     /// `consume_rotation`
     #[inline(always)]
-    pub fn consume_rotation(&mut self, policy: SampleRoundingPolicy) -> Quatf {
+    pub const fn consume_rotation(&mut self, policy: SampleRoundingPolicy) -> Quatf {
         Quatf::from_vector(self.rotations.consume(policy))
     }
 
@@ -2036,7 +2056,10 @@ impl AnimatedTrackCache {
 
     /// `consume_translation` and `consume_scale`
     #[inline(always)]
-    pub fn consume_vector<A: VectorAdapter>(&mut self, policy: SampleRoundingPolicy) -> Vector4f {
+    pub const fn consume_vector<A: VectorAdapter>(
+        &mut self,
+        policy: SampleRoundingPolicy,
+    ) -> Vector4f {
         if A::IS_SCALE {
             self.scales.consume(policy)
         } else {

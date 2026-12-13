@@ -7,9 +7,27 @@
 //!
 //! With SSE4.1 (part of x86-64-v2) the code uses the same intrinsics as the C++ code. Otherwise a
 //! scalar version produces the same values.
+#![expect(
+    clippy::cast_ptr_alignment,
+    reason = "every cast pointer is read with read_unaligned, _mm_loadu_* or _mm_loadl_epi64, which accept any alignment"
+)]
+#![expect(
+    clippy::inline_always,
+    reason = "hot path: mirrors the C++ forced inlining; without it the compiler may not inline across the decompression and bit rate search loops"
+)]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "hot path: bounds-checked access costs measurable speed against the C++ library; indices come from the clip layout"
+)]
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
-use core::arch::x86_64::*;
+use core::arch::x86_64::{
+    __m128i, _mm_blend_epi16, _mm_blendv_ps, _mm_castsi128_ps, _mm_cvtepi32_ps, _mm_cvtepu8_epi16,
+    _mm_cvtepu8_epi32, _mm_cvtepu16_epi32, _mm_cvtsi32_si128, _mm_load_ps, _mm_loadl_epi64,
+    _mm_loadu_si128, _mm_mul_ps, _mm_set_epi64x, _mm_set_ps1, _mm_set1_epi64x, _mm_setr_epi32,
+    _mm_shuffle_epi8, _mm_shuffle_epi32, _mm_shuffle_ps, _mm_shufflelo_epi16, _mm_sll_epi32,
+    _mm_sll_epi64, _mm_srl_epi32, _mm_srli_epi64, _mm_unpacklo_epi64,
+};
 
 use super::vector4f::Vector4f;
 
@@ -95,20 +113,20 @@ struct SelectionMasks([[u32; 4]; 2]);
 static SSE_SELECTION_MASKS: SelectionMasks = SelectionMasks([[0; 4], [0xFFFF_FFFF; 4]]);
 
 #[inline(always)]
-unsafe fn load_u64_be(ptr: *const u8) -> u64 {
+const unsafe fn load_u64_be(ptr: *const u8) -> u64 {
     // SAFETY: the caller guarantees 8 readable bytes.
     u64::from_be_bytes(unsafe { ptr.cast::<[u8; 8]>().read_unaligned() })
 }
 
 #[inline(always)]
-unsafe fn load_u32_be(ptr: *const u8) -> u32 {
+const unsafe fn load_u32_be(ptr: *const u8) -> u32 {
     // SAFETY: the caller guarantees 4 readable bytes.
     u32::from_be_bytes(unsafe { ptr.cast::<[u8; 4]>().read_unaligned() })
 }
 
 /// Reads the 32 bits at `bit_offset` as a raw float (`unpack_scalarf_32_unsafe` core).
 #[inline(always)]
-unsafe fn read_raw_u32(data: *const u8, bit_offset: u32) -> u32 {
+const unsafe fn read_raw_u32(data: *const u8, bit_offset: u32) -> u32 {
     let byte_offset = (bit_offset / 8) as usize;
     let shift_offset = bit_offset % 8;
     // SAFETY: the caller guarantees 8 readable bytes at the byte offset.
@@ -392,7 +410,7 @@ pub unsafe fn unpack_vector3_u24_unsafe(vector_data: *const u8) -> Vector4f {
 /// # Safety
 /// `vector_data` must be valid for reads of 8 bytes past `bit_offset / 8`.
 #[inline(always)]
-pub unsafe fn unpack_scalarf_32_unsafe(vector_data: *const u8, bit_offset: u32) -> f32 {
+pub const unsafe fn unpack_scalarf_32_unsafe(vector_data: *const u8, bit_offset: u32) -> f32 {
     // SAFETY: the caller guarantees 8 readable bytes.
     f32::from_bits(unsafe { read_raw_u32(vector_data, bit_offset) })
 }
@@ -462,7 +480,7 @@ pub unsafe fn unpack_vector4_uxx_unsafe(
             (z32 & mask) as i32 as f32,
             (w32 & mask) as i32 as f32,
         );
-        value.mul(Vector4f::splat(constant.max_value))
+        value * Vector4f::splat(constant.max_value)
     }
 }
 
@@ -485,7 +503,7 @@ pub unsafe fn unpack_vector2_uxx_unsafe(
         let mask = constant.mask;
         let x = (x32 & mask) as i32 as f32;
         let y = (y32 & mask) as i32 as f32;
-        Vector4f::new(x, y, x, y).mul(Vector4f::splat(constant.max_value))
+        Vector4f::new(x, y, x, y) * Vector4f::splat(constant.max_value)
     }
 }
 

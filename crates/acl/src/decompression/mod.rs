@@ -1,5 +1,6 @@
-//! Decompression: port of `acl/decompression/decompress.h` (`decompression_context`) for
-//! transform tracks (`decompress_tracks_v0` and `decompress_track_v0` of
+//! Decompression: port of `acl/decompression/decompress.h` (`decompression_context`).
+//!
+//! It decompresses transform tracks (`decompress_tracks_v0` and `decompress_track_v0` of
 //! `decompression.transform.h`) and scalar tracks (`decompression.scalar.h`).
 //!
 //! ```no_run
@@ -14,6 +15,14 @@
 //! let mut pose = PoseWriter::new(tracks.num_tracks());
 //! context.decompress_tracks(&mut pose);
 //! ```
+#![expect(
+    clippy::cast_ptr_alignment,
+    reason = "every cast pointer is read with read_unaligned, _mm_loadu_* or _mm_loadl_epi64, which accept any alignment"
+)]
+#![expect(
+    clippy::inline_always,
+    reason = "hot path: mirrors the C++ forced inlining; without it the compiler may not inline across the decompression and bit rate search loops"
+)]
 
 mod animated_cache;
 mod constant_cache;
@@ -161,6 +170,9 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
     }
 
     /// Binds the context to a compressed track list. Seek before decompressing.
+    ///
+    /// # Errors
+    /// When the settings do not support the track type or the compressed format.
     pub fn initialize(&mut self, tracks: CompressedTracks<'a>) -> Result<(), InitializeError> {
         let track_type = tracks.track_type();
         if !S::is_track_type_supported(track_type) {
@@ -262,7 +274,7 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
 
 /// The sub-track type lists of the clip: rotations, translations, scales.
 #[inline(always)]
-fn sub_track_type_lists(
+const fn sub_track_type_lists(
     context: &PersistentContext,
     num_sub_track_entries: u32,
 ) -> [SubTrackTypes; 3] {
@@ -608,8 +620,7 @@ fn decompress_track_v0<S: DecompressionSettings, W: TrackWriter>(
     let mut translation_group_sample_index = 0;
     let mut scale_group_sample_index = 0;
 
-    let mut constant_track_cache = None;
-    if combined_sub_track_type & 1 != 0 {
+    let constant_track_cache = if combined_sub_track_type & 1 != 0 {
         let mut cache = ConstantTrackCache::new::<S>(context);
 
         if rotation_sub_track_type & 1 != 0 {
@@ -636,11 +647,12 @@ fn decompress_track_v0<S: DecompressionSettings, W: TrackWriter>(
             }
         }
 
-        constant_track_cache = Some(cache);
-    }
+        Some(cache)
+    } else {
+        None
+    };
 
-    let mut animated_track_cache = None;
-    if combined_sub_track_type & 2 != 0 {
+    let animated_track_cache = if combined_sub_track_type & 2 != 0 {
         let mut cache = AnimatedTrackCache::new::<S>(context);
 
         if rotation_sub_track_type & 2 != 0 {
@@ -675,8 +687,10 @@ fn decompress_track_v0<S: DecompressionSettings, W: TrackWriter>(
             }
         }
 
-        animated_track_cache = Some(cache);
-    }
+        Some(cache)
+    } else {
+        None
+    };
 
     // Finally reached our desired track, unpack it
 

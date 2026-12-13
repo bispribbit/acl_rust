@@ -3,6 +3,10 @@
 //! Each step walks the packed sub-track types (2 bits per sub-track, 16 per `u32`, most
 //! significant bits first) and writes the sub-tracks of one kind: 0 is default, 1 is constant,
 //! 2 is animated.
+#![expect(
+    clippy::inline_always,
+    reason = "hot path: mirrors the C++ forced inlining; without it the compiler may not inline across the decompression and bit rate search loops"
+)]
 
 use super::animated_cache::AnimatedTrackCache;
 use super::constant_cache::{ConstantTrackCache, ReadCursor};
@@ -67,7 +71,7 @@ fn for_each_sub_track(
 
 /// The packed sub-track types of one kind (`packed_sub_track_types*`).
 #[derive(Clone, Copy)]
-pub(crate) struct SubTrackTypes {
+pub struct SubTrackTypes {
     pub ptr: *const u32,
 }
 
@@ -75,7 +79,7 @@ impl SubTrackTypes {
     /// # Safety
     /// `entry_index` must be an entry of the list.
     #[inline(always)]
-    unsafe fn entry(self, entry_index: u32) -> u32 {
+    const unsafe fn entry(self, entry_index: u32) -> u32 {
         // SAFETY: the caller guarantees the entry is in bounds.
         unsafe { self.ptr.add(entry_index as usize).read_unaligned() }
     }
@@ -91,7 +95,7 @@ const fn default_entry_bits(types: u32, is_last: bool, padding_mask: u32) -> u32
 
 /// `step_unpack_default_rotations`
 #[inline(always)]
-pub(crate) fn unpack_default_rotations<W: TrackWriter>(
+pub fn unpack_default_rotations<W: TrackWriter>(
     sub_track_types: SubTrackTypes,
     last_entry_index: u32,
     padding_mask: u32,
@@ -132,7 +136,7 @@ pub(crate) fn unpack_default_rotations<W: TrackWriter>(
 
 /// `step_unpack_default_translations`
 #[inline(always)]
-pub(crate) fn unpack_default_translations<W: TrackWriter>(
+pub fn unpack_default_translations<W: TrackWriter>(
     sub_track_types: SubTrackTypes,
     last_entry_index: u32,
     padding_mask: u32,
@@ -183,7 +187,7 @@ fn default_scale_value<W: TrackWriter>(writer: &W, legacy_default_scale: Vector4
 
 /// `step_unpack_default_scales`
 #[inline(always)]
-pub(crate) fn unpack_default_scales<W: TrackWriter>(
+pub fn unpack_default_scales<W: TrackWriter>(
     sub_track_types: SubTrackTypes,
     last_entry_index: u32,
     padding_mask: u32,
@@ -222,7 +226,7 @@ pub(crate) fn unpack_default_scales<W: TrackWriter>(
 
 /// `step_set_default_scales`: the clip has no scale, every track gets the default scale.
 #[inline(always)]
-pub(crate) fn set_default_scales<W: TrackWriter>(
+pub fn set_default_scales<W: TrackWriter>(
     num_tracks: u32,
     legacy_default_scale: Vector4f,
     is_uniform_scale: bool,
@@ -248,7 +252,7 @@ pub(crate) fn set_default_scales<W: TrackWriter>(
 
 /// `step_unpack_constant_rotations`
 #[inline(always)]
-pub(crate) fn unpack_constant_rotations<S: DecompressionSettings, W: TrackWriter>(
+pub fn unpack_constant_rotations<S: DecompressionSettings, W: TrackWriter>(
     sub_track_types: SubTrackTypes,
     last_entry_index: u32,
     context: &PersistentContext,
@@ -286,7 +290,7 @@ pub(crate) fn unpack_constant_rotations<S: DecompressionSettings, W: TrackWriter
 
 /// `step_unpack_constant_translations`
 #[inline(always)]
-pub(crate) fn unpack_constant_translations<W: TrackWriter>(
+pub fn unpack_constant_translations<W: TrackWriter>(
     sub_track_types: SubTrackTypes,
     last_entry_index: u32,
     mut constant_data_translations: *const u8,
@@ -320,7 +324,7 @@ pub(crate) fn unpack_constant_translations<W: TrackWriter>(
 
 /// `step_unpack_constant_scales`
 #[inline(always)]
-pub(crate) fn unpack_constant_scales<W: TrackWriter>(
+pub fn unpack_constant_scales<W: TrackWriter>(
     sub_track_types: SubTrackTypes,
     last_entry_index: u32,
     mut constant_data_scales: *const u8,
@@ -363,7 +367,7 @@ pub(crate) fn unpack_constant_scales<W: TrackWriter>(
 
 /// `step_unpack_animated_rotations`
 #[inline(always)]
-pub(crate) fn unpack_animated_rotations<S: DecompressionSettings, W: TrackWriter>(
+pub fn unpack_animated_rotations<S: DecompressionSettings, W: TrackWriter>(
     sub_track_types: SubTrackTypes,
     last_entry_index: u32,
     context: &PersistentContext,
@@ -414,7 +418,7 @@ pub(crate) fn unpack_animated_rotations<S: DecompressionSettings, W: TrackWriter
 
 /// `step_unpack_animated_translations` and `step_unpack_animated_scales`
 #[inline(always)]
-pub(crate) fn unpack_animated_vectors<A: VectorAdapter, W: TrackWriter>(
+pub fn unpack_animated_vectors<A: VectorAdapter, W: TrackWriter>(
     sub_track_types: SubTrackTypes,
     last_entry_index: u32,
     context: &PersistentContext,

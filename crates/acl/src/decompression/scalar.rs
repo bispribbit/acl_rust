@@ -1,4 +1,20 @@
 //! Scalar track decompression: port of `acl/decompression/impl/decompression.scalar.h`.
+#![expect(
+    clippy::float_cmp,
+    reason = "bit-exact port: these comparisons are exact in the C++ library, a tolerance would change the output"
+)]
+#![expect(
+    clippy::cast_ptr_alignment,
+    reason = "every cast pointer is read with read_unaligned, _mm_loadu_* or _mm_loadl_epi64, which accept any alignment"
+)]
+#![expect(
+    clippy::inline_always,
+    reason = "hot path: mirrors the C++ forced inlining; without it the compiler may not inline across the decompression and bit rate search loops"
+)]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "hot path: bounds-checked access costs measurable speed against the C++ library; indices come from the clip layout"
+)]
 
 use super::settings::DecompressionSettings;
 use super::track_writer::TrackWriter;
@@ -53,16 +69,16 @@ const INTERPOLATOR_LINEAR: u32 = 1;
 /// cache line.
 #[derive(Clone, Copy, Debug)]
 #[repr(C, align(64))]
-pub(crate) struct ScalarContext {
-    tracks: *const u8,
+pub struct ScalarContext {
+    pub tracks: *const u8,
     /// Only used when the wrap loop policy isn't supported
-    duration: f32,
-    interpolation_alpha: f32,
-    constant_interpolation_alpha: f32,
+    pub duration: f32,
+    pub interpolation_alpha: f32,
+    pub constant_interpolation_alpha: f32,
     pub sample_time: f32,
-    key_frame_bit_offsets: [u32; 2],
+    pub key_frame_bit_offsets: [u32; 2],
     pub looping_policy: SampleLoopingPolicy,
-    rounding_policy: SampleRoundingPolicy,
+    pub rounding_policy: SampleRoundingPolicy,
 }
 
 impl Default for ScalarContext {
@@ -82,57 +98,57 @@ impl Default for ScalarContext {
 
 impl ScalarContext {
     #[inline(always)]
-    pub fn is_initialized(&self) -> bool {
+    pub const fn is_initialized(&self) -> bool {
         !self.tracks.is_null()
     }
 
     #[inline(always)]
-    fn read_u32(&self, offset: usize) -> u32 {
+    const fn read_u32(&self, offset: usize) -> u32 {
         // SAFETY: the context was initialized with a valid buffer, which holds its headers.
         unsafe { self.tracks.add(offset).cast::<u32>().read_unaligned() }
     }
 
     #[inline(always)]
-    fn num_tracks(&self) -> u32 {
+    const fn num_tracks(&self) -> u32 {
         self.read_u32(super::context::tracks_header::NUM_TRACKS)
     }
 
     #[inline(always)]
-    fn num_samples(&self) -> u32 {
+    const fn num_samples(&self) -> u32 {
         self.read_u32(super::context::tracks_header::NUM_SAMPLES)
     }
 
     #[inline(always)]
-    fn sample_rate(&self) -> f32 {
+    const fn sample_rate(&self) -> f32 {
         f32::from_bits(self.read_u32(super::context::tracks_header::SAMPLE_RATE))
     }
 
     #[inline(always)]
-    fn track_type(&self) -> u8 {
+    const fn track_type(&self) -> u8 {
         // SAFETY: see `read_u32`.
         unsafe { *self.tracks.add(super::context::tracks_header::TRACK_TYPE) }
     }
 
     #[inline(always)]
-    fn has_extended_samples(&self) -> bool {
+    const fn has_extended_samples(&self) -> bool {
         // `tracks_header::get_has_extended_samples`
         self.read_u32(super::context::tracks_header::MISC_PACKED) & (1 << 29) != 0
     }
 
     #[inline(always)]
-    fn version(&self) -> CompressedTracksVersion {
+    const fn version(&self) -> CompressedTracksVersion {
         // SAFETY: see `read_u32`; the version is at offset 12 (`raw_buffer_header` then `tracks_header::version`).
         CompressedTracksVersion(unsafe { self.tracks.add(12).cast::<u16>().read_unaligned() })
     }
 
     #[inline(always)]
-    fn scalar_header_u32(&self, offset: usize) -> u32 {
+    const fn scalar_header_u32(&self, offset: usize) -> u32 {
         self.read_u32(SCALAR_HEADER_OFFSET + offset)
     }
 
     /// A pointer into the buffer from an offset relative to the scalar header.
     #[inline(always)]
-    fn scalar_header_ptr(&self, offset_field: usize) -> *const u8 {
+    const fn scalar_header_ptr(&self, offset_field: usize) -> *const u8 {
         self.tracks
             .wrapping_add(SCALAR_HEADER_OFFSET + self.scalar_header_u32(offset_field) as usize)
     }
@@ -148,7 +164,7 @@ impl ScalarContext {
 }
 
 /// `initialize_v0`. Returns false when the settings do not support the clip.
-pub(crate) fn initialize<S: DecompressionSettings>(
+pub fn initialize<S: DecompressionSettings>(
     context: &mut ScalarContext,
     tracks: &CompressedTracks<'_>,
 ) -> bool {
@@ -171,7 +187,7 @@ pub(crate) fn initialize<S: DecompressionSettings>(
 }
 
 /// `set_looping_policy_v0`
-pub(crate) fn set_looping_policy<S: DecompressionSettings>(
+pub fn set_looping_policy<S: DecompressionSettings>(
     context: &mut ScalarContext,
     tracks: &CompressedTracks<'_>,
     mut policy: SampleLoopingPolicy,
@@ -192,7 +208,7 @@ pub(crate) fn set_looping_policy<S: DecompressionSettings>(
 
 /// `seek_v0`
 #[inline(always)]
-pub(crate) fn seek<S: DecompressionSettings>(
+pub fn seek<S: DecompressionSettings>(
     context: &mut ScalarContext,
     mut sample_time: f32,
     rounding_policy: SampleRoundingPolicy,
@@ -252,7 +268,7 @@ pub(crate) fn seek<S: DecompressionSettings>(
 /// # Safety
 /// `packed_data` must be valid for reads of 4 bytes past `bit_offset / 8`.
 #[inline(always)]
-unsafe fn unpack_sample_interpolator(packed_data: *const u8, bit_offset: u32) -> u32 {
+const unsafe fn unpack_sample_interpolator(packed_data: *const u8, bit_offset: u32) -> u32 {
     let byte_offset = (bit_offset / 8) as usize;
     // SAFETY: the caller guarantees 4 readable bytes.
     let packed_u32 = u32::from_be_bytes(unsafe {
@@ -422,7 +438,7 @@ impl<const N: u32, const IS_VECTOR4: bool> ScalarSample for VectorSample<N, IS_V
 
 /// `decompress_tracks_v0`
 #[inline(always)]
-pub(crate) fn decompress_tracks<S: DecompressionSettings, W: TrackWriter>(
+pub fn decompress_tracks<S: DecompressionSettings, W: TrackWriter>(
     context: &ScalarContext,
     writer: &mut W,
 ) {
@@ -616,7 +632,7 @@ fn decompress_tracks_typed<S: DecompressionSettings, W: TrackWriter, T: ScalarSa
 
 /// `decompress_track_v0`
 #[inline(always)]
-pub(crate) fn decompress_track<S: DecompressionSettings, W: TrackWriter>(
+pub fn decompress_track<S: DecompressionSettings, W: TrackWriter>(
     context: &ScalarContext,
     track_index: u32,
     writer: &mut W,
@@ -752,26 +768,28 @@ fn decompress_track_typed<S: DecompressionSettings, W: TrackWriter, T: ScalarSam
                 track_bit_offset += NUM_SAMPLE_INTERPOLATOR_BITS;
             }
 
-            let value0;
-            let value1;
-            if num_bits_per_component == 32 {
+            let (value0, value1) = if num_bits_per_component == 32 {
                 // Raw bit rate
-                value0 = T::unpack_raw(animated_values, key_frame_bit_offset0 + track_bit_offset);
-                value1 = T::unpack_raw(animated_values, key_frame_bit_offset1 + track_bit_offset);
+                (
+                    T::unpack_raw(animated_values, key_frame_bit_offset0 + track_bit_offset),
+                    T::unpack_raw(animated_values, key_frame_bit_offset1 + track_bit_offset),
+                )
             } else {
-                value0 = T::unpack_uxx(
-                    num_bits_per_component,
-                    animated_values,
-                    key_frame_bit_offset0 + track_bit_offset,
+                (
+                    T::unpack_uxx(
+                        num_bits_per_component,
+                        animated_values,
+                        key_frame_bit_offset0 + track_bit_offset,
+                    )
+                    .remap(range_values, num_components),
+                    T::unpack_uxx(
+                        num_bits_per_component,
+                        animated_values,
+                        key_frame_bit_offset1 + track_bit_offset,
+                    )
+                    .remap(range_values, num_components),
                 )
-                .remap(range_values, num_components);
-                value1 = T::unpack_uxx(
-                    num_bits_per_component,
-                    animated_values,
-                    key_frame_bit_offset1 + track_bit_offset,
-                )
-                .remap(range_values, num_components);
-            }
+            };
 
             T::lerp(
                 value0,
@@ -790,7 +808,7 @@ fn decompress_track_typed<S: DecompressionSettings, W: TrackWriter, T: ScalarSam
 
 /// `get_compressed_sample_interpolator`: the interpolator of a sample of compressed scalar tracks,
 /// `false` for constant and `true` for linear.
-pub(crate) fn compressed_sample_is_linear(
+pub fn compressed_sample_is_linear(
     tracks: &CompressedTracks<'_>,
     track_index: u32,
     sample_index: u32,

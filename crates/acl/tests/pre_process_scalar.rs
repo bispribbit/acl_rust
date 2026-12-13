@@ -1,5 +1,15 @@
 //! Port of `tests/sources/compression/test_pre_process_scalar.cpp`.
 
+#![expect(
+    clippy::tests_outside_test_module,
+    reason = "an integration test is a test crate of its own"
+)]
+#![expect(
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "test helpers, like the tests that clippy.toml allows to index and panic: a panic fails the test"
+)]
+
 use acl::compression::{
     ExtendedSample, PreProcessActions, PreProcessPrecisionPolicy, PreProcessSettings,
     SampleInterpolator, Track, TrackArray, TrackDescScalar, TrackSamples, pre_process_track_list,
@@ -76,7 +86,7 @@ fn assert_samples(kind: Kind, track: &Track, track_index: usize, expected: &[f32
         // Bitwise comparisons, as the C++ test compares memory
         match (kind, track.samples()) {
             (Kind::Float1, TrackSamples::Float1(v)) => {
-                assert_eq!(v[sample_index].to_bits(), value.to_bits(), "{context}")
+                assert_eq!(v[sample_index].to_bits(), value.to_bits(), "{context}");
             }
             (Kind::Float4, TrackSamples::Float4(v)) => {
                 assert_eq!(

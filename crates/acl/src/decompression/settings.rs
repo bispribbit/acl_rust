@@ -3,6 +3,10 @@
 //!
 //! As in C++, the settings are types: every query is an inlined function of constants, thus code
 //! for an unsupported format compiles away.
+#![expect(
+    clippy::inline_always,
+    reason = "hot path: mirrors the C++ forced inlining; without it the compiler may not inline across the decompression and bit rate search loops"
+)]
 
 use core::marker::PhantomData;
 

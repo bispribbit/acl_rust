@@ -2,6 +2,7 @@
 //! and `vqsf` (rotation, translation, uniform scale).
 
 use super::{Quatf, Vector4f};
+use core::ops::Div as _;
 
 /// A rotation, a translation and a 3D scale (`rtm::vqvf`).
 #[derive(Clone, Copy, Debug)]
@@ -83,7 +84,11 @@ impl Vqsf {
         }
     }
 
-    pub fn translation(&self) -> Vector4f {
+    #[expect(
+        clippy::same_name_method,
+        reason = "the vqsf accessor of RTM, which the transform sample trait also names"
+    )]
+    pub const fn translation(&self) -> Vector4f {
         self.translation_scale
     }
 
@@ -110,8 +115,8 @@ pub fn vector_is_finite3(v: Vector4f) -> bool {
 }
 
 /// `rtm::quat_length_squared`: `(x*x + z*z) + (y*y + w*w)`, the order of the SSE2 dot product.
-pub fn quat_length_squared(q: Quatf) -> f32 {
-    let [x, y, z, w] = q.to_array();
+pub fn quat_length_squared(quat: Quatf) -> f32 {
+    let [x, y, z, w] = quat.to_array();
     (x * x + z * z) + (y * y + w * w)
 }
 

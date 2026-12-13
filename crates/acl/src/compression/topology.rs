@@ -6,7 +6,7 @@ use crate::core::types::INVALID_TRACK_INDEX;
 
 /// `transform_topology_t`
 #[derive(Clone, Debug, Default)]
-pub(crate) struct TransformTopology {
+pub struct TransformTopology {
     pub parent_index: u32,
     pub depth_from_root: u32,
     pub children: Vec<u32>,
@@ -15,24 +15,16 @@ pub(crate) struct TransformTopology {
 }
 
 impl TransformTopology {
-    pub fn is_leaf(&self) -> bool {
+    pub const fn is_leaf(&self) -> bool {
         self.children.is_empty()
-    }
-
-    pub fn is_root(&self) -> bool {
-        self.parent_index == INVALID_TRACK_INDEX
     }
 }
 
 /// `clip_topology_t`
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ClipTopology {
+pub struct ClipTopology {
     pub transforms: Vec<TransformTopology>,
     pub sorted_parent_first: Vec<u32>,
-    pub num_root_transforms: u32,
-    pub num_leaf_transforms: u32,
-    pub num_max_leaves_per_transform: u32,
-    pub max_leaf_depth: u32,
 }
 
 impl ClipTopology {
@@ -44,12 +36,6 @@ impl ClipTopology {
     /// `leaves_first_iterator`
     pub fn leaves_first(&self) -> impl Iterator<Item = u32> + '_ {
         self.sorted_parent_first.iter().rev().copied()
-    }
-
-    /// `leaves_iterator`: the last transforms of the sorted list, as in C++.
-    pub fn leaves(&self) -> &[u32] {
-        let start = self.sorted_parent_first.len() - self.num_leaf_transforms as usize;
-        &self.sorted_parent_first[start..]
     }
 
     /// `build_clip_topology`
@@ -68,76 +54,60 @@ impl ClipTopology {
                 }
             })
             .collect();
-        let parent =
-            |transforms: &[TransformTopology], index: u32| transforms[index as usize].parent_index;
+        // The parent of a transform; an index out of range has none
+        let parent = |transforms: &[TransformTopology], index: u32| {
+            transforms
+                .get(index as usize)
+                .map_or(INVALID_TRACK_INDEX, |transform| transform.parent_index)
+        };
 
-        for transform_index in 0..num_transforms {
-            let parent_index = transforms[transform_index].parent_index;
-            if parent_index != INVALID_TRACK_INDEX {
-                transforms[parent_index as usize]
-                    .children
-                    .push(transform_index as u32);
+        for transform_index in 0..num_transforms as u32 {
+            let parent_index = parent(&transforms, transform_index);
+            if let Some(parent_transform) = transforms.get_mut(parent_index as usize) {
+                parent_transform.children.push(transform_index);
             }
         }
 
-        for transform_index in 0..num_transforms {
-            if !transforms[transform_index].is_leaf() {
+        for transform_index in 0..num_transforms as u32 {
+            let is_leaf = transforms
+                .get(transform_index as usize)
+                .is_some_and(TransformTopology::is_leaf);
+            if !is_leaf {
                 continue;
             }
-            let mut cursor = transforms[transform_index].parent_index;
-            while cursor != INVALID_TRACK_INDEX {
-                transforms[cursor as usize]
-                    .leaves
-                    .push(transform_index as u32);
-                cursor = parent(&transforms, cursor);
+            let mut cursor = parent(&transforms, transform_index);
+            while let Some(ancestor) = transforms.get_mut(cursor as usize) {
+                ancestor.leaves.push(transform_index);
+                cursor = ancestor.parent_index;
             }
         }
 
         let mut sorted: Vec<u32> = (0..num_transforms as u32).collect();
-        let (mut num_root_transforms, mut num_leaf_transforms) = (0, 0);
-        for transform in &transforms {
-            if transform.is_root() {
-                num_root_transforms += 1;
-            } else if transform.is_leaf() {
-                num_leaf_transforms += 1;
-            }
-        }
         // The predicate is a strict total order, thus any sort gives the same result
         sorted.sort_by_key(|&index| (parent(&transforms, index).wrapping_add(1), index));
 
         for &transform_index in &sorted {
             let mut cursor = parent(&transforms, transform_index);
-            while cursor != INVALID_TRACK_INDEX {
-                transforms[cursor as usize]
-                    .descendants
-                    .push(transform_index);
-                cursor = parent(&transforms, cursor);
+            while let Some(ancestor) = transforms.get_mut(cursor as usize) {
+                ancestor.descendants.push(transform_index);
+                cursor = ancestor.parent_index;
             }
         }
 
-        let num_max_leaves_per_transform = sorted[..num_root_transforms as usize]
-            .iter()
-            .map(|&index| transforms[index as usize].leaves.len() as u32)
-            .max()
-            .unwrap_or(0);
-
-        let mut max_leaf_depth = 0;
         for &transform_index in &sorted {
-            let parent_index = parent(&transforms, transform_index);
-            if parent_index != INVALID_TRACK_INDEX {
-                let depth = transforms[parent_index as usize].depth_from_root + 1;
-                transforms[transform_index as usize].depth_from_root = depth;
-                max_leaf_depth = max_leaf_depth.max(depth);
+            let parent_depth = transforms
+                .get(parent(&transforms, transform_index) as usize)
+                .map(|parent_transform| parent_transform.depth_from_root + 1);
+            if let (Some(depth), Some(transform)) =
+                (parent_depth, transforms.get_mut(transform_index as usize))
+            {
+                transform.depth_from_root = depth;
             }
         }
 
         Self {
             transforms,
             sorted_parent_first: sorted,
-            num_root_transforms,
-            num_leaf_transforms,
-            num_max_leaves_per_transform,
-            max_leaf_depth,
         }
     }
 }

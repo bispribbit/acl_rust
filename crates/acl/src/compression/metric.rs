@@ -3,6 +3,18 @@
 //!
 //! A transform of the runtime type is stored in an [`Xform`]: 4 vectors that the adapter interprets as
 //! its own type, like the bytes of the C++ transform buffers.
+#![expect(
+    clippy::float_cmp,
+    reason = "bit-exact port: these comparisons are exact in the C++ library, a tolerance would change the output"
+)]
+#![expect(
+    clippy::inline_always,
+    reason = "hot path: mirrors the C++ forced inlining; without it the compiler may not inline across the decompression and bit rate search loops"
+)]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "hot path: bounds-checked access costs measurable speed against the C++ library; indices come from the clip layout"
+)]
 
 use super::compress::CompressError;
 use super::rtm::{
@@ -15,6 +27,7 @@ use super::track_array::TrackArray;
 use crate::core::types::{INVALID_TRACK_INDEX, TrackType};
 use crate::math::transform::{Vqsf, Vqvf};
 use crate::math::{Quatf, Vector4f};
+use core::ops::{Add as _, Div as _, Mul as _, Neg as _, Sub as _};
 
 /// Combines a base transform with an additive transform (`itransform_base_adapter_t`), for the
 /// `custom` additive format.
@@ -91,7 +104,7 @@ impl TransformBase<'_> {
 }
 
 /// `get_additive_default_scale`
-pub(crate) fn additive_default_scale(format: AdditiveClipFormat) -> f32 {
+pub fn additive_default_scale(format: AdditiveClipFormat) -> f32 {
     if format == AdditiveClipFormat::Additive1 {
         0.0
     } else {
@@ -99,7 +112,7 @@ pub(crate) fn additive_default_scale(format: AdditiveClipFormat) -> f32 {
     }
 }
 
-fn vqv_set(rotation: Quatf, translation: Vector4f, scale: Vector4f) -> Vqvf {
+const fn vqv_set(rotation: Quatf, translation: Vector4f, scale: Vector4f) -> Vqvf {
     Vqvf {
         rotation,
         translation,
@@ -158,7 +171,7 @@ pub fn apply_additive_to_base(format: AdditiveClipFormat, base: &Vqvf, additive:
 }
 
 /// `acl::apply_additive_to_base_no_scale`
-pub(crate) fn apply_additive_to_base_no_scale(
+pub fn apply_additive_to_base_no_scale(
     format: AdditiveClipFormat,
     base: &Vqvf,
     additive: &Vqvf,
@@ -181,7 +194,7 @@ pub(crate) fn apply_additive_to_base_no_scale(
 
 /// A transform of the runtime type, see the module documentation.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Xform(pub [Vector4f; 4]);
+pub struct Xform(pub [Vector4f; 4]);
 
 impl Default for Xform {
     fn default() -> Self {
@@ -198,7 +211,7 @@ impl Xform {
             Vector4f::zero(),
         ])
     }
-    pub(crate) fn vqv(&self) -> Vqvf {
+    pub(crate) const fn vqv(&self) -> Vqvf {
         Vqvf {
             rotation: Quatf::from_vector(self.0[0]),
             translation: self.0[1],
@@ -213,13 +226,13 @@ impl Xform {
             Vector4f::zero(),
         ])
     }
-    pub(crate) fn vqs(&self) -> Vqsf {
+    pub(crate) const fn vqs(&self) -> Vqsf {
         Vqsf {
             rotation: Quatf::from_vector(self.0[0]),
             translation_scale: self.0[1],
         }
     }
-    fn from_vqm(t: &Vqmf) -> Self {
+    const fn from_vqm(t: &Vqmf) -> Self {
         Self([
             t.rotation.to_vector(),
             t.translation_m22,
@@ -227,7 +240,7 @@ impl Xform {
             t.y_axis_m21,
         ])
     }
-    fn vqm(&self) -> Vqmf {
+    const fn vqm(&self) -> Vqmf {
         Vqmf {
             rotation: Quatf::from_vector(self.0[0]),
             translation_m22: self.0[1],
@@ -235,10 +248,10 @@ impl Xform {
             y_axis_m21: self.0[3],
         }
     }
-    fn from_matrix(t: &Matrix3x4) -> Self {
+    const fn from_matrix(t: &Matrix3x4) -> Self {
         Self([t.x_axis, t.y_axis, t.z_axis, t.w_axis])
     }
-    fn matrix(&self) -> Matrix3x4 {
+    const fn matrix(&self) -> Matrix3x4 {
         Matrix3x4 {
             x_axis: self.0[0],
             y_axis: self.0[1],
@@ -246,7 +259,7 @@ impl Xform {
             w_axis: self.0[3],
         }
     }
-    pub(crate) fn rotation(&self) -> Quatf {
+    pub(crate) const fn rotation(&self) -> Quatf {
         Quatf::from_vector(self.0[0])
     }
 }
@@ -254,7 +267,7 @@ impl Xform {
 /// A built-in transform adapter (`builtin_transform_adapter`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub(crate) enum Adapter {
+pub enum Adapter {
     Vq = 0,
     Vqs = 1,
     Vqv = 2,
@@ -279,7 +292,7 @@ impl Adapter {
 /// A transform metric.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub(crate) enum Metric {
+pub enum Metric {
     Shell = 0,
     Precise = 1,
 }
@@ -301,7 +314,7 @@ impl Metric {
 }
 
 impl Adapter {
-    fn from_type(runtime_type: TransformRuntimeType) -> Option<Self> {
+    const fn from_type(runtime_type: TransformRuntimeType) -> Option<Self> {
         match runtime_type {
             TransformRuntimeType::Vqf => Some(Self::Vq),
             TransformRuntimeType::Vqsf => Some(Self::Vqs),
@@ -310,11 +323,6 @@ impl Adapter {
             TransformRuntimeType::Matrix3x4f => Some(Self::Matrix),
             TransformRuntimeType::Custom | TransformRuntimeType::Automatic => None,
         }
-    }
-
-    /// `needs_conversion`: the `vqvf` types use the local `vqvf` transforms as they are.
-    pub fn needs_conversion(self) -> bool {
-        !matches!(self, Self::Vq | Self::Vqv)
     }
 
     /// `transform_math::from_vqv`
@@ -388,7 +396,7 @@ impl Adapter {
 
 /// An adapter and the metric that measures its transforms (`transform_runtime_selection`).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Selection {
+pub struct Selection {
     pub adapter: Adapter,
     pub metric: Metric,
 }
@@ -396,7 +404,7 @@ pub(crate) struct Selection {
 impl Selection {
     /// `itransform_metric::calculate_error_squared`
     #[inline(always)]
-    pub fn error_squared(&self, shell_distance: f32, raw: &Xform, lossy: &Xform) -> f32 {
+    pub fn error_squared(self, shell_distance: f32, raw: &Xform, lossy: &Xform) -> f32 {
         match self.metric {
             Metric::Precise => {
                 let radius = f64::from(shell_distance);
@@ -440,12 +448,12 @@ fn select(
             "The mesh rotation space does not support the 'matrix3x4f' and 'custom' transform runtime types",
         ));
     }
-    if let (Some(metric), Some(adapter)) = (metric, Adapter::from_type(runtime_type)) {
-        if !metric.is_supported(adapter) {
-            return Err(CompressError::InvalidSettings(
-                "The transform metric does not support the transform runtime type",
-            ));
-        }
+    if let (Some(metric), Some(adapter)) = (metric, Adapter::from_type(runtime_type))
+        && !metric.is_supported(adapter)
+    {
+        return Err(CompressError::InvalidSettings(
+            "The transform metric does not support the transform runtime type",
+        ));
     }
     let default_metric = |adapter: Adapter| match adapter {
         Adapter::Vq | Adapter::Vqs => Metric::Precise,
@@ -473,7 +481,7 @@ fn select(
         }
         other => Adapter::from_type(other).ok_or(CompressError::Unsupported)?,
     };
-    let metric = metric.unwrap_or(default_metric(adapter));
+    let metric = metric.unwrap_or_else(|| default_metric(adapter));
     if !metric.is_supported(adapter) {
         return Err(CompressError::InvalidSettings(
             "The transform metric does not support the transform runtime type",
@@ -483,7 +491,7 @@ fn select(
 }
 
 /// `transform_runtime_error_metric`
-pub(crate) struct ErrorMetric<'a> {
+pub struct ErrorMetric<'a> {
     scale_selection: Selection,
     no_scale_selection: Selection,
     use_scale_selection: bool,
@@ -507,14 +515,14 @@ fn find_base_scale(base: &TrackArray) -> (bool, bool) {
             is_identity[0] &= x == 1.0;
             is_identity[1] &= y == 1.0;
             is_identity[2] &= z == 1.0;
-            is_uniform &= x == x && y == x && z == x;
+            is_uniform &= !x.is_nan() && y == x && z == x;
         }
     }
     (!is_identity.iter().all(|&v| v), !is_uniform)
 }
 
 /// `transform_tracks_have_scale`
-pub(crate) fn transform_tracks_have_scale(tracks: &TrackArray, default_scale_value: f32) -> bool {
+pub fn transform_tracks_have_scale(tracks: &TrackArray, default_scale_value: f32) -> bool {
     if tracks.is_empty() || !tracks.track_type().is_transform() {
         return false;
     }
@@ -587,24 +595,16 @@ impl<'a> ErrorMetric<'a> {
         Ok(result)
     }
 
-    pub fn set_clip_has_scale(&mut self, clip_has_scale: bool) {
+    pub const fn set_clip_has_scale(&mut self, clip_has_scale: bool) {
         self.use_scale_selection = clip_has_scale || self.base_has_scale;
     }
 
-    pub fn selection(&self, has_scale: bool) -> Selection {
+    pub const fn selection(&self, has_scale: bool) -> Selection {
         if has_scale && self.use_scale_selection {
             self.scale_selection
         } else {
             self.no_scale_selection
         }
-    }
-
-    pub fn needs_conversion(&self, has_scale: bool) -> bool {
-        self.selection(has_scale).adapter.needs_conversion()
-    }
-
-    pub fn space(&self) -> TransformSpace {
-        self.space
     }
 
     /// `convert_transforms`: converts the dirty local transforms to the runtime type.

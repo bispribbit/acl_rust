@@ -1,4 +1,8 @@
 //! The `-test` checks of `acl_compressor`: port of `validate_tracks.cpp`.
+#![expect(
+    clippy::float_cmp,
+    reason = "the validation of the C++ tool compares these values exactly"
+)]
 
 use acl::compression::{
     CompressionSettings, TrackArray, TrackSamples, TransformBase, calculate_compression_error,
@@ -91,44 +95,57 @@ impl<const MODE: u8> TrackWriter for Writer<MODE> {
         }
     }
     fn variable_default_rotation(&self, track_index: u32) -> Quatf {
-        self.defaults[track_index as usize].rotation
+        at(&self.defaults, track_index as usize).rotation
     }
     fn variable_default_translation(&self, track_index: u32) -> Vector4f {
-        self.defaults[track_index as usize].translation
+        at(&self.defaults, track_index as usize).translation
     }
     fn variable_default_scale(&self, track_index: u32) -> Vector4f {
-        self.defaults[track_index as usize].scale
+        at(&self.defaults, track_index as usize).scale
     }
     fn write_rotation(&mut self, track_index: u32, rotation: Quatf) {
-        self.transforms[track_index as usize].rotation = rotation;
+        at_mut(&mut self.transforms, track_index as usize).rotation = rotation;
     }
     fn write_translation(&mut self, track_index: u32, translation: Vector4f) {
-        self.transforms[track_index as usize].translation = translation;
+        at_mut(&mut self.transforms, track_index as usize).translation = translation;
     }
     fn write_scale(&mut self, track_index: u32, scale: Vector4f) {
-        self.transforms[track_index as usize].scale = scale;
+        at_mut(&mut self.transforms, track_index as usize).scale = scale;
     }
     fn write_float1(&mut self, track_index: u32, value: f32) {
-        self.values[track_index as usize] = Vector4f::new(value, 0.0, 0.0, 0.0);
+        *at_mut(&mut self.values, track_index as usize) = Vector4f::new(value, 0.0, 0.0, 0.0);
     }
     fn write_float2(&mut self, track_index: u32, value: Vector4f) {
-        self.values[track_index as usize] = value;
+        *at_mut(&mut self.values, track_index as usize) = value;
     }
     fn write_float3(&mut self, track_index: u32, value: Vector4f) {
-        self.values[track_index as usize] = value;
+        *at_mut(&mut self.values, track_index as usize) = value;
     }
     fn write_float4(&mut self, track_index: u32, value: Vector4f) {
-        self.values[track_index as usize] = value;
+        *at_mut(&mut self.values, track_index as usize) = value;
     }
     fn write_vector4(&mut self, track_index: u32, value: Vector4f) {
-        self.values[track_index as usize] = value;
+        *at_mut(&mut self.values, track_index as usize) = value;
     }
+}
+
+/// The element of a writer or a track at an index.
+fn at<T: Copy>(values: &[T], index: usize) -> T {
+    *values.get(index).expect("an index within the tracks")
+}
+
+/// The element of a writer at an index, to write.
+fn at_mut<T>(values: &mut [T], index: usize) -> &mut T {
+    values.get_mut(index).expect("an index within the tracks")
 }
 
 /// `rtm::vector_all_near_equal` on the first `n` components
 fn near_equal(lhs: Vector4f, rhs: Vector4f, n: usize, threshold: f32) -> bool {
-    let (a, b) = (lhs.to_array(), rhs.to_array());
-    (0..n).all(|i| (a[i] - b[i]).abs() <= threshold)
+    let (lhs, rhs) = (lhs.to_array(), rhs.to_array());
+    lhs.iter()
+        .zip(&rhs)
+        .take(n)
+        .all(|(lhs, rhs)| (lhs - rhs).abs() <= threshold)
 }
 
 fn quat_near_equal(lhs: Quatf, rhs: Quatf, threshold: f32) -> bool {
@@ -138,7 +155,7 @@ fn quat_near_equal(lhs: Quatf, rhs: Quatf, threshold: f32) -> bool {
 /// `are_rotations_equal`: a rotation and its negation are the same rotation
 fn are_rotations_equal(lhs: Quatf, rhs: Quatf, threshold: f32) -> bool {
     quat_near_equal(lhs, rhs, threshold)
-        || quat_near_equal(Quatf::from_vector(lhs.to_vector().neg()), rhs, threshold)
+        || quat_near_equal(Quatf::from_vector(-lhs.to_vector()), rhs, threshold)
 }
 
 const QUAT_ERROR_THRESHOLD: f32 = 0.001;
@@ -216,7 +233,7 @@ const ROUNDING_POLICIES: [SampleRoundingPolicy; 4] = [
     SampleRoundingPolicy::Nearest,
 ];
 
-fn new_context<'a>(tracks: CompressedTracks<'a>) -> anyhow::Result<Context<'a>> {
+fn new_context(tracks: CompressedTracks<'_>) -> anyhow::Result<Context<'_>> {
     let mut context = Context::new();
     context
         .initialize(tracks)
@@ -355,17 +372,17 @@ pub fn validate_accuracy_transforms(
 
         for track_index in 0..num_tracks {
             let ti = track_index as usize;
-            let transform0 = track_writer.transforms[ti];
+            let transform0 = at(&track_writer.transforms, ti);
             if is_vqs {
                 ensure!(
                     is_uniform(transform0.scale)
-                        && is_uniform(track_writer_constant.transforms[ti].scale)
-                        && is_uniform(track_writer_variable.transforms[ti].scale),
+                        && is_uniform(at(&track_writer_constant.transforms, ti).scale)
+                        && is_uniform(at(&track_writer_variable.transforms, ti).scale),
                     "Decompression wrote a non-uniform scale for a VQS track"
                 );
             }
             context.decompress_track(track_index, &mut track_writer);
-            let transform1 = track_writer.transforms[ti];
+            let transform1 = at(&track_writer.transforms, ti);
             ensure!(
                 are_rotations_equal(
                     transform0.rotation,
@@ -408,7 +425,7 @@ pub fn validate_accuracy_transforms(
 }
 
 /// The number of components of a scalar track type
-fn num_components(track_type: TrackType) -> usize {
+const fn num_components(track_type: TrackType) -> usize {
     match track_type {
         TrackType::Float1f => 1,
         TrackType::Float2f => 2,
@@ -431,9 +448,14 @@ fn validate_scalar_tracks<const A: u8, const B: u8>(
         if output_index == INVALID_TRACK_INDEX {
             continue; // Track is being stripped, ignore it
         }
-        let raw = reference.values[track_index].to_array();
-        let lossy = tracks.values[output_index as usize].to_array();
-        let errors: Vec<f32> = (0..n).map(|i| (raw[i] - lossy[i]).abs()).collect();
+        let raw = at(&reference.values, track_index).to_array();
+        let lossy = at(&tracks.values, output_index as usize).to_array();
+        let errors: Vec<f32> = raw
+            .iter()
+            .zip(&lossy)
+            .take(n)
+            .map(|(raw, lossy)| (raw - lossy).abs())
+            .collect();
         ensure!(
             errors.iter().all(|e| e.is_finite()),
             "Returned error is not a finite value"
@@ -564,10 +586,10 @@ pub fn validate_accuracy_scalars(
                 &mut raw_track_writer,
             );
             context.decompress_track(output_index, &mut lossy_track_writer);
-            let raw_value_ = raw_tracks_writer.values[track_index];
-            let lossy_value_ = lossy_tracks_writer.values[output_index as usize];
-            let raw_value = raw_track_writer.values[track_index];
-            let lossy_value = lossy_track_writer.values[output_index as usize];
+            let raw_value_ = at(&raw_tracks_writer.values, track_index);
+            let lossy_value_ = at(&lossy_tracks_writer.values, output_index as usize);
+            let raw_value = at(&raw_track_writer.values, track_index);
+            let lossy_value = at(&lossy_track_writer.values, output_index as usize);
             ensure!(
                 near_equal(raw_value, lossy_value, n, threshold),
                 "Error too high for track {track_index} at time {sample_time}"
@@ -604,7 +626,10 @@ fn validate_lossy_scalar_tracks(
         };
         let (raw, lossy) = (raw.to_array(), lossy.to_array());
         ensure!(
-            (0..n).all(|i| (raw[i] - lossy[i]).abs() < threshold),
+            raw.iter()
+                .zip(&lossy)
+                .take(n)
+                .all(|(raw, lossy)| (raw - lossy).abs() < threshold),
             "Error too high for track {track_index} at time {sample_time}"
         );
     }
@@ -823,73 +848,87 @@ fn compare_raw_with_compressed(
             // C++ reads the writer at the raw track index
             let si = sample_index as usize;
             let ok = match raw_track.samples() {
-                TrackSamples::Float1(v) => v[si] == writer.values[track_index].x(),
-                TrackSamples::Float2(v) => near_equal(
-                    Vector4f::new(v[si][0], v[si][1], 0.0, 0.0),
-                    writer.values[track_index],
+                TrackSamples::Float1(values) => {
+                    at(values, si) == at(&writer.values, track_index).x()
+                }
+                TrackSamples::Float2(values) => near_equal(
+                    Vector4f::new(at(values, si)[0], at(values, si)[1], 0.0, 0.0),
+                    at(&writer.values, track_index),
                     2,
                     0.0,
                 ),
-                TrackSamples::Float3(v) => near_equal(
-                    Vector4f::new(v[si][0], v[si][1], v[si][2], 0.0),
-                    writer.values[track_index],
+                TrackSamples::Float3(values) => near_equal(
+                    Vector4f::new(at(values, si)[0], at(values, si)[1], at(values, si)[2], 0.0),
+                    at(&writer.values, track_index),
                     3,
                     0.0,
                 ),
-                TrackSamples::Float4(v) => near_equal(
-                    Vector4f::new(v[si][0], v[si][1], v[si][2], v[si][3]),
-                    writer.values[track_index],
+                TrackSamples::Float4(values) => near_equal(
+                    Vector4f::new(
+                        at(values, si)[0],
+                        at(values, si)[1],
+                        at(values, si)[2],
+                        at(values, si)[3],
+                    ),
+                    at(&writer.values, track_index),
                     4,
                     0.0,
                 ),
-                TrackSamples::Vector4(v) => near_equal(v[si], writer.values[track_index], 4, 0.0),
-                TrackSamples::Float1Ex(v) => v[si].value == writer.values[track_index].x(),
-                TrackSamples::Float2Ex(v) => {
-                    let [x, y] = v[si].value;
+                TrackSamples::Vector4(values) => {
+                    near_equal(at(values, si), at(&writer.values, track_index), 4, 0.0)
+                }
+                TrackSamples::Float1Ex(values) => {
+                    at(values, si).value == at(&writer.values, track_index).x()
+                }
+                TrackSamples::Float2Ex(values) => {
+                    let [x, y] = at(values, si).value;
                     near_equal(
                         Vector4f::new(x, y, 0.0, 0.0),
-                        writer.values[track_index],
+                        at(&writer.values, track_index),
                         2,
                         0.0,
                     )
                 }
-                TrackSamples::Float3Ex(v) => {
-                    let [x, y, z] = v[si].value;
+                TrackSamples::Float3Ex(values) => {
+                    let [x, y, z] = at(values, si).value;
                     near_equal(
                         Vector4f::new(x, y, z, 0.0),
-                        writer.values[track_index],
+                        at(&writer.values, track_index),
                         3,
                         0.0,
                     )
                 }
-                TrackSamples::Float4Ex(v) => {
-                    let [x, y, z, w] = v[si].value;
+                TrackSamples::Float4Ex(values) => {
+                    let [x, y, z, w] = at(values, si).value;
                     near_equal(
                         Vector4f::new(x, y, z, w),
-                        writer.values[track_index],
+                        at(&writer.values, track_index),
                         4,
                         0.0,
                     )
                 }
-                TrackSamples::Vector4Ex(v) => {
-                    near_equal(v[si].value, writer.values[track_index], 4, 0.0)
+                TrackSamples::Vector4Ex(values) => near_equal(
+                    at(values, si).value,
+                    at(&writer.values, track_index),
+                    4,
+                    0.0,
+                ),
+                TrackSamples::Vqv(values) => {
+                    let t = at(&writer.transforms, track_index);
+                    quat_near_equal(at(values, si).rotation, t.rotation, 0.0001)
+                        && near_equal(at(values, si).translation, t.translation, 3, 0.0)
+                        && near_equal(at(values, si).scale, t.scale, 3, 0.0)
                 }
-                TrackSamples::Vqv(v) => {
-                    let t = writer.transforms[track_index];
-                    quat_near_equal(v[si].rotation, t.rotation, 0.0001)
-                        && near_equal(v[si].translation, t.translation, 3, 0.0)
-                        && near_equal(v[si].scale, t.scale, 3, 0.0)
+                TrackSamples::Vq(values) => {
+                    let t = at(&writer.transforms, track_index);
+                    quat_near_equal(at(values, si).rotation, t.rotation, 0.0001)
+                        && near_equal(at(values, si).translation, t.translation, 3, 0.0)
                 }
-                TrackSamples::Vq(v) => {
-                    let t = writer.transforms[track_index];
-                    quat_near_equal(v[si].rotation, t.rotation, 0.0001)
-                        && near_equal(v[si].translation, t.translation, 3, 0.0)
-                }
-                TrackSamples::Vqs(v) => {
-                    let t = writer.transforms[track_index];
-                    quat_near_equal(v[si].rotation, t.rotation, 0.0001)
-                        && near_equal(v[si].translation_scale, t.translation, 3, 0.0)
-                        && near_equal(v[si].translation_scale.dup_w(), t.scale, 3, 0.0)
+                TrackSamples::Vqs(values) => {
+                    let t = at(&writer.transforms, track_index);
+                    quat_near_equal(at(values, si).rotation, t.rotation, 0.0001)
+                        && near_equal(at(values, si).translation_scale, t.translation, 3, 0.0)
+                        && near_equal(at(values, si).translation_scale.dup_w(), t.scale, 3, 0.0)
                 }
             };
             ensure!(ok, "Unexpected sample");

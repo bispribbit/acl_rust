@@ -9,6 +9,12 @@
     unsafe_code,
     reason = "SIMD intrinsics and raw-pointer decompression, as in the C++ library"
 )]
+#![expect(
+    clippy::suboptimal_flops,
+    reason = "the output must be bit-exact with the C++ library, which does not fuse multiply-adds"
+)]
+
+extern crate alloc;
 
 pub mod compression;
 pub mod core;

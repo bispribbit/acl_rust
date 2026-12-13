@@ -176,7 +176,7 @@ pub fn collect_sjson(args: &[String]) -> anyhow::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn error_code(kind: ClipReaderErrorKind) -> u32 {
+const fn error_code(kind: ClipReaderErrorKind) -> u32 {
     // The numbering of clip_reader_error: the parser errors, then the clip reader errors after Last (19)
     match kind {
         ClipReaderErrorKind::Parser(kind) => kind as u32,
@@ -197,8 +197,7 @@ fn read_one(path: &Path) -> anyhow::Result<String> {
     let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
     let name = path
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     let mut reader = ClipReader::new(&bytes);
     let mut hasher = RawHasher(Fnv1a64::new());
     let result = match reader.file_type() {
@@ -237,8 +236,7 @@ pub fn convert(clips: &[PathBuf]) -> anyhow::Result<()> {
     for path in clips {
         let name = path
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
         let bytes =
             std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
         let buffer = acl::core::AlignedBuffer::from_bytes(&bytes);
@@ -273,7 +271,7 @@ fn load_raw_tracks(path: &std::path::Path) -> Option<acl::compression::TrackArra
             .read_raw_track_list()
             .ok()
             .map(|list| list.track_list),
-        _ => None,
+        acl::io::SjsonFileType::Unknown => None,
     }
 }
 
@@ -300,8 +298,7 @@ pub fn compress(mode: &str, out_dir: &str, files: &[PathBuf]) -> anyhow::Result<
     for path in files {
         let name = path
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
         let Some(tracks) = load_raw_tracks(path) else {
             println!("{name} invalid");
             continue;
@@ -313,8 +310,13 @@ pub fn compress(mode: &str, out_dir: &str, files: &[PathBuf]) -> anyhow::Result<
         };
         match result {
             Ok(bytes) => {
-                let size = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                let hash = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                let header_u32 = |offset: usize| {
+                    bytes
+                        .get(offset..offset + 4)
+                        .and_then(|value| <[u8; 4]>::try_from(value).ok())
+                        .map_or(0, u32::from_le_bytes)
+                };
+                let (size, hash) = (header_u32(0), header_u32(4));
                 println!("{name} ok {size} {hash:08x}");
                 if out_dir != "-" {
                     std::fs::write(

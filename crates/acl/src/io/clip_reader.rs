@@ -236,7 +236,7 @@ impl<'a> ClipReader<'a> {
         self.parser.error().into()
     }
 
-    fn error(&self, kind: ClipReaderErrorKind) -> ClipReaderError {
+    const fn error(&self, kind: ClipReaderErrorKind) -> ClipReaderError {
         let (line, column) = self.parser.position();
         ClipReaderError { kind, line, column }
     }
@@ -339,7 +339,7 @@ impl<'a> ClipReader<'a> {
 
         // The comparison is false with NaN
         self.playback_scale = self.read_optional_float("playback_scale", 1.0);
-        if !(self.playback_scale > 0.0) || !self.playback_scale.is_finite() {
+        if !(self.playback_scale.is_finite() && self.playback_scale > 0.0) {
             return Err(self.error(ClipReaderErrorKind::PositiveValueExpected));
         }
         Ok(())
@@ -454,8 +454,9 @@ impl<'a> ClipReader<'a> {
                 .parser
                 .read_str("name")
                 .ok_or_else(|| self.parser_error())?;
-            if !counting {
-                self.bone_names[i] = name;
+            // The counting pass sized the names
+            if !counting && let Some(bone_name) = self.bone_names.get_mut(i) {
+                *bone_name = name;
             }
             let parent = self
                 .parser
@@ -626,8 +627,8 @@ impl<'a> ClipReader<'a> {
             }
             sample.scale = if num_scale_components == 1 {
                 // A uniform scale, we use it in [xyz]
-                let [s, ..] = self.read_float_values(1)?;
-                Vector4f::new(s, s, s, 0.0)
+                let [uniform, ..] = self.read_float_values(1)?;
+                Vector4f::new(uniform, uniform, uniform, 0.0)
             } else {
                 let [x, y, z, _] = self.read_float_values(3)?;
                 Vector4f::new(x, y, z, 0.0)
@@ -773,12 +774,12 @@ impl<'a> ClipReader<'a> {
                 .ok_or_else(|| self.parser_error())?;
             let interpolator_name = self.parser.try_read_str("interpolator", b"linear").0;
 
-            let track_type = track_type_from_name(type_name).ok_or(ClipReaderError {
+            let track_type = track_type_from_name(type_name).ok_or_else(|| ClipReaderError {
                 kind: ClipReaderErrorKind::InvalidTrackType,
                 ..self.parser_error()
             })?;
             let track_interpolator =
-                TrackInterpolator::from_name(interpolator_name).ok_or(ClipReaderError {
+                TrackInterpolator::from_name(interpolator_name).ok_or_else(|| ClipReaderError {
                     kind: ClipReaderErrorKind::InvalidTrackInterpolator,
                     ..self.parser_error()
                 })?;
@@ -890,15 +891,12 @@ impl<'a> ClipReader<'a> {
                 && self.parser.try_read_str_array("bind_scale", scale, b"")
                 && !counting
             {
-                bind_transform.scale = if num_scale_values == 1 {
-                    Vector4f::splat(hex_to_float(scale[0]))
-                } else {
-                    Vector4f::new(
-                        hex_to_float(scale[0]),
-                        hex_to_float(scale[1]),
-                        hex_to_float(scale[2]),
-                        0.0,
-                    )
+                bind_transform.scale = match *scale {
+                    [s] => Vector4f::splat(hex_to_float(s)),
+                    [x, y, z] => {
+                        Vector4f::new(hex_to_float(x), hex_to_float(y), hex_to_float(z), 0.0)
+                    }
+                    _ => bind_transform.scale,
                 };
             }
         } else {
@@ -923,10 +921,10 @@ impl<'a> ClipReader<'a> {
                 && self.parser.try_read_f64_array("bind_scale", scale, 0.0)
                 && !counting
             {
-                bind_transform.scale = if num_scale_values == 1 {
-                    Vector4f::splat(scale[0] as f32)
-                } else {
-                    vector3_from_f64([scale[0], scale[1], scale[2]])
+                bind_transform.scale = match *scale {
+                    [s] => Vector4f::splat(s as f32),
+                    [x, y, z] => vector3_from_f64([x, y, z]),
+                    _ => bind_transform.scale,
                 };
             }
         }
@@ -965,9 +963,7 @@ impl<'a> ClipReader<'a> {
                 .zip(track_list.tracks())
             {
                 *base = Track::new_vqvf(
-                    *track
-                        .transform_desc()
-                        .unwrap_or(&TrackDescTransform::default()),
+                    track.transform_desc().copied().unwrap_or_default(),
                     Vec::new(),
                     30.0,
                 );
@@ -1007,31 +1003,30 @@ impl<'a> ClipReader<'a> {
             return Err(self.error(ClipReaderErrorKind::NoBoneWithThatName));
         }
 
-        let mut desc = *tracks
+        let mut desc = tracks
             .track(bone_index)
             .transform_desc()
-            .unwrap_or(&TrackDescTransform::default());
+            .copied()
+            .unwrap_or_default();
         desc.output_index = bone_index;
         let mut samples = vec![Vqvf::identity(); num_samples as usize];
 
-        if self.parser.try_array_begins("rotations") {
-            if !self.read_track_rotations(&mut samples) || !self.parser.array_ends() {
-                return Err(self.parser_error());
-            }
+        if self.parser.try_array_begins("rotations")
+            && (!self.read_track_rotations(&mut samples) || !self.parser.array_ends())
+        {
+            return Err(self.parser_error());
         }
-        if self.parser.try_array_begins("translations") {
-            if !self.read_track_vectors(&mut samples, |s, v| s.translation = v)
-                || !self.parser.array_ends()
-            {
-                return Err(self.parser_error());
-            }
+        if self.parser.try_array_begins("translations")
+            && (!self.read_track_vectors(&mut samples, |s, v| s.translation = v)
+                || !self.parser.array_ends())
+        {
+            return Err(self.parser_error());
         }
-        if self.parser.try_array_begins("scales") {
-            if !self.read_track_vectors(&mut samples, |s, v| s.scale = v)
-                || !self.parser.array_ends()
-            {
-                return Err(self.parser_error());
-            }
+        if self.parser.try_array_begins("scales")
+            && (!self.read_track_vectors(&mut samples, |s, v| s.scale = v)
+                || !self.parser.array_ends())
+        {
+            return Err(self.parser_error());
         }
 
         let mut track = Track::new_vqvf(desc, samples, sample_rate);
@@ -1108,7 +1103,7 @@ impl<'a> ClipReader<'a> {
 
 /// `static_cast<uint32_t>(double)`: truncates; out of range values saturate here instead of being
 /// undefined, and the integer check that follows rejects them.
-fn f64_to_u32(value: f64) -> u32 {
+const fn f64_to_u32(value: f64) -> u32 {
     value as u32
 }
 

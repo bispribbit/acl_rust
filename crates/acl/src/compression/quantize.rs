@@ -1,6 +1,18 @@
 //! Transform quantization and the bit rate search: port of `quantize.transform.h` (the v2 bit rate
 //! algorithm the runtime error metrics use), `track_bit_rate_database.h`, `sample_streams.h` and
 //! `bit_rate_policies.transform.h`.
+#![expect(
+    clippy::float_cmp,
+    reason = "bit-exact port: these comparisons are exact in the C++ library, a tolerance would change the output"
+)]
+#![expect(
+    clippy::inline_always,
+    reason = "hot path: mirrors the C++ forced inlining; without it the compiler may not inline across the decompression and bit rate search loops"
+)]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "hot path: bounds-checked access costs measurable speed against the C++ library; indices come from the clip layout"
+)]
 
 use super::TransformSpace;
 use super::bit_rate_permutations::{
@@ -31,6 +43,7 @@ use crate::math::quatf::{
 };
 use crate::math::transform::Vqvf;
 use crate::math::{Quatf, Vector4f};
+use core::ops::{Add as _, Mul as _};
 
 // variable_bit_rates.h
 
@@ -39,27 +52,27 @@ const BIT_RATE_NUM_BITS: [u8; 25] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 32,
 ];
 /// `k_highest_bit_rate`
-pub(crate) const HIGHEST_BIT_RATE: u8 = 24;
+pub const HIGHEST_BIT_RATE: u8 = 24;
 
 /// `get_num_bits_at_bit_rate`
 #[inline(always)]
-pub(crate) fn num_bits_at_bit_rate(bit_rate: u8) -> u32 {
+pub fn num_bits_at_bit_rate(bit_rate: u8) -> u32 {
     u32::from(BIT_RATE_NUM_BITS[bit_rate as usize])
 }
 
 #[inline(always)]
-pub(crate) fn is_constant_bit_rate(bit_rate: u8) -> bool {
+pub const fn is_constant_bit_rate(bit_rate: u8) -> bool {
     bit_rate == 0
 }
 
 #[inline(always)]
-pub(crate) fn is_raw_bit_rate(bit_rate: u8) -> bool {
+pub const fn is_raw_bit_rate(bit_rate: u8) -> bool {
     bit_rate == HIGHEST_BIT_RATE
 }
 
 /// `transform_bit_rates`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BitRates {
+pub struct BitRates {
     pub rotation: u8,
     pub translation: u8,
     pub scale: u8,
@@ -99,7 +112,7 @@ fn pack_vector3_96(vector: Vector4f, out: &mut [u8]) {
 
 /// `pack_scalar_unsigned`
 #[inline(always)]
-pub(crate) fn pack_scalar_unsigned(input: f32, num_bits: u32) -> u32 {
+pub fn pack_scalar_unsigned(input: f32, num_bits: u32) -> u32 {
     let max_value = (1u32 << num_bits) - 1;
     round_symmetric(input * max_value as f32) as u32
 }
@@ -205,7 +218,7 @@ fn rotation_to_quat_32(
 }
 
 /// `convert_rotation`: from a full quaternion to the highest precision of `to`.
-pub(crate) fn convert_rotation(
+pub fn convert_rotation(
     rotation: Vector4f,
     to: RotationFormat,
     dropped_component: u32,
@@ -277,7 +290,7 @@ impl<'a> VectorTrack<'a> {
     }
 
     #[inline(always)]
-    fn segment_range(&self) -> &TrackStreamRange {
+    const fn segment_range(&self) -> &TrackStreamRange {
         self.segment_range.expect("normalized segments have ranges")
     }
 
@@ -464,21 +477,22 @@ fn segment_sample_key(clip: &ClipContext, segment: &SegmentContext, sample_time:
         SampleRoundingPolicy::Nearest,
         SampleLoopingPolicy::Clamp,
     );
-    let mut key0 = samples
+    let key0 = samples
         .sample_index0
         .wrapping_sub(segment.clip_sample_offset);
-    let mut key1 = samples
+    let key1 = samples
         .sample_index1
         .wrapping_sub(segment.clip_sample_offset);
-    let mut interpolation_alpha = samples.interpolation_alpha;
-    if key0 >= segment.num_samples {
-        key0 = 0;
-        interpolation_alpha = 1.0;
-    }
-    if key1 >= segment.num_samples {
-        key1 = segment.num_samples - 1;
-        interpolation_alpha = 0.0;
-    }
+    let (key0, interpolation_alpha) = if key0 >= segment.num_samples {
+        (0, 1.0)
+    } else {
+        (key0, samples.interpolation_alpha)
+    };
+    let (key1, interpolation_alpha) = if key1 >= segment.num_samples {
+        (segment.num_samples - 1, 0.0)
+    } else {
+        (key1, interpolation_alpha)
+    };
     if interpolation_alpha == 0.0 {
         key0
     } else {
@@ -987,8 +1001,14 @@ struct Policy<const A: u8, const M: u8> {
 
 impl<const A: u8, const M: u8> Policy<A, M> {
     fn new(selection: Selection, is_mesh_rotation: bool) -> Self {
-        debug_assert!(A == DYNAMIC || Adapter::from_u8(A) == selection.adapter);
-        debug_assert!(M == DYNAMIC || Metric::from_u8(M) == selection.metric);
+        debug_assert!(
+            A == DYNAMIC || Adapter::from_u8(A) == selection.adapter,
+            "the adapter parameter matches the selection"
+        );
+        debug_assert!(
+            M == DYNAMIC || Metric::from_u8(M) == selection.metric,
+            "the metric parameter matches the selection"
+        );
         Self {
             selection,
             is_mesh_rotation,
@@ -997,7 +1017,7 @@ impl<const A: u8, const M: u8> Policy<A, M> {
     }
 
     #[inline(always)]
-    fn adapter(&self) -> Adapter {
+    const fn adapter(&self) -> Adapter {
         if A == DYNAMIC {
             self.selection.adapter
         } else {
@@ -1006,7 +1026,7 @@ impl<const A: u8, const M: u8> Policy<A, M> {
     }
 
     #[inline(always)]
-    fn selection(&self) -> Selection {
+    const fn selection(&self) -> Selection {
         Selection {
             adapter: self.adapter(),
             metric: if M == DYNAMIC {
@@ -1017,7 +1037,7 @@ impl<const A: u8, const M: u8> Policy<A, M> {
         }
     }
 
-    fn supports_mesh_rotation_cache(&self) -> bool {
+    const fn supports_mesh_rotation_cache(&self) -> bool {
         matches!(self.adapter(), Adapter::Vq | Adapter::Vqs)
     }
 
@@ -1029,7 +1049,7 @@ impl<const A: u8, const M: u8> Policy<A, M> {
         }
     }
 
-    fn needs_chain_child(&self) -> bool {
+    const fn needs_chain_child(&self) -> bool {
         self.is_mesh_rotation && self.supports_mesh_rotation_cache()
     }
 
@@ -1172,7 +1192,7 @@ impl<const A: u8, const M: u8> Policy<A, M> {
 // quantize.transform.h
 
 /// `get_chain_child_index`: the child of `ancestor` on the way to `descendant`.
-fn chain_child_index(parents: &[u32], ancestor: u32, descendant: u32) -> u32 {
+const fn chain_child_index(parents: &[u32], ancestor: u32, descendant: u32) -> u32 {
     if descendant == ancestor {
         return INVALID_TRACK_INDEX;
     }
@@ -1272,7 +1292,7 @@ impl SegmentEnv<'_> {
 }
 
 /// The buffers of the bit rate search (`quantization_context`).
-pub(crate) struct QuantizationContext<'a> {
+pub struct QuantizationContext<'a> {
     raw_clip: &'a ClipContext,
     space_context: &'a SpaceContext<'a>,
     error_metric: &'a ErrorMetric<'a>,
@@ -1368,6 +1388,10 @@ impl<'a> QuantizationContext<'a> {
     }
 
     /// `find_optimal_bit_rates_v2`
+    #[expect(
+        clippy::excessive_nesting,
+        reason = "hot loops of the bit rate search, kept in the shape of the C++ code they port"
+    )]
     pub fn find_optimal_bit_rates(&mut self, clip: &ClipContext, segment_index: usize) {
         let segment = &clip.segments[segment_index];
         if !self.database.transforms.is_empty() {
@@ -1579,7 +1603,7 @@ impl<'a> QuantizationContext<'a> {
                     &roots_first,
                     &parents,
                     &self.local_lossy_clamped[pose.clone()],
-                    &mut self.cached_lossy_clamped[pose.clone()],
+                    &mut self.cached_lossy_clamped[pose],
                 );
             }
         }
@@ -1595,11 +1619,11 @@ impl<'a> QuantizationContext<'a> {
         let mut critical_measure_order: Vec<u32> = Vec::with_capacity(n);
         let mut transform_chains: Vec<Vec<u32>> = Vec::new();
 
-        let object_raw = std::mem::take(&mut self.object_raw);
-        let mut cached_lossy = std::mem::take(&mut self.cached_lossy);
-        let object_raw_clamped = std::mem::take(&mut self.object_raw_clamped);
-        let mut cached_lossy_clamped = std::mem::take(&mut self.cached_lossy_clamped);
-        let signed_scale_floors = std::mem::take(&mut self.signed_scale_floors);
+        let object_raw = core::mem::take(&mut self.object_raw);
+        let mut cached_lossy = core::mem::take(&mut self.cached_lossy);
+        let object_raw_clamped = core::mem::take(&mut self.object_raw_clamped);
+        let mut cached_lossy_clamped = core::mem::take(&mut self.cached_lossy_clamped);
+        let signed_scale_floors = core::mem::take(&mut self.signed_scale_floors);
 
         for transform_index in topology.leaves_first() {
             let ti = transform_index as usize;
@@ -1646,7 +1670,7 @@ impl<'a> QuantizationContext<'a> {
                 is_clamped.then(|| {
                     (
                         clip.clip_shell_metadata[ti].scale_floor(),
-                        &signed_scale_floors[..],
+                        (&*signed_scale_floors),
                     )
                 })
             };
@@ -1870,7 +1894,7 @@ impl<'a> QuantizationContext<'a> {
     }
 
     /// `calculate_max_error_at_bit_rate_object_v2`
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn max_error<const A: u8, const M: u8>(
         &mut self,
         env: &SegmentEnv,
@@ -1946,7 +1970,11 @@ impl<'a> QuantizationContext<'a> {
     }
 
     /// `update_cached_transforms_v2`
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::excessive_nesting,
+        reason = "hot loops of the bit rate search, kept in the shape of the C++ code they port"
+    )]
     fn update_cached_transforms<const A: u8, const M: u8>(
         &mut self,
         env: &SegmentEnv,
@@ -1990,10 +2018,8 @@ impl<'a> QuantizationContext<'a> {
                         let is_chain_child = critical_transform_index == chain_child_index;
                         let critical_pass_index = if is_transform_being_optimized {
                             2
-                        } else if is_chain_child {
-                            1
                         } else {
-                            0
+                            i32::from(is_chain_child)
                         };
                         if critical_pass_index != pass_index {
                             continue;
@@ -2104,7 +2130,7 @@ impl<'a> QuantizationContext<'a> {
 }
 
 /// `get_packed_rotation_size`
-fn packed_rotation_size(format: RotationFormat) -> u32 {
+const fn packed_rotation_size(format: RotationFormat) -> u32 {
     match format {
         RotationFormat::QuatfFull => 16,
         _ => 12,
@@ -2130,7 +2156,7 @@ fn quantize_fixed_rotation_stream(
         match rotation_format {
             RotationFormat::QuatfFull => pack_vector4_128(rotation, out),
             RotationFormat::QuatfDropWFull | RotationFormat::QuatfDropLargestFull => {
-                pack_vector3_96(rotation, out)
+                pack_vector3_96(rotation, out);
             }
             _ => {}
         }
@@ -2256,7 +2282,7 @@ fn quantize_variable_vector_stream(
 }
 
 /// `quantize_streams`: finds the bit rates of each segment and quantizes its streams.
-pub(crate) fn quantize_streams(
+pub fn quantize_streams(
     clip: &mut ClipContext,
     settings: &CompressionSettings,
     raw_clip: &ClipContext,
@@ -2310,6 +2336,10 @@ impl QuantizationContext<'_> {
         )
     }
 
+    #[expect(
+        clippy::excessive_nesting,
+        reason = "hot loops of the bit rate search, kept in the shape of the C++ code they port"
+    )]
     fn find_contributing_error_impl<const A: u8, const M: u8>(
         &mut self,
         clip: &ClipContext,

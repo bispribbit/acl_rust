@@ -3,17 +3,17 @@
 use super::track_array::TrackArray;
 use crate::core::types::{INVALID_TRACK_INDEX, TrackType};
 
-pub(crate) use crate::core::compressed_tracks::INVALID_PTR_OFFSET;
+pub use crate::core::compressed_tracks::INVALID_PTR_OFFSET;
 
 /// `write_track_list_name`: the name with its null terminator.
-pub(crate) fn write_track_list_name(tracks: &TrackArray) -> Vec<u8> {
+pub fn write_track_list_name(tracks: &TrackArray) -> Vec<u8> {
     let mut out = tracks.name().as_bytes().to_vec();
     out.push(0);
     out
 }
 
 /// `write_track_names`: an offset per output track, then the names with their null terminators.
-pub(crate) fn write_track_names(tracks: &TrackArray, output_indices: &[u32]) -> Vec<u8> {
+pub fn write_track_names(tracks: &TrackArray, output_indices: &[u32]) -> Vec<u8> {
     let names: Vec<&str> = output_indices
         .iter()
         .map(|&i| tracks.track(i).name())
@@ -32,8 +32,7 @@ pub(crate) fn write_track_names(tracks: &TrackArray, output_indices: &[u32]) -> 
 }
 
 /// `write_parent_track_indices`: the output index of the parent of each output track.
-#[allow(dead_code, reason = "used by the transform compression")]
-pub(crate) fn write_parent_track_indices(tracks: &TrackArray, output_indices: &[u32]) -> Vec<u8> {
+pub fn write_parent_track_indices(tracks: &TrackArray, output_indices: &[u32]) -> Vec<u8> {
     let find_output_index = |track_index: u32| {
         if track_index == INVALID_TRACK_INDEX {
             return INVALID_TRACK_INDEX;
@@ -56,7 +55,7 @@ pub(crate) fn write_parent_track_indices(tracks: &TrackArray, output_indices: &[
 
 /// `write_track_descriptions`: the precision of scalar tracks; the precision, shell distance and
 /// default value of transform tracks.
-pub(crate) fn write_track_descriptions(tracks: &TrackArray, output_indices: &[u32]) -> Vec<u8> {
+pub fn write_track_descriptions(tracks: &TrackArray, output_indices: &[u32]) -> Vec<u8> {
     let track_type = tracks.track_type();
     let mut out = Vec::new();
     let mut put = |v: f32| out.extend_from_slice(&v.to_le_bytes());

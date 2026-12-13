@@ -107,16 +107,14 @@ fn calculate_scalar_error<S: DecompressionSettings>(
         raw_tracks.sample_tracks(sample_time, SampleRoundingPolicy::Nearest, &mut writer0);
         context.seek(sample_time, SampleRoundingPolicy::Nearest);
         context.decompress_tracks(&mut writer1);
-        for (track_index, track) in raw_tracks.tracks().iter().enumerate() {
-            let output_index = track.output_index();
-            if output_index == INVALID_TRACK_INDEX {
-                continue; // Track is being stripped, ignore it
-            }
-            let error = scalar_track_error(
-                track_type,
-                writer0.values[track_index],
-                writer1.values[output_index as usize],
-            );
+        for ((track_index, track), &raw_value) in
+            raw_tracks.tracks().iter().enumerate().zip(&writer0.values)
+        {
+            // A stripped track has no output and is ignored
+            let Some(&lossy_value) = writer1.values.get(track.output_index() as usize) else {
+                continue;
+            };
+            let error = scalar_track_error(track_type, raw_value, lossy_value);
             result.update(error, track_index as u32, sample_time, sample_index);
         }
     }
@@ -213,9 +211,9 @@ fn calculate_transform_error<S: DecompressionSettings>(
 
         // Remap the output: the raw pose, overwritten by the decompressed pose when it is available
         lossy_pose.copy_from_slice(&writer0.transforms);
-        for (output_index, &bone_index) in output_mapping.iter().enumerate() {
-            if bone_index != INVALID_TRACK_INDEX {
-                lossy_pose[bone_index as usize] = writer1.transforms[output_index];
+        for (&bone_index, &lossy_transform) in output_mapping.iter().zip(&writer1.transforms) {
+            if let Some(transform) = lossy_pose.get_mut(bone_index as usize) {
+                *transform = lossy_transform;
             }
         }
 
@@ -265,15 +263,21 @@ fn calculate_transform_error<S: DecompressionSettings>(
             &mut lossy_object,
         );
 
-        for (bone_index, track) in raw_tracks.tracks().iter().enumerate() {
+        for (bone_index, ((track, raw_transform), lossy_transform)) in raw_tracks
+            .tracks()
+            .iter()
+            .zip(&raw_object)
+            .zip(&lossy_object)
+            .enumerate()
+        {
             let shell_distance = track
                 .transform_desc()
                 .map_or(0.0, |desc| desc.shell_distance);
             let error_sq = error_metric.error_squared(
                 has_scale,
                 shell_distance,
-                &raw_object[bone_index],
-                &lossy_object[bone_index],
+                raw_transform,
+                lossy_transform,
             );
             result.update(error_sq, bone_index as u32, sample_time, sample_index);
         }
@@ -284,8 +288,10 @@ fn calculate_transform_error<S: DecompressionSettings>(
     result
 }
 
-/// `calculate_compression_error(raw_tracks, context, settings, transform_base)`: the error of compressed tracks as
-/// compression measures it, with the error metric of the settings, the base and the transform space of the tracks.
+/// `calculate_compression_error(raw_tracks, context, settings, transform_base)`.
+///
+/// The error of compressed tracks as compression measures it, with the error metric of the
+/// settings, the base and the transform space of the tracks.
 /// Scalar tracks do not use an error metric or a base.
 ///
 /// # Errors

@@ -15,10 +15,11 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
-    - uses: actions-rs/toolchain@v1
+
+    # The same version as rust-toolchain.toml
+    - uses: dtolnay/rust-toolchain@master
       with:
         toolchain: 1.100.1
-        override: true
         components: rustfmt, clippy
 
     - name: Rust Cache
@@ -29,6 +30,6 @@ jobs:
 
     - name: Cargo Clippy
       run: cargo clippy --all-features --all-targets -- -D warnings
-      
+
     - name: Cargo Test
       run: cargo test --all-features --all-targets

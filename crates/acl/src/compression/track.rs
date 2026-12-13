@@ -124,7 +124,11 @@ impl Default for TrackDescScalar {
 }
 
 impl TrackDescScalar {
-    pub fn is_valid(&self) -> Result<(), &'static str> {
+    /// Checks the precision.
+    ///
+    /// # Errors
+    /// The reason the description is not valid.
+    pub fn is_valid(self) -> Result<(), &'static str> {
         if self.precision < 0.0 || !self.precision.is_finite() {
             return Err("Invalid precision");
         }
@@ -160,6 +164,10 @@ impl Default for TrackDescTransform {
 }
 
 impl TrackDescTransform {
+    /// Checks the precision, shell distance and default value.
+    ///
+    /// # Errors
+    /// The reason the description is not valid.
     pub fn is_valid(&self) -> Result<(), &'static str> {
         if self.precision < 0.0 || !self.precision.is_finite() {
             return Err("Invalid precision");
@@ -215,7 +223,7 @@ impl Default for TrackSamples {
 }
 
 impl TrackSamples {
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         match self {
             Self::Float1(v) => v.len(),
             Self::Float2(v) => v.len(),
@@ -233,7 +241,7 @@ impl TrackSamples {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
@@ -264,18 +272,14 @@ impl TrackSamples {
     /// The size in bytes of a sample in C++ (`sizeof(sample_type)`).
     pub const fn sample_size(&self) -> u32 {
         match self {
+            // An extended sample is the value then the interpolator, padded to the alignment of the value
             Self::Float1(_) => 4,
-            Self::Float2(_) => 8,
-            Self::Float3(_) => 12,
-            Self::Float4(_) | Self::Vector4(_) => 16,
-            Self::Vqv(_) => 48,
-            Self::Vq(_) | Self::Vqs(_) => 32,
-            // The value then the interpolator, padded to the alignment of the value
-            Self::Float1Ex(_) => 8,
-            Self::Float2Ex(_) => 12,
-            Self::Float3Ex(_) => 16,
+            Self::Float2(_) | Self::Float1Ex(_) => 8,
+            Self::Float3(_) | Self::Float2Ex(_) => 12,
+            Self::Float4(_) | Self::Vector4(_) | Self::Float3Ex(_) => 16,
             Self::Float4Ex(_) => 20,
-            Self::Vector4Ex(_) => 32,
+            Self::Vq(_) | Self::Vqs(_) | Self::Vector4Ex(_) => 32,
+            Self::Vqv(_) => 48,
         }
     }
 }
@@ -291,7 +295,11 @@ pub struct Track {
 
 impl Track {
     /// `make_owner`/`make_copy` of a scalar track.
-    pub fn new_scalar(desc: TrackDescScalar, samples: TrackSamples, sample_rate: f32) -> Self {
+    pub const fn new_scalar(
+        desc: TrackDescScalar,
+        samples: TrackSamples,
+        sample_rate: f32,
+    ) -> Self {
         Self {
             samples,
             sample_rate,
@@ -301,7 +309,7 @@ impl Track {
     }
 
     /// `make_owner`/`make_copy` of a transform track.
-    pub fn new_transform(
+    pub const fn new_transform(
         desc: TrackDescTransform,
         samples: TrackSamples,
         sample_rate: f32,
@@ -315,7 +323,7 @@ impl Track {
     }
 
     /// A `vqvf` track of `samples`.
-    pub fn new_vqvf(desc: TrackDescTransform, samples: Vec<Vqvf>, sample_rate: f32) -> Self {
+    pub const fn new_vqvf(desc: TrackDescTransform, samples: Vec<Vqvf>, sample_rate: f32) -> Self {
         Self::new_transform(desc, TrackSamples::Vqv(samples), sample_rate)
     }
 
@@ -336,11 +344,11 @@ impl Track {
         &mut self.samples
     }
 
-    pub fn num_samples(&self) -> u32 {
+    pub const fn num_samples(&self) -> u32 {
         self.samples.len() as u32
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.samples.is_empty()
     }
 
@@ -423,23 +431,27 @@ impl Track {
     /// `get_transform_track_sample`: a transform sample as a `vqvf`; `vqf` samples use `vq_scale`.
     pub(crate) fn transform_sample(&self, sample_index: u32, vq_scale: Vector4f) -> Vqvf {
         let index = sample_index as usize;
-        match &self.samples {
-            TrackSamples::Vqv(v) => v[index],
-            TrackSamples::Vq(v) => Vqvf {
-                rotation: v[index].rotation,
-                translation: v[index].translation,
+        let sample = match &self.samples {
+            TrackSamples::Vqv(v) => v.get(index).copied(),
+            TrackSamples::Vq(v) => v.get(index).map(|sample| Vqvf {
+                rotation: sample.rotation,
+                translation: sample.translation,
                 scale: vq_scale,
-            },
-            TrackSamples::Vqs(v) => Vqvf {
-                rotation: v[index].rotation,
-                translation: v[index].translation_scale,
-                scale: v[index].translation_scale.dup_w(),
-            },
-            _ => panic!("Expected a transform track"),
-        }
+            }),
+            TrackSamples::Vqs(v) => v.get(index).map(|sample| Vqvf {
+                rotation: sample.rotation,
+                translation: sample.translation_scale,
+                scale: sample.translation_scale.dup_w(),
+            }),
+            _ => None,
+        };
+        sample.expect("a sample index within a transform track")
     }
 
     /// `track::is_valid`.
+    ///
+    /// # Errors
+    /// The reason the track is not valid.
     pub fn is_valid(&self) -> Result<(), &'static str> {
         if self.samples.is_empty() {
             return Ok(());

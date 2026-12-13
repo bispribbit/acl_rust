@@ -2,12 +2,21 @@
 //!
 //! Each function computes lane by lane what the RTM intrinsics compute: products, sums and
 //! negations happen in the same order, thus the results have the same bits.
+#![expect(
+    clippy::float_cmp,
+    reason = "bit-exact port: these comparisons are exact in the C++ library, a tolerance would change the output"
+)]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "hot path: bounds-checked access costs measurable speed against the C++ library; indices come from the clip layout"
+)]
 
 use crate::math::transform::{Vqsf, Vqvf};
 use crate::math::{Quatf, Vector4f};
+use core::ops::{Add as _, Div as _, Mul as _, Sub as _};
 
 /// `rtm::quat_mul` (SSE2 path).
-pub(crate) fn quat_mul(lhs: Quatf, rhs: Quatf) -> Quatf {
+pub fn quat_mul(lhs: Quatf, rhs: Quatf) -> Quatf {
     let [lx, ly, lz, lw] = lhs.to_array();
     let [rx, ry, rz, rw] = rhs.to_array();
     // result0 = r.w * l + (r.x * l.wzyx ^ (0, -0, 0, -0))
@@ -20,7 +29,7 @@ pub(crate) fn quat_mul(lhs: Quatf, rhs: Quatf) -> Quatf {
 }
 
 /// `rtm::quat_mul_vector3` (SSE2 path).
-pub(crate) fn quat_mul_vector3(vector: Vector4f, rotation: Quatf) -> Vector4f {
+pub fn quat_mul_vector3(vector: Vector4f, rotation: Quatf) -> Vector4f {
     let [vx, vy, vz, _] = vector.to_array();
     let [x, y, z, w] = rotation.to_array();
     let t0 = (vx * w + vy * -z) + vz * y;
@@ -35,29 +44,19 @@ pub(crate) fn quat_mul_vector3(vector: Vector4f, rotation: Quatf) -> Vector4f {
 }
 
 /// `rtm::vector_dot3` (SSE2 path): `(x * x + y * y) + z * z`.
-pub(crate) fn vector_dot3(lhs: Vector4f, rhs: Vector4f) -> f32 {
+pub fn vector_dot3(lhs: Vector4f, rhs: Vector4f) -> f32 {
     let [lx, ly, lz, _] = lhs.to_array();
     let [rx, ry, rz, _] = rhs.to_array();
     (lx * rx + ly * ry) + lz * rz
 }
 
 /// `rtm::vector_length3`
-pub(crate) fn vector_length3(input: Vector4f) -> f32 {
+pub fn vector_length3(input: Vector4f) -> f32 {
     vector_dot3(input, input).sqrt()
 }
 
-/// `rtm::vector_distance3`
-pub(crate) fn vector_distance3(lhs: Vector4f, rhs: Vector4f) -> f32 {
-    vector_length3(lhs.sub(rhs))
-}
-
-/// `rtm::vector_normalize3`: `input / sqrt(dot3(input, input))` on every lane.
-pub(crate) fn vector_normalize3(input: Vector4f) -> Vector4f {
-    input.div(Vector4f::splat(vector_length3(input)))
-}
-
 /// `rtm::vqv_mul_no_scale`
-pub(crate) fn vqv_mul_no_scale(lhs: &Vqvf, rhs: &Vqvf) -> Vqvf {
+pub fn vqv_mul_no_scale(lhs: &Vqvf, rhs: &Vqvf) -> Vqvf {
     Vqvf {
         rotation: quat_mul(lhs.rotation, rhs.rotation),
         translation: quat_mul_vector3(lhs.translation, rhs.rotation).add(rhs.translation),
@@ -65,55 +64,37 @@ pub(crate) fn vqv_mul_no_scale(lhs: &Vqvf, rhs: &Vqvf) -> Vqvf {
     }
 }
 
-/// `rtm::vqv_normalize`
-pub(crate) fn vqv_normalize(input: &Vqvf) -> Vqvf {
-    Vqvf {
-        rotation: input.rotation.normalize(),
-        ..*input
-    }
-}
-
-/// `rtm::vqv_mul_point3_no_scale`
-pub(crate) fn vqv_mul_point3_no_scale(point: Vector4f, vqv: &Vqvf) -> Vector4f {
-    quat_mul_vector3(point, vqv.rotation).add(vqv.translation)
-}
-
-/// `rtm::vqv_mul_point3`
-pub(crate) fn vqv_mul_point3(point: Vector4f, vqv: &Vqvf) -> Vector4f {
-    quat_mul_vector3(vqv.scale.mul(point), vqv.rotation).add(vqv.translation)
-}
-
 // Double precision (`rtm::quatd`, `rtm::vector4d`): the SSE2 code works on pairs of lanes.
 
-pub(crate) type Quatd = [f64; 4];
-pub(crate) type Vector4d = [f64; 4];
+pub type Quatd = [f64; 4];
+pub type Vector4d = [f64; 4];
 
-pub(crate) fn quat_cast(input: Quatf) -> Quatd {
+pub fn quat_cast(input: Quatf) -> Quatd {
     input.to_array().map(f64::from)
 }
 
-pub(crate) fn vector_cast(input: Vector4f) -> Vector4d {
+pub fn vector_cast(input: Vector4f) -> Vector4d {
     input.to_array().map(f64::from)
 }
 
 /// `rtm::quat_dot` (SSE2 path): `(x * x + z * z) + (y * y + w * w)`.
-pub(crate) fn quat_dot_d(lhs: Quatd, rhs: Quatd) -> f64 {
+pub fn quat_dot_d(lhs: Quatd, rhs: Quatd) -> f64 {
     (lhs[0] * rhs[0] + lhs[2] * rhs[2]) + (lhs[1] * rhs[1] + lhs[3] * rhs[3])
 }
 
 /// `rtm::quat_normalize`: `input * (1.0 / sqrt(dot))`.
-pub(crate) fn quat_normalize_d(input: Quatd) -> Quatd {
+pub fn quat_normalize_d(input: Quatd) -> Quatd {
     let inv_len = 1.0 / quat_dot_d(input, input).sqrt();
     input.map(|v| v * inv_len)
 }
 
 /// `rtm::quat_conjugate`
-pub(crate) fn quat_conjugate_d(input: Quatd) -> Quatd {
+pub fn quat_conjugate_d(input: Quatd) -> Quatd {
     [-input[0], -input[1], -input[2], input[3]]
 }
 
 /// `rtm::quat_mul` (SSE2 path).
-pub(crate) fn quat_mul_d(lhs: Quatd, rhs: Quatd) -> Quatd {
+pub fn quat_mul_d(lhs: Quatd, rhs: Quatd) -> Quatd {
     let [lx, ly, lz, lw] = lhs;
     let [rx, ry, rz, rw] = rhs;
     let x = (rw * lx + rx * lw) + (ry * lz + -(rz * ly));
@@ -124,26 +105,26 @@ pub(crate) fn quat_mul_d(lhs: Quatd, rhs: Quatd) -> Quatd {
 }
 
 /// `rtm::vector_dot3` (SSE2 path): `(x * x + y * y) + z * z`.
-pub(crate) fn vector_dot3_d(lhs: Vector4d, rhs: Vector4d) -> f64 {
+pub fn vector_dot3_d(lhs: Vector4d, rhs: Vector4d) -> f64 {
     (lhs[0] * rhs[0] + lhs[1] * rhs[1]) + lhs[2] * rhs[2]
 }
 
 /// `rtm::vector_normalize3`: `input * (1.0 / sqrt(dot3))`.
-pub(crate) fn vector_normalize3_d(input: Vector4d) -> Vector4d {
+pub fn vector_normalize3_d(input: Vector4d) -> Vector4d {
     let inv_len = 1.0 / vector_dot3_d(input, input).sqrt();
     input.map(|v| v * inv_len)
 }
 
 /// `acl_impl::rigid_error_terms_t`
 #[derive(Clone, Copy)]
-pub(crate) struct RigidErrorTerms {
+pub struct RigidErrorTerms {
     pub along_axis_sq: f64,
     pub inner_side: f64,
     pub rotation_chord: f64,
 }
 
 /// `calculate_rigid_error_terms_precise`
-pub(crate) fn rigid_error_terms_precise(
+pub fn rigid_error_terms_precise(
     raw_rotation: Quatd,
     raw_translation: Vector4d,
     lossy_rotation: Quatd,
@@ -175,47 +156,47 @@ pub(crate) fn rigid_error_terms_precise(
 }
 
 /// `rtm::scalar_max` (SSE2 `maxsd`): `lhs > rhs ? lhs : rhs`.
-pub(crate) fn max_d(lhs: f64, rhs: f64) -> f64 {
+pub fn max_d(lhs: f64, rhs: f64) -> f64 {
     if lhs > rhs { lhs } else { rhs }
 }
 
 /// `rtm::scalar_min` (SSE2 `minsd`): `lhs < rhs ? lhs : rhs`.
-pub(crate) fn min_d(lhs: f64, rhs: f64) -> f64 {
+pub fn min_d(lhs: f64, rhs: f64) -> f64 {
     if lhs < rhs { lhs } else { rhs }
 }
 
 /// `rtm::scalar_max` (SSE `maxss`): `lhs > rhs ? lhs : rhs`.
-pub(crate) fn max_f(lhs: f32, rhs: f32) -> f32 {
+pub fn max_f(lhs: f32, rhs: f32) -> f32 {
     if lhs > rhs { lhs } else { rhs }
 }
 
 /// `rtm::scalar_min` (SSE `minss`): `lhs < rhs ? lhs : rhs`.
-pub(crate) fn min_f(lhs: f32, rhs: f32) -> f32 {
+pub fn min_f(lhs: f32, rhs: f32) -> f32 {
     if lhs < rhs { lhs } else { rhs }
 }
 
 /// `_mm_min_ps(lhs, rhs)` lane by lane.
-pub(crate) fn vector_min(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
-    let (l, r) = (lhs.to_array(), rhs.to_array());
-    let [x, y, z, w]: [f32; 4] = core::array::from_fn(|i| min_f(l[i], r[i]));
+pub fn vector_min(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+    let (lhs, rhs) = (lhs.to_array(), rhs.to_array());
+    let [x, y, z, w]: [f32; 4] = core::array::from_fn(|i| min_f(lhs[i], rhs[i]));
     Vector4f::new(x, y, z, w)
 }
 
 /// `_mm_max_ps(lhs, rhs)` lane by lane.
-pub(crate) fn vector_max(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
-    let (l, r) = (lhs.to_array(), rhs.to_array());
-    let [x, y, z, w]: [f32; 4] = core::array::from_fn(|i| max_f(l[i], r[i]));
+pub fn vector_max(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+    let (lhs, rhs) = (lhs.to_array(), rhs.to_array());
+    let [x, y, z, w]: [f32; 4] = core::array::from_fn(|i| max_f(lhs[i], rhs[i]));
     Vector4f::new(x, y, z, w)
 }
 
 /// `calculate_rigid_error_squared`
-pub(crate) fn rigid_error_squared(terms: &RigidErrorTerms, sphere_radius: f64) -> f64 {
+pub fn rigid_error_squared(terms: &RigidErrorTerms, sphere_radius: f64) -> f64 {
     let inner_full_side = terms.inner_side + terms.rotation_chord * sphere_radius;
     terms.along_axis_sq + inner_full_side * inner_full_side
 }
 
 /// `calculate_vq_error_squared_precise`
-pub(crate) fn vq_error_squared_precise(raw: &Vqvf, lossy: &Vqvf, sphere_radius: f64) -> f64 {
+pub fn vq_error_squared_precise(raw: &Vqvf, lossy: &Vqvf, sphere_radius: f64) -> f64 {
     let terms = rigid_error_terms_precise(
         quat_normalize_d(quat_cast(raw.rotation)),
         vector_cast(raw.translation),
@@ -226,7 +207,7 @@ pub(crate) fn vq_error_squared_precise(raw: &Vqvf, lossy: &Vqvf, sphere_radius: 
 }
 
 /// `calculate_vqs_error_squared_precise`: the uniform scale is in the w lane of the translation.
-pub(crate) fn vqs_error_squared_precise(
+pub fn vqs_error_squared_precise(
     raw_rotation: Quatf,
     raw_translation_scale: Vector4f,
     lossy_rotation: Quatf,
@@ -255,8 +236,9 @@ pub(crate) fn vqs_error_squared_precise(
 // 3x3 matrices and `rtm::vqmf`
 
 /// `rtm::matrix3x3f`: three axes, the w lanes are kept as RTM keeps them.
+#[expect(clippy::struct_field_names, reason = "the axis names of RTM")]
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Matrix3x3 {
+pub struct Matrix3x3 {
     pub x_axis: Vector4f,
     pub y_axis: Vector4f,
     pub z_axis: Vector4f,
@@ -324,23 +306,19 @@ const VQM_IDENTITY_FLAG: u32 = 0x7FC0_0001;
 
 /// `rtm::vqmf`: a rotation, a translation and a 3x3 scale/shear matrix packed in the w lanes.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Vqmf {
+pub struct Vqmf {
     pub rotation: Quatf,
     pub translation_m22: Vector4f,
     pub x_axis_m20: Vector4f,
     pub y_axis_m21: Vector4f,
 }
 
-fn with_w(v: Vector4f, w: f32) -> Vector4f {
-    let [x, y, z, _] = v.to_array();
+fn with_w(vector: Vector4f, w: f32) -> Vector4f {
+    let [x, y, z, _] = vector.to_array();
     Vector4f::new(x, y, z, w)
 }
 
 impl Vqmf {
-    pub fn identity() -> Self {
-        Self::set_identity_scale_shear(Quatf::identity(), Vector4f::zero())
-    }
-
     pub fn has_identity_scale_shear(&self) -> bool {
         self.translation_m22.w().to_bits() == VQM_IDENTITY_FLAG
     }
@@ -439,10 +417,10 @@ impl Vqmf {
 // The x4 point transforms of the shell metric: each lane is one point.
 
 /// Four points, one per lane: `xxxx`, `yyyy`, `zzzz`.
-pub(crate) type Points4 = [Vector4f; 3];
+pub type Points4 = [Vector4f; 3];
 
 /// `acl_impl::quat_mul_vector3_x4`
-pub(crate) fn quat_mul_vector3_x4(points: Points4, rotation: Quatf) -> Points4 {
+pub fn quat_mul_vector3_x4(points: Points4, rotation: Quatf) -> Points4 {
     let [vx, vy, vz] = points;
     let inv = rotation.conjugate().0;
     let rot = rotation.0;
@@ -485,12 +463,12 @@ fn add_translation(points: Points4, translation: Vector4f) -> Points4 {
 }
 
 /// `acl_impl::vqv_mul_point3_no_scale_x4`
-pub(crate) fn vqv_mul_point3_no_scale_x4(points: Points4, vqv: &Vqvf) -> Points4 {
+pub fn vqv_mul_point3_no_scale_x4(points: Points4, vqv: &Vqvf) -> Points4 {
     add_translation(quat_mul_vector3_x4(points, vqv.rotation), vqv.translation)
 }
 
 /// `acl_impl::vqv_mul_point3_x4`
-pub(crate) fn vqv_mul_point3_x4(points: Points4, vqv: &Vqvf) -> Points4 {
+pub fn vqv_mul_point3_x4(points: Points4, vqv: &Vqvf) -> Points4 {
     let [x, y, z] = points;
     let scaled = [
         x.mul(vqv.scale.dup_x()),
@@ -501,11 +479,7 @@ pub(crate) fn vqv_mul_point3_x4(points: Points4, vqv: &Vqvf) -> Points4 {
 }
 
 /// `acl_impl::vqs_mul_point3_x4`: the uniform scale is in the w lane of the translation.
-pub(crate) fn vqs_mul_point3_x4(
-    points: Points4,
-    rotation: Quatf,
-    translation_scale: Vector4f,
-) -> Points4 {
+pub fn vqs_mul_point3_x4(points: Points4, rotation: Quatf, translation_scale: Vector4f) -> Points4 {
     let scale = translation_scale.dup_w();
     let [x, y, z] = points;
     add_translation(
@@ -515,7 +489,7 @@ pub(crate) fn vqs_mul_point3_x4(
 }
 
 /// `acl_impl::vqm_mul_point3_x4`
-pub(crate) fn vqm_mul_point3_x4(points: Points4, vqm: &Vqmf) -> Points4 {
+pub fn vqm_mul_point3_x4(points: Points4, vqm: &Vqmf) -> Points4 {
     let [px, py, pz] = points;
     let scaled = if vqm.has_identity_scale_shear() {
         points
@@ -539,7 +513,7 @@ pub(crate) fn vqm_mul_point3_x4(points: Points4, vqm: &Vqmf) -> Points4 {
 }
 
 /// `acl_impl::vector_distance_squared3_x4`
-pub(crate) fn vector_distance_squared3_x4(lhs: Points4, rhs: Points4) -> Vector4f {
+pub fn vector_distance_squared3_x4(lhs: Points4, rhs: Points4) -> Vector4f {
     let dx = lhs[0].sub(rhs[0]);
     let dy = lhs[1].sub(rhs[1]);
     let dz = lhs[2].sub(rhs[2]);
@@ -547,7 +521,7 @@ pub(crate) fn vector_distance_squared3_x4(lhs: Points4, rhs: Points4) -> Vector4
 }
 
 /// `itransform_metric::calculate_error_args::construct_sphere_shell`
-pub(crate) fn sphere_shell(shell_distance: f32) -> Points4 {
+pub fn sphere_shell(shell_distance: f32) -> Points4 {
     let mid = 0.577_350_27 * shell_distance;
     [
         Vector4f::new(shell_distance, 0.0, 0.0, mid),
@@ -557,7 +531,7 @@ pub(crate) fn sphere_shell(shell_distance: f32) -> Points4 {
 }
 
 /// `calculate_shell_error_squared` (3 points: the vq transforms use 2 points)
-pub(crate) fn shell_error_squared(raw: Points4, lossy: Points4, is_vq: bool) -> f32 {
+pub fn shell_error_squared(raw: Points4, lossy: Points4, is_vq: bool) -> f32 {
     let [x, y, z, _] = vector_distance_squared3_x4(raw, lossy).to_array();
     if is_vq {
         return max_f(x, y);
@@ -567,7 +541,7 @@ pub(crate) fn shell_error_squared(raw: Points4, lossy: Points4, is_vq: bool) -> 
 }
 
 /// `rtm::vector_get_max_component` (SSE2 path).
-pub(crate) fn vector_max_component(v: [f32; 4]) -> f32 {
+pub fn vector_max_component(v: [f32; 4]) -> f32 {
     // max(xy, zw) then max(x, y) with the shuffles of RTM
     let zw_max = [max_f(v[0], v[2]), max_f(v[1], v[3])];
     max_f(zw_max[0], zw_max[1])
@@ -576,8 +550,9 @@ pub(crate) fn vector_max_component(v: [f32; 4]) -> f32 {
 // `rtm::matrix3x4f`, `rtm::vqv_mul` and `rtm::vqsf`
 
 /// `rtm::matrix3x4f`: three axes and a translation.
+#[expect(clippy::struct_field_names, reason = "the axis names of RTM")]
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Matrix3x4 {
+pub struct Matrix3x4 {
     pub x_axis: Vector4f,
     pub y_axis: Vector4f,
     pub z_axis: Vector4f,
@@ -585,15 +560,6 @@ pub(crate) struct Matrix3x4 {
 }
 
 impl Matrix3x4 {
-    pub fn identity() -> Self {
-        Self {
-            x_axis: Vector4f::new(1.0, 0.0, 0.0, 0.0),
-            y_axis: Vector4f::new(0.0, 1.0, 0.0, 0.0),
-            z_axis: Vector4f::new(0.0, 0.0, 1.0, 0.0),
-            w_axis: Vector4f::new(0.0, 0.0, 0.0, 1.0),
-        }
-    }
-
     /// `rtm::matrix_from_vqv`
     pub fn from_vqv(transform: &Vqvf) -> Self {
         let rotation = Matrix3x3::from_quat(transform.rotation);
@@ -632,7 +598,7 @@ impl Matrix3x4 {
 }
 
 /// `rtm::vector_normalize3(input, fallback)` with the default threshold.
-pub(crate) fn vector_normalize3_or(input: Vector4f, fallback: Vector4f) -> Vector4f {
+pub fn vector_normalize3_or(input: Vector4f, fallback: Vector4f) -> Vector4f {
     let len_sq = vector_dot3(input, input);
     if len_sq >= 1.0e-8 {
         input.div(Vector4f::splat(len_sq.sqrt()))
@@ -647,46 +613,43 @@ fn vector_all_near_zero3(input: Vector4f) -> bool {
 }
 
 /// `rtm_impl::quat_from_matrix`
-pub(crate) fn quat_from_matrix(x_axis: Vector4f, y_axis: Vector4f, z_axis: Vector4f) -> Quatf {
+pub fn quat_from_matrix(x_axis: Vector4f, y_axis: Vector4f, z_axis: Vector4f) -> Quatf {
     if vector_all_near_zero3(x_axis)
         || vector_all_near_zero3(y_axis)
         || vector_all_near_zero3(z_axis)
     {
         return Quatf::identity();
     }
-    let m = [x_axis.to_array(), y_axis.to_array(), z_axis.to_array()];
-    let trace = m[0][0] + m[1][1] + m[2][2];
+    let rows = [x_axis.to_array(), y_axis.to_array(), z_axis.to_array()];
+    let trace = rows[0][0] + rows[1][1] + rows[2][2];
     if trace > 0.0 {
         let trace_sqrt = (trace + 1.0).sqrt();
         let half_inv_trace = (1.0 / trace_sqrt) * 0.5;
-        let x = (m[1][2] - m[2][1]) * half_inv_trace;
-        let y = (m[2][0] - m[0][2]) * half_inv_trace;
-        let z = (m[0][1] - m[1][0]) * half_inv_trace;
+        let x = (rows[1][2] - rows[2][1]) * half_inv_trace;
+        let y = (rows[2][0] - rows[0][2]) * half_inv_trace;
+        let z = (rows[0][1] - rows[1][0]) * half_inv_trace;
         let w = trace_sqrt * 0.5;
         return Quatf::new(x, y, z, w).normalize();
     }
-    let mut best = 0;
-    if m[1][1] > m[0][0] {
-        best = 1;
-    }
-    if m[2][2] > m[best][best] {
+    let mut best = usize::from(rows[1][1] > rows[0][0]);
+    if rows[2][2] > rows[best][best] {
         best = 2;
     }
     let next = (best + 1) % 3;
     let next_next = (next + 1) % 3;
-    let pseudo_trace = 1.0 + m[best][best] - m[next][next] - m[next_next][next_next];
+    let pseudo_trace = 1.0 + rows[best][best] - rows[next][next] - rows[next_next][next_next];
     let pseudo_trace_sqrt = pseudo_trace.sqrt();
     let half_inv = (1.0 / pseudo_trace_sqrt) * 0.5;
     let mut values = [0.0_f32; 4];
     values[best] = pseudo_trace_sqrt * 0.5;
-    values[next] = half_inv * (m[best][next] + m[next][best]);
-    values[next_next] = half_inv * (m[best][next_next] + m[next_next][best]);
-    values[3] = half_inv * (m[next][next_next] - m[next_next][next]);
+    values[next] = half_inv * (rows[best][next] + rows[next][best]);
+    values[next_next] = half_inv * (rows[best][next_next] + rows[next_next][best]);
+    values[3] = half_inv * (rows[next][next_next] - rows[next_next][next]);
     Quatf::new(values[0], values[1], values[2], values[3]).normalize()
 }
 
 /// `rtm::vqv_mul`: with a negative scale, the product goes through matrices.
-pub(crate) fn vqv_mul(lhs: &Vqvf, rhs: &Vqvf) -> Vqvf {
+pub fn vqv_mul(lhs: &Vqvf, rhs: &Vqvf) -> Vqvf {
     let min_scale = vector_min(lhs.scale, rhs.scale);
     let scale = lhs.scale.mul(rhs.scale);
     let [mx, my, mz, _] = min_scale.to_array();
@@ -714,7 +677,7 @@ pub(crate) fn vqv_mul(lhs: &Vqvf, rhs: &Vqvf) -> Vqvf {
 }
 
 /// `rtm::vqs_mul`
-pub(crate) fn vqs_mul(lhs: &Vqsf, rhs: &Vqsf) -> Vqsf {
+pub fn vqs_mul(lhs: &Vqsf, rhs: &Vqsf) -> Vqsf {
     let rhs_scale = rhs.translation_scale.dup_w();
     let rotation = quat_mul(lhs.rotation, rhs.rotation);
     let translation = quat_mul_vector3(lhs.translation_scale.mul(rhs_scale), rhs.rotation)
@@ -727,7 +690,7 @@ pub(crate) fn vqs_mul(lhs: &Vqsf, rhs: &Vqsf) -> Vqsf {
 }
 
 /// `acl_impl::matrix_mul_point3_x4`
-pub(crate) fn matrix_mul_point3_x4(points: Points4, mtx: &Matrix3x4) -> Points4 {
+pub fn matrix_mul_point3_x4(points: Points4, mtx: &Matrix3x4) -> Points4 {
     let [px, py, pz] = points;
     let x = px.mul(mtx.x_axis.dup_x());
     let y = px.mul(mtx.x_axis.dup_y());

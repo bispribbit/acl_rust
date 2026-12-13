@@ -1,7 +1,11 @@
 //! Transform compression: port of `compress.transform.impl.h` and of the writers
 //! (`write_stream_data.h`, `write_range_data.h`, `write_segment_data.h`, `write_sub_track_types.h`).
+#![expect(
+    clippy::indexing_slicing,
+    reason = "hot path: bounds-checked access costs measurable speed against the C++ library; indices come from the clip layout"
+)]
 
-use std::rc::Rc;
+use alloc::rc::Rc;
 
 use super::clip_context::{
     ClipContext, SegmentContext, SpaceContext, TrackStream, compute_clip_shell_distances,
@@ -39,7 +43,7 @@ const RAW_BUFFER_HEADER_SIZE: u32 = 8;
 const TRACKS_HEADER_SIZE: u32 = 24;
 const TRANSFORM_HEADER_OFFSET: u32 = RAW_BUFFER_HEADER_SIZE + TRACKS_HEADER_SIZE;
 
-fn align_to(value: u32, alignment: u32) -> u32 {
+const fn align_to(value: u32, alignment: u32) -> u32 {
     value.div_ceil(alignment) * alignment
 }
 
@@ -97,7 +101,11 @@ fn has_trivial_default_values(track_list: &TrackArray, clip: &ClipContext) -> bo
         // `quat_near_identity(rotation, 0.0)`: acos(min(|w|, 1)) * 2 <= 0
         let abs_w = desc.default_value.rotation.to_vector().w().abs();
         let abs_w = if abs_w < 1.0 { abs_w } else { 1.0 };
-        if !(abs_w.acos() * 2.0 <= 0.0) {
+        // Also true when the angle is NaN
+        if !matches!(
+            (abs_w.acos() * 2.0).partial_cmp(&0.0),
+            Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
+        ) {
             return false;
         }
         if !near_equal3(desc.default_value.translation, 0.0) {
@@ -106,14 +114,7 @@ fn has_trivial_default_values(track_list: &TrackArray, clip: &ClipContext) -> bo
         all_scales_zero &= near_equal3(desc.default_value.scale, 0.0);
         all_scales_one &= near_equal3(desc.default_value.scale, 1.0);
     }
-    if clip.has_scale {
-        if default_scale == 0.0 && !all_scales_zero {
-            return false;
-        } else if !all_scales_one {
-            return false;
-        }
-    }
-    true
+    !(clip.has_scale && ((default_scale == 0.0 && !all_scales_zero) || !all_scales_one))
 }
 
 /// `get_packed_sample_size`
@@ -758,7 +759,7 @@ fn write_animated_track_data(
 }
 
 /// `compress_transform_track_list`
-pub(crate) fn compress_transform_track_list(
+pub fn compress_transform_track_list(
     track_list: &TrackArray,
     settings: &CompressionSettings,
     transform_base: TransformBase,
@@ -824,7 +825,6 @@ pub(crate) fn compress_transform_track_list(
     let (mut raw_clip, are_samples_valid) = ClipContext::new(
         track_list,
         settings.rotation_format,
-        additive_format,
         default_scale,
         false,
         space,
@@ -835,7 +835,6 @@ pub(crate) fn compress_transform_track_list(
     let (mut lossy_clip, _) = ClipContext::new(
         track_list,
         settings.rotation_format,
-        additive_format,
         default_scale,
         false,
         space,
@@ -846,7 +845,6 @@ pub(crate) fn compress_transform_track_list(
         let (base_clip, are_base_samples_valid) = ClipContext::new(
             base_tracks,
             settings.rotation_format,
-            additive_format,
             default_scale,
             true,
             TransformSpace::Local,
@@ -890,18 +888,18 @@ pub(crate) fn compress_transform_track_list(
     );
     select_dropped_rotation_components(
         &mut lossy_clip,
-        &segmenting_settings,
+        segmenting_settings,
         settings.rotation_format,
     );
     error_metric.set_clip_has_scale(lossy_clip.has_scale);
 
-    let mut clip_range_data_size_ = 0;
-    if range_reduction.any() {
+    let clip_range_data_size_ = if range_reduction.any() {
         normalize_clip_streams(&mut lossy_clip, range_reduction);
-        clip_range_data_size_ =
-            clip_range_data_size(&lossy_clip, range_reduction, settings.rotation_format);
-    }
-    segment_streams(&mut lossy_clip, &segmenting_settings);
+        clip_range_data_size(&lossy_clip, range_reduction, settings.rotation_format)
+    } else {
+        0
+    };
+    segment_streams(&mut lossy_clip, segmenting_settings);
     if range_reduction.any() && lossy_clip.segments.len() > 1 {
         extract_segment_bone_ranges(&mut lossy_clip);
         normalize_segment_streams(&mut lossy_clip, range_reduction);
@@ -925,7 +923,7 @@ pub(crate) fn compress_transform_track_list(
         settings.metadata.include_contributing_error = false;
     }
 
-    write_transform_buffer(
+    Ok(write_transform_buffer(
         track_list,
         &lossy_clip,
         &settings,
@@ -935,11 +933,11 @@ pub(crate) fn compress_transform_track_list(
         clip_range_data_size_,
         &output_bone_mapping,
         num_output_bones,
-    )
+    ))
 }
 
 /// The second half of `compress_transform_track_list`: lays out and writes the compressed tracks.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn write_transform_buffer(
     track_list: &TrackArray,
     clip: &ClipContext,
@@ -950,7 +948,7 @@ fn write_transform_buffer(
     clip_range_data_size: u32,
     output_bone_mapping: &[u32],
     num_output_bones: u32,
-) -> Result<Vec<u8>, CompressError> {
+) -> Vec<u8> {
     let num_segments = clip.segments.len() as u32;
     let has_trivial_defaults = has_trivial_default_values(track_list, clip);
     let constant_data_size = constant_data_size(clip);
@@ -978,13 +976,10 @@ fn write_transform_buffer(
     buffer_size = align_to(buffer_size, 4) + packed_sub_track_buffer_size;
     buffer_size = align_to(buffer_size, 4) + constant_data_size;
     buffer_size = align_to(buffer_size, 4) + clip_range_data_size;
-    let mut segment_sizes = Vec::with_capacity(num_segments as usize);
     for segment in &clip.segments {
-        let header_start = buffer_size;
         buffer_size += format_per_track_data_size;
         buffer_size = align_to(buffer_size, 2) + segment.range_data_size;
         buffer_size = align_to(buffer_size, 4) + segment.animated_data_size;
-        segment_sizes.push(buffer_size - header_start);
     }
 
     let metadata = settings.metadata;
@@ -1149,14 +1144,15 @@ fn write_transform_buffer(
 
     // write_segment_data: `get_segment_data` places the range data with the header values
     let has_uniform_scale_header = track_type == TrackType::Vqsf;
-    let mut segment_range_data_size = 0;
-    if num_segments > 1 {
+    let segment_range_data_size = if num_segments > 1 {
         let mut num_range_components = 6 * num_animated_variable_sub_tracks_padded;
         if has_uniform_scale_header && settings.scale_format.is_variable() {
             num_range_components -= 4 * num_animated_scales;
         }
-        segment_range_data_size = num_range_components;
-    }
+        num_range_components
+    } else {
+        0
+    };
     for (segment, &segment_data) in clip.segments.iter().zip(&segment_data_offsets) {
         let format_per_track_data = header + segment_data;
         let range_data = align_to(
@@ -1223,7 +1219,7 @@ fn write_transform_buffer(
     put_u32(&mut buffer, 0, buffer_size);
     let hash = hash32(&buffer[RAW_BUFFER_HEADER_SIZE as usize..]);
     put_u32(&mut buffer, 4, hash);
-    Ok(buffer)
+    buffer
 }
 
 /// `write_contributing_error`: one `keyframe_stripping_metadata_t` (20 bytes) per keyframe of the clip.

@@ -1,7 +1,12 @@
 //! Pre-processing of raw tracks before compression: port of `pre_process.h`, `pre_process.impl.h`,
 //! `pre_process.common.h`, `pre_process.scalar.h` and `pre_process.transform.h`.
+#![expect(
+    clippy::float_cmp,
+    reason = "bit-exact port: these comparisons are exact in the C++ library, a tolerance would change the output"
+)]
 
-use std::rc::Rc;
+use alloc::rc::Rc;
+use core::ops::Sub as _;
 
 use super::clip_context::{
     ClipContext, RigidShellMetadata, SpaceContext, clamp_scale_to_floor,
@@ -12,7 +17,7 @@ use super::metric::{ErrorMetric, TransformBase, Xform};
 use super::rtm::{vector_max, vector_min};
 use super::settings::{AdditiveClipFormat, TransformRuntimeType, TransformSpace};
 use super::topology::ClipTopology;
-use super::track::{Track, TrackSamples};
+use super::track::{ExtendedSample, Track, TrackSamples};
 use super::track_array::TrackArray;
 use super::transform_passes::{is_clip_looping, quat_ensure_positive_w};
 use crate::core::types::{INVALID_TRACK_INDEX, RotationFormat, SampleLoopingPolicy, TrackType};
@@ -104,7 +109,7 @@ struct PreProcessContext<'a> {
     space_context: Option<SpaceContext<'a>>,
 }
 
-impl<'a> PreProcessContext<'a> {
+impl PreProcessContext<'_> {
     fn base_default_scale(&self) -> f32 {
         self.settings.transform_base.default_scale()
     }
@@ -129,7 +134,6 @@ impl<'a> PreProcessContext<'a> {
                 ClipContext::new(
                     tracks,
                     RotationFormat::QuatfFull,
-                    AdditiveClipFormat::None,
                     1.0,
                     true,
                     TransformSpace::Local,
@@ -157,7 +161,6 @@ impl<'a> PreProcessContext<'a> {
         let (mut clip, _) = ClipContext::new(
             track_list,
             RotationFormat::QuatfFull,
-            base.format,
             base.default_scale(),
             false,
             track_list.transform_space(),
@@ -198,6 +201,10 @@ struct LossyTestContext {
     parent_object_transforms: Vec<Xform>,
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "inner loop of the lossy pre-process actions, as hot as the constant sub-track compaction; indices come from the clip topology"
+)]
 impl LossyTestContext {
     fn new(context: &mut PreProcessContext, track_list: &TrackArray) -> Self {
         let num_transforms = track_list.num_tracks() as usize;
@@ -232,7 +239,7 @@ impl LossyTestContext {
         let ti = track_index as usize;
         let shell = self.shell_metadata[ti];
         let parent_index = self.parent_indices[ti];
-        let track = &track_list.tracks()[ti];
+        let track = track_list.track(track_index);
         let precision_sq = shell.precision * shell.precision;
         let dirty = [track_index];
         for sample_index in 0..track_list.num_samples_per_track() {
@@ -275,7 +282,7 @@ impl LossyTestContext {
         if parent_index == INVALID_TRACK_INDEX {
             return; // The root has no parent: its local and object space transforms are equal
         }
-        let mut chain = std::mem::take(&mut self.chain_indices);
+        let mut chain = core::mem::take(&mut self.chain_indices);
         chain.clear();
         let mut chain_index = parent_index;
         while chain_index != INVALID_TRACK_INDEX {
@@ -375,34 +382,37 @@ fn are_samples_constant(
 // Access to the samples of the three transform track types
 
 fn rotation_at(track: &Track, sample_index: usize) -> Quatf {
-    match track.samples() {
-        TrackSamples::Vqv(v) => v[sample_index].rotation,
-        TrackSamples::Vq(v) => v[sample_index].rotation,
-        TrackSamples::Vqs(v) => v[sample_index].rotation,
-        _ => unreachable!("Expected a transform track"),
-    }
+    let rotation = match track.samples() {
+        TrackSamples::Vqv(v) => v.get(sample_index).map(|sample| sample.rotation),
+        TrackSamples::Vq(v) => v.get(sample_index).map(|sample| sample.rotation),
+        TrackSamples::Vqs(v) => v.get(sample_index).map(|sample| sample.rotation),
+        _ => None,
+    };
+    rotation.expect("a sample index within a transform track")
 }
 
+/// Calls `f` with every rotation of a transform track; other track types have none.
 fn for_each_rotation_mut(track: &mut Track, mut f: impl FnMut(&mut Quatf)) {
     match track.samples_mut() {
         TrackSamples::Vqv(v) => v.iter_mut().for_each(|s| f(&mut s.rotation)),
         TrackSamples::Vq(v) => v.iter_mut().for_each(|s| f(&mut s.rotation)),
         TrackSamples::Vqs(v) => v.iter_mut().for_each(|s| f(&mut s.rotation)),
-        _ => unreachable!("Expected a transform track"),
+        _ => {}
     }
 }
 
 /// `pre_process_get_sample_translation`: the translation, with the uniform scale in [w] for `vqsf`.
 fn translation_at(track: &Track, sample_index: usize) -> Vector4f {
-    match track.samples() {
-        TrackSamples::Vqv(v) => v[sample_index].translation,
-        TrackSamples::Vq(v) => v[sample_index].translation,
-        TrackSamples::Vqs(v) => v[sample_index].translation_scale,
-        _ => unreachable!("Expected a transform track"),
-    }
+    let translation = match track.samples() {
+        TrackSamples::Vqv(v) => v.get(sample_index).map(|sample| sample.translation),
+        TrackSamples::Vq(v) => v.get(sample_index).map(|sample| sample.translation),
+        TrackSamples::Vqs(v) => v.get(sample_index).map(|sample| sample.translation_scale),
+        _ => None,
+    };
+    translation.expect("a sample index within a transform track")
 }
 
-/// `pre_process_set_sample_translation` for every sample.
+/// `pre_process_set_sample_translation` for every sample; other track types have no translation.
 fn set_translations(track: &mut Track, translation: Vector4f) {
     match track.samples_mut() {
         TrackSamples::Vqv(v) => v.iter_mut().for_each(|s| s.translation = translation),
@@ -410,19 +420,18 @@ fn set_translations(track: &mut Track, translation: Vector4f) {
         TrackSamples::Vqs(v) => v
             .iter_mut()
             .for_each(|s| s.translation_scale = with_w(translation, s.translation_scale.w())),
-        _ => unreachable!("Expected a transform track"),
+        _ => {}
     }
 }
 
-/// `pre_process_set_sample_scale` for every sample.
+/// `pre_process_set_sample_scale` for every sample; `vqf` and non transform tracks have no scale.
 fn set_scales(track: &mut Track, scale: Vector4f) {
     match track.samples_mut() {
         TrackSamples::Vqv(v) => v.iter_mut().for_each(|s| s.scale = scale),
-        TrackSamples::Vq(_) => {}
         TrackSamples::Vqs(v) => v
             .iter_mut()
             .for_each(|s| s.translation_scale = with_w(s.translation_scale, scale.x())),
-        _ => unreachable!("Expected a transform track"),
+        _ => {}
     }
 }
 
@@ -438,7 +447,7 @@ fn sanitize_identity_rotation(rotation: Quatf) -> Quatf {
 /// `rtm::quat_near_equal(lhs, rhs, 0.0)`
 fn quat_equal_exact(lhs: Quatf, rhs: Quatf) -> bool {
     let (a, b) = (lhs.to_vector().to_array(), rhs.to_vector().to_array());
-    (0..4).all(|i| (a[i] - b[i]).abs() <= 0.0)
+    a.iter().zip(&b).all(|(a, b)| (a - b).abs() <= 0.0)
 }
 
 /// `pre_process_get_uniform_scale`
@@ -473,7 +482,7 @@ fn pre_process_sanitize_identity_rotations(
     let num_samples = track_list.num_samples_per_track() as usize;
     let mut test_context = LossyTestContext::new(context, track_list);
     for track_index in 0..track_list.num_tracks() {
-        let track = &track_list.tracks()[track_index as usize];
+        let track = track_list.track(track_index);
         let has_changes = (0..num_samples).any(|sample_index| {
             let rotation = rotation_at(track, sample_index);
             !quat_equal_exact(sanitize_identity_rotation(rotation), rotation)
@@ -503,7 +512,7 @@ fn pre_process_sanitize_identity_rotations(
 fn pre_process_ensure_quat_w_positive(track_list: &mut TrackArray) {
     for track in track_list.tracks_mut() {
         for_each_rotation_mut(track, |rotation| {
-            *rotation = quat_ensure_positive_w(*rotation)
+            *rotation = quat_ensure_positive_w(*rotation);
         });
     }
 }
@@ -511,58 +520,76 @@ fn pre_process_ensure_quat_w_positive(track_list: &mut TrackArray) {
 /// `vector_all_near_equal(lhs, rhs, threshold)` on 4 components
 fn all_near_equal4(lhs: Vector4f, rhs: Vector4f, threshold: f32) -> bool {
     let (a, b) = (lhs.to_array(), rhs.to_array());
-    (0..4).all(|i| (a[i] - b[i]).abs() <= threshold)
+    a.iter().zip(&b).all(|(a, b)| (a - b).abs() <= threshold)
 }
 
 fn scalar_sample_as_vector(samples: &TrackSamples, sample_index: usize) -> Vector4f {
-    match samples {
-        TrackSamples::Float1(v) => Vector4f::new(v[sample_index], 0.0, 0.0, 0.0),
-        TrackSamples::Float2(v) => Vector4f::new(v[sample_index][0], v[sample_index][1], 0.0, 0.0),
-        TrackSamples::Float3(v) => Vector4f::new(
-            v[sample_index][0],
-            v[sample_index][1],
-            v[sample_index][2],
-            0.0,
-        ),
-        TrackSamples::Float4(v) => {
-            let [x, y, z, w] = v[sample_index];
-            Vector4f::new(x, y, z, w)
-        }
-        TrackSamples::Float1Ex(v) => Vector4f::new(v[sample_index].value, 0.0, 0.0, 0.0),
-        TrackSamples::Float2Ex(v) => {
-            let [x, y] = v[sample_index].value;
+    let value = match samples {
+        TrackSamples::Float1(values) => values
+            .get(sample_index)
+            .map(|&x| Vector4f::new(x, 0.0, 0.0, 0.0)),
+        TrackSamples::Float2(values) => values
+            .get(sample_index)
+            .map(|&[x, y]| Vector4f::new(x, y, 0.0, 0.0)),
+        TrackSamples::Float3(values) => values
+            .get(sample_index)
+            .map(|&[x, y, z]| Vector4f::new(x, y, z, 0.0)),
+        TrackSamples::Float4(values) => values
+            .get(sample_index)
+            .map(|&[x, y, z, w]| Vector4f::new(x, y, z, w)),
+        TrackSamples::Float1Ex(values) => values
+            .get(sample_index)
+            .map(|sample| Vector4f::new(sample.value, 0.0, 0.0, 0.0)),
+        TrackSamples::Float2Ex(values) => values.get(sample_index).map(|sample| {
+            let [x, y] = sample.value;
             Vector4f::new(x, y, 0.0, 0.0)
-        }
-        TrackSamples::Float3Ex(v) => {
-            let [x, y, z] = v[sample_index].value;
+        }),
+        TrackSamples::Float3Ex(values) => values.get(sample_index).map(|sample| {
+            let [x, y, z] = sample.value;
             Vector4f::new(x, y, z, 0.0)
-        }
-        TrackSamples::Float4Ex(v) => {
-            let [x, y, z, w] = v[sample_index].value;
+        }),
+        TrackSamples::Float4Ex(values) => values.get(sample_index).map(|sample| {
+            let [x, y, z, w] = sample.value;
             Vector4f::new(x, y, z, w)
-        }
-        TrackSamples::Vector4Ex(v) => v[sample_index].value,
-        TrackSamples::Vector4(v) => v[sample_index],
-        _ => unreachable!("Expected a scalar track"),
-    }
+        }),
+        TrackSamples::Vector4Ex(values) => values.get(sample_index).map(|sample| sample.value),
+        TrackSamples::Vector4(values) => values.get(sample_index).copied(),
+        _ => None,
+    };
+    value.expect("a sample index within a scalar track")
 }
 
+/// Copies the sample `src` over the sample `dst`. An extended sample keeps its interpolator
+/// (`get_sample_value_ptr`).
 fn copy_sample(samples: &mut TrackSamples, src: usize, dst: usize) {
+    fn copy<T: Copy>(samples: &mut [T], src: usize, dst: usize) {
+        if let Some(&value) = samples.get(src)
+            && let Some(sample) = samples.get_mut(dst)
+        {
+            *sample = value;
+        }
+    }
+    fn copy_value<T: Copy>(samples: &mut [ExtendedSample<T>], src: usize, dst: usize) {
+        if let Some(value) = samples.get(src).map(|sample| sample.value)
+            && let Some(sample) = samples.get_mut(dst)
+        {
+            sample.value = value;
+        }
+    }
     match samples {
-        TrackSamples::Float1(v) => v[dst] = v[src],
-        TrackSamples::Float2(v) => v[dst] = v[src],
-        TrackSamples::Float3(v) => v[dst] = v[src],
-        TrackSamples::Float4(v) => v[dst] = v[src],
-        TrackSamples::Vector4(v) => v[dst] = v[src],
-        TrackSamples::Vqv(v) => v[dst] = v[src],
-        TrackSamples::Vq(v) => v[dst] = v[src],
-        TrackSamples::Vqs(v) => v[dst] = v[src],
-        // `get_sample_value_ptr`: an extended sample keeps its interpolator
-        TrackSamples::Float1Ex(v) => v[dst].value = v[src].value,
-        TrackSamples::Float2Ex(v) => v[dst].value = v[src].value,
-        TrackSamples::Float3Ex(v) => v[dst].value = v[src].value,
-        TrackSamples::Float4Ex(v) => v[dst].value = v[src].value,
-        TrackSamples::Vector4Ex(v) => v[dst].value = v[src].value,
+        TrackSamples::Float1(v) => copy(v, src, dst),
+        TrackSamples::Float2(v) => copy(v, src, dst),
+        TrackSamples::Float3(v) => copy(v, src, dst),
+        TrackSamples::Float4(v) => copy(v, src, dst),
+        TrackSamples::Vector4(v) => copy(v, src, dst),
+        TrackSamples::Vqv(v) => copy(v, src, dst),
+        TrackSamples::Vq(v) => copy(v, src, dst),
+        TrackSamples::Vqs(v) => copy(v, src, dst),
+        TrackSamples::Float1Ex(v) => copy_value(v, src, dst),
+        TrackSamples::Float2Ex(v) => copy_value(v, src, dst),
+        TrackSamples::Float3Ex(v) => copy_value(v, src, dst),
+        TrackSamples::Float4Ex(v) => copy_value(v, src, dst),
+        TrackSamples::Vector4Ex(v) => copy_value(v, src, dst),
     }
 }
 
@@ -636,7 +663,7 @@ fn pre_process_sanitize_constant_and_default_tracks_transform(
     let mut test_context = LossyTestContext::new(context, track_list);
     for track_index in 0..track_list.num_tracks() {
         let ti = track_index as usize;
-        let track = &track_list.tracks()[ti];
+        let track = track_list.track(track_index);
         let desc = *track.transform_desc().expect("Expected a transform track");
 
         let mut replace_rotation = false;
@@ -771,14 +798,18 @@ fn can_remove_scale(context: &mut PreProcessContext, track_list: &TrackArray) ->
     let num_samples = track_list.num_samples_per_track();
     let mut test_context = None;
     for track_index in 0..track_list.num_tracks() {
-        let track = &track_list.tracks()[track_index as usize];
+        let track = track_list.track(track_index);
         let identity = identity_scale.to_array();
         let is_identity = (0..num_samples).all(|sample_index| {
             let scale = track
                 .transform_sample(sample_index, identity_scale)
                 .scale
                 .to_array();
-            (0..3).all(|i| (scale[i] - identity[i]).abs() <= 0.0)
+            scale
+                .iter()
+                .zip(&identity)
+                .take(3)
+                .all(|(scale, identity)| (scale - identity).abs() <= 0.0)
         });
         if is_identity {
             continue; // The samples have no scale
@@ -838,7 +869,7 @@ fn can_use_uniform_scale(context: &mut PreProcessContext, track_list: &TrackArra
 }
 
 /// `pre_process_get_scale_rank`
-fn scale_rank(track_type: TrackType) -> u32 {
+const fn scale_rank(track_type: TrackType) -> u32 {
     match track_type {
         TrackType::Vqf => 0,
         TrackType::Vqsf => 1,
@@ -873,7 +904,7 @@ fn pre_process_convert_transform_type(
     let sample_rate = track_list.sample_rate();
     let tracks: Vec<Track> = (0..track_list.num_tracks() as usize)
         .map(|track_index| {
-            let track = &track_list.tracks()[track_index];
+            let track = track_list.track(track_index as u32);
             let mut desc = transform_track_desc(track_list, track_index, identity_scale);
             let transforms = (0..num_samples)
                 .map(|sample_index| track.transform_sample(sample_index, identity_scale));
@@ -938,7 +969,7 @@ pub fn pre_process_track_list(
     )?;
     // The runtime error metric of pre-processing uses the selection with scale
     error_metric.set_clip_has_scale(true);
-    let _ = source_type;
+    _ = source_type;
 
     if track_list.is_empty() || track_list.num_samples_per_track() == 0 {
         return Ok(()); // No tracks or no samples, nothing to do
@@ -1001,7 +1032,7 @@ pub fn pre_process_track_list(
 }
 
 /// `rtm::vector_set_w`
-fn with_w(v: Vector4f, w: f32) -> Vector4f {
-    let [x, y, z, _] = v.to_array();
+fn with_w(vector: Vector4f, w: f32) -> Vector4f {
+    let [x, y, z, _] = vector.to_array();
     Vector4f::new(x, y, z, w)
 }

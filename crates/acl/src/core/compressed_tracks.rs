@@ -4,6 +4,10 @@
 //! A [`CompressedTracks`] is a view over a 16 byte aligned buffer that holds the same bytes as the
 //! C++ `compressed_tracks`. The headers are read in place with unaligned-safe little endian reads
 //! for the cold accessors, and with raw pointers on the decompression hot path.
+#![expect(
+    clippy::inline_always,
+    reason = "hot path: mirrors the C++ forced inlining; without it the compiler may not inline across the decompression and bit rate search loops"
+)]
 
 use core::fmt;
 
@@ -121,7 +125,7 @@ impl AlignedBuffer {
         }
     }
 
-    pub fn as_bytes(&self) -> &[u8] {
+    pub const fn as_bytes(&self) -> &[u8] {
         // SAFETY: `Block` is a plain array of bytes without padding; the blocks are contiguous
         // and hold at least `len` bytes.
         unsafe { core::slice::from_raw_parts(self.blocks.as_ptr().cast::<u8>(), self.len) }
@@ -161,11 +165,14 @@ impl<'a> CompressedTracks<'a> {
     }
 
     /// `make_compressed_tracks` followed by `is_valid(check_hash)`.
+    ///
+    /// # Errors
+    /// When the buffer is too small, has the wrong tag or version, or fails the hash check.
     pub fn new(bytes: &'a [u8], check_hash: bool) -> Result<Self, CompressedTracksError> {
         if bytes.len() < SUB_HEADER_OFFSET {
             return Err(CompressedTracksError::BufferTooSmall);
         }
-        if (bytes.as_ptr() as usize) % COMPRESSED_TRACKS_ALIGNMENT != 0 {
+        if !(bytes.as_ptr() as usize).is_multiple_of(COMPRESSED_TRACKS_ALIGNMENT) {
             return Err(CompressedTracksError::InvalidAlignment);
         }
 
@@ -384,7 +391,7 @@ impl<'a> CompressedTracks<'a> {
         calculate_finite_duration(num_samples, self.sample_rate())
     }
 
-    fn optional_metadata_offset(&self) -> usize {
+    const fn optional_metadata_offset(&self) -> usize {
         self.bytes.len() - OPTIONAL_METADATA_HEADER_SIZE
     }
 

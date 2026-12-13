@@ -29,7 +29,8 @@ const METADATA_PARENT_TRACK_INDICES: usize = 2;
 fn read_f32(bytes: &[u8], offset: usize) -> f32 {
     bytes
         .get(offset..offset + 4)
-        .map_or(0.0, |b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map_or(0.0, f32::from_le_bytes)
 }
 
 /// `compressed_tracks::get_track_description` of a scalar track.
@@ -224,7 +225,7 @@ fn sample_all<S: DecompressionSettings>(
     let mut context = DecompressionContext::<S>::new();
     context
         .initialize(tracks)
-        .map_err(|_| ConvertError::CannotDecompress)?;
+        .map_err(|_error: crate::decompression::InitializeError| ConvertError::CannotDecompress)?;
     let num_samples = tracks.num_samples_per_track();
     let sample_rate = tracks.sample_rate();
     let duration = tracks.finite_duration(tracks.looping_policy());
@@ -353,7 +354,7 @@ pub fn convert_to_track_array(tracks: CompressedTracks<'_>) -> Result<TrackArray
                 .zip(&track_samples)
                 .for_each(|(d, s)| *d = s.1.to_array()),
             TrackSamples::Vector4(v) => {
-                v.iter_mut().zip(&track_samples).for_each(|(d, s)| *d = s.1)
+                v.iter_mut().zip(&track_samples).for_each(|(d, s)| *d = s.1);
             }
             TrackSamples::Float1Ex(v) => {
                 v.iter_mut()
@@ -364,7 +365,7 @@ pub fn convert_to_track_array(tracks: CompressedTracks<'_>) -> Result<TrackArray
                             value: s.1.x(),
                             interpolator: interpolator(i),
                         };
-                    })
+                    });
             }
             TrackSamples::Float2Ex(v) => {
                 v.iter_mut()
@@ -375,7 +376,7 @@ pub fn convert_to_track_array(tracks: CompressedTracks<'_>) -> Result<TrackArray
                             value: [s.1.x(), s.1.y()],
                             interpolator: interpolator(i),
                         };
-                    })
+                    });
             }
             TrackSamples::Float3Ex(v) => {
                 v.iter_mut()
@@ -386,7 +387,7 @@ pub fn convert_to_track_array(tracks: CompressedTracks<'_>) -> Result<TrackArray
                             value: [s.1.x(), s.1.y(), s.1.z()],
                             interpolator: interpolator(i),
                         };
-                    })
+                    });
             }
             TrackSamples::Float4Ex(v) => {
                 v.iter_mut()
@@ -397,7 +398,7 @@ pub fn convert_to_track_array(tracks: CompressedTracks<'_>) -> Result<TrackArray
                             value: s.1.to_array(),
                             interpolator: interpolator(i),
                         };
-                    })
+                    });
             }
             TrackSamples::Vector4Ex(v) => {
                 v.iter_mut()
@@ -408,7 +409,7 @@ pub fn convert_to_track_array(tracks: CompressedTracks<'_>) -> Result<TrackArray
                             value: s.1,
                             interpolator: interpolator(i),
                         };
-                    })
+                    });
             }
             TrackSamples::Vqv(v) => v.iter_mut().zip(&track_samples).for_each(|(d, s)| *d = s.0),
             TrackSamples::Vq(v) => v.iter_mut().zip(&track_samples).for_each(|(d, s)| {

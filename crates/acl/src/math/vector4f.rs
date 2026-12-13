@@ -4,10 +4,22 @@
 //! results are bit-exact with the C++ library. In particular, `mul_add` is a multiply then an add
 //! (two roundings), not a fused multiply-add, because the reference build (x86-64-v2) has no FMA.
 //!
-//! On x86_64 the types wrap `__m128`. Other targets use a scalar fallback with the same rounding.
+//! On `x86_64` the types wrap `__m128`. Other targets use a scalar fallback with the same rounding.
+#![expect(
+    clippy::cast_ptr_alignment,
+    reason = "every cast pointer is read with read_unaligned, _mm_loadu_* or _mm_loadl_epi64, which accept any alignment"
+)]
+#![expect(
+    clippy::inline_always,
+    reason = "hot path: mirrors the C++ forced inlining; without it the compiler may not inline across the decompression and bit rate search loops"
+)]
 
 #[cfg(target_arch = "x86_64")]
-use core::arch::x86_64::*;
+use core::arch::x86_64::{
+    __m128, _MM_FROUND_NO_EXC, _MM_FROUND_TO_ZERO, _mm_add_ps, _mm_and_ps, _mm_andnot_ps,
+    _mm_cmpge_ps, _mm_cvtss_f32, _mm_loadu_ps, _mm_movehl_ps, _mm_movelh_ps, _mm_or_ps,
+    _mm_round_ps, _mm_set_ps1, _mm_shuffle_ps, _mm_sub_ps, _mm_unpackhi_ps, _mm_unpacklo_ps,
+};
 
 /// A 4-wide float vector (`rtm::vector4f`).
 #[cfg(target_arch = "x86_64")]
@@ -27,7 +39,11 @@ pub type Mask4f = Vector4f;
 #[cfg(target_arch = "x86_64")]
 mod imp {
     use super::{_mm_and_ps, _mm_andnot_ps, _mm_or_ps, Vector4f};
-    use core::arch::x86_64::*;
+    use core::arch::x86_64::{
+        _mm_add_ps, _mm_blendv_ps, _mm_cmpeq_ps, _mm_cmpge_ps, _mm_cmple_ps, _mm_cmplt_ps,
+        _mm_cmpneq_ps, _mm_div_ps, _mm_movemask_ps, _mm_mul_ps, _mm_set_ps, _mm_set_ps1,
+        _mm_sqrt_ps, _mm_storeu_ps, _mm_sub_ps, _mm_xor_ps,
+    };
 
     #[inline(always)]
     pub fn set(x: f32, y: f32, z: f32, w: f32) -> Vector4f {
@@ -238,6 +254,10 @@ impl Vector4f {
     ///
     /// # Safety
     /// `ptr` must be valid for reads of 16 bytes.
+    #[expect(
+        clippy::same_name_method,
+        reason = "`rtm::vector_load`; the vector track trait of the compression also loads"
+    )]
     #[inline(always)]
     pub unsafe fn load(ptr: *const u8) -> Self {
         #[cfg(target_arch = "x86_64")]
@@ -317,50 +337,35 @@ impl Vector4f {
     }
 
     #[inline(always)]
-    pub fn add(self, rhs: Self) -> Self {
-        imp::add(self, rhs)
-    }
-
-    #[inline(always)]
-    pub fn sub(self, rhs: Self) -> Self {
-        imp::sub(self, rhs)
-    }
-
-    #[inline(always)]
-    pub fn mul(self, rhs: Self) -> Self {
-        imp::mul(self, rhs)
-    }
-
-    #[inline(always)]
+    #[must_use]
     pub fn mul_scalar(self, rhs: f32) -> Self {
         imp::mul(self, Self::splat(rhs))
     }
 
-    #[inline(always)]
-    pub fn div(self, rhs: Self) -> Self {
-        imp::div(self, rhs)
-    }
-
     /// `vector_mul_add(v0, v1, v2)` = `(v0 * v1) + v2`, two roundings.
     #[inline(always)]
+    #[must_use]
     pub fn mul_add(self, v1: Self, v2: Self) -> Self {
         imp::add(imp::mul(self, v1), v2)
     }
 
     /// `vector_mul_add(v0, s1, v2)` = `(v0 * s1) + v2`, two roundings.
     #[inline(always)]
+    #[must_use]
     pub fn mul_add_scalar(self, s1: f32, v2: Self) -> Self {
         imp::add(imp::mul(self, Self::splat(s1)), v2)
     }
 
     /// `vector_neg_mul_sub(v0, v1, v2)` = `v2 - (v0 * v1)`, two roundings.
     #[inline(always)]
+    #[must_use]
     pub fn neg_mul_sub(self, v1: Self, v2: Self) -> Self {
         imp::sub(v2, imp::mul(self, v1))
     }
 
     /// `vector_neg_mul_sub(v0, s1, v2)` = `v2 - (v0 * s1)`, two roundings.
     #[inline(always)]
+    #[must_use]
     pub fn neg_mul_sub_scalar(self, s1: f32, v2: Self) -> Self {
         imp::sub(v2, imp::mul(self, Self::splat(s1)))
     }
@@ -378,69 +383,75 @@ impl Vector4f {
     }
 
     #[inline(always)]
+    #[must_use]
     pub fn sqrt(self) -> Self {
         imp::sqrt(self)
     }
 
     #[inline(always)]
+    #[must_use]
     pub fn abs(self) -> Self {
         imp::and(self, Self::splat_bits(0x7FFF_FFFF))
     }
 
     #[inline(always)]
-    pub fn neg(self) -> Self {
-        imp::xor(self, Self::splat_bits(0x8000_0000))
-    }
-
-    #[inline(always)]
+    #[must_use]
     pub fn and(self, rhs: Self) -> Self {
         imp::and(self, rhs)
     }
 
     #[inline(always)]
+    #[must_use]
     pub fn or(self, rhs: Self) -> Self {
         imp::or(self, rhs)
     }
 
     #[inline(always)]
+    #[must_use]
     pub fn xor(self, rhs: Self) -> Self {
         imp::xor(self, rhs)
     }
 
     /// `!self & rhs`
     #[inline(always)]
+    #[must_use]
     pub fn and_not(self, rhs: Self) -> Self {
         imp::and_not(self, rhs)
     }
 
     #[inline(always)]
-    pub fn equal(self, rhs: Self) -> Mask4f {
+    #[must_use]
+    pub fn equal(self, rhs: Self) -> Self {
         imp::equal(self, rhs)
     }
 
     #[inline(always)]
-    pub fn not_equal(self, rhs: Self) -> Mask4f {
+    #[must_use]
+    pub fn not_equal(self, rhs: Self) -> Self {
         imp::not_equal(self, rhs)
     }
 
     #[inline(always)]
-    pub fn less_than(self, rhs: Self) -> Mask4f {
+    #[must_use]
+    pub fn less_than(self, rhs: Self) -> Self {
         imp::less_than(self, rhs)
     }
 
     #[inline(always)]
-    pub fn less_equal(self, rhs: Self) -> Mask4f {
+    #[must_use]
+    pub fn less_equal(self, rhs: Self) -> Self {
         imp::less_equal(self, rhs)
     }
 
     #[inline(always)]
-    pub fn greater_equal(self, rhs: Self) -> Mask4f {
+    #[must_use]
+    pub fn greater_equal(self, rhs: Self) -> Self {
         imp::greater_equal(self, rhs)
     }
 
     /// `vector_select(mask, if_true, if_false)`
     #[inline(always)]
-    pub fn select(mask: Mask4f, if_true: Self, if_false: Self) -> Self {
+    pub fn select(mask: Self, if_true: Self, if_false: Self) -> Self {
         imp::select(mask, if_true, if_false)
     }
 
@@ -455,6 +466,7 @@ impl Vector4f {
     }
 
     #[inline(always)]
+    #[must_use]
     pub fn mask_not(self) -> Self {
         imp::xor(self, Self::splat_bits(0xFFFF_FFFF))
     }
@@ -480,27 +492,32 @@ impl Vector4f {
     }
 
     #[inline(always)]
+    #[must_use]
     pub fn dup_x(self) -> Self {
         Self::shuffle::<0x00>(self, self)
     }
 
     #[inline(always)]
+    #[must_use]
     pub fn dup_y(self) -> Self {
         Self::shuffle::<0x55>(self, self)
     }
 
     #[inline(always)]
+    #[must_use]
     pub fn dup_z(self) -> Self {
         Self::shuffle::<0xAA>(self, self)
     }
 
     #[inline(always)]
+    #[must_use]
     pub fn dup_w(self) -> Self {
         Self::shuffle::<0xFF>(self, self)
     }
 
     /// `vector_round_symmetric`: rounds half away from zero.
     #[inline(always)]
+    #[must_use]
     pub fn round_symmetric(self) -> Self {
         #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
         {
@@ -559,6 +576,53 @@ pub fn transpose_4x4(r0: Vector4f, r1: Vector4f, r2: Vector4f, r3: Vector4f) -> 
     }
 }
 
+// Arithmetic operators, as RTM's `vector_add`, `vector_sub`, `vector_mul`, `vector_div` and `vector_neg`.
+
+impl core::ops::Add for Vector4f {
+    type Output = Self;
+
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        imp::add(self, rhs)
+    }
+}
+
+impl core::ops::Sub for Vector4f {
+    type Output = Self;
+
+    #[inline(always)]
+    fn sub(self, rhs: Self) -> Self {
+        imp::sub(self, rhs)
+    }
+}
+
+impl core::ops::Mul for Vector4f {
+    type Output = Self;
+
+    #[inline(always)]
+    fn mul(self, rhs: Self) -> Self {
+        imp::mul(self, rhs)
+    }
+}
+
+impl core::ops::Div for Vector4f {
+    type Output = Self;
+
+    #[inline(always)]
+    fn div(self, rhs: Self) -> Self {
+        imp::div(self, rhs)
+    }
+}
+
+impl core::ops::Neg for Vector4f {
+    type Output = Self;
+
+    #[inline(always)]
+    fn neg(self) -> Self {
+        imp::xor(self, Self::splat_bits(0x8000_0000))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,8 +632,8 @@ mod tests {
         let a = Vector4f::new(1.0, -2.0, 3.5, 0.25);
         let b = Vector4f::new(0.5, 4.0, -1.0, 8.0);
         let c = Vector4f::new(10.0, 20.0, 30.0, 40.0);
-        assert_eq!(a.add(b).to_array(), [1.5, 2.0, 2.5, 8.25]);
-        assert_eq!(a.mul(b).to_array(), [0.5, -8.0, -3.5, 2.0]);
+        assert_eq!((a + b).to_array(), [1.5, 2.0, 2.5, 8.25]);
+        assert_eq!((a * b).to_array(), [0.5, -8.0, -3.5, 2.0]);
         assert_eq!(a.mul_add(b, c).to_array(), [10.5, 12.0, 26.5, 42.0]);
         assert_eq!(a.neg_mul_sub(b, c).to_array(), [9.5, 28.0, 33.5, 38.0]);
         assert_eq!(a.abs().to_array(), [1.0, 2.0, 3.5, 0.25]);

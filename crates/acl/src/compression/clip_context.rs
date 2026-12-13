@@ -1,7 +1,20 @@
 //! The state of a transform compression: port of `clip_context.h`, `segment_context.h`,
 //! `track_stream.h`, `transform_space_context.h` and the clip part of `rigid_shell_utils.h`.
+#![expect(
+    clippy::float_cmp,
+    reason = "bit-exact port: these comparisons are exact in the C++ library, a tolerance would change the output"
+)]
+#![expect(
+    clippy::inline_always,
+    reason = "hot path: mirrors the C++ forced inlining; without it the compiler may not inline across the decompression and bit rate search loops"
+)]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "hot path: bounds-checked access costs measurable speed against the C++ library; indices come from the clip layout"
+)]
 
-use std::rc::Rc;
+use alloc::rc::Rc;
+use core::ops::{Add as _, Sub as _};
 
 use super::metric::{TransformBase, TransformBaseAdapter, apply_additive_to_base};
 use super::rtm::{quat_mul, vector_length3, vector_max, vector_min};
@@ -18,19 +31,19 @@ use crate::math::transform::{Vqvf, quat_is_finite, quat_is_normalized, vector_is
 use crate::math::{Quatf, Vector4f};
 
 /// `k_invalid_bit_rate`
-pub(crate) const INVALID_BIT_RATE: u8 = 0xFF;
+pub const INVALID_BIT_RATE: u8 = 0xFF;
 
 /// The format of a track stream (`track_format8`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StreamFormat {
+pub enum StreamFormat {
     Rotation(RotationFormat),
     Vector(VectorFormat),
 }
 
 /// The samples of a sub-track, each `sample_size` bytes (`track_stream`).
 #[derive(Clone, Debug)]
-pub(crate) struct TrackStream {
-    samples: Vec<u8>,
+pub struct TrackStream {
+    pub samples: Vec<u8>,
     pub num_samples_allocated: u32,
     pub num_samples: u32,
     pub sample_size: u32,
@@ -61,19 +74,6 @@ impl TrackStream {
         }
     }
 
-    /// A stream with no samples, the default value of the C++ streams.
-    pub fn empty(format: StreamFormat) -> Self {
-        Self {
-            samples: Vec::new(),
-            num_samples_allocated: 0,
-            num_samples: 0,
-            sample_size: 0,
-            sample_rate: 0.0,
-            format,
-            bit_rate: 0,
-        }
-    }
-
     /// `duplicate`: only the live samples are copied.
     pub fn duplicate(&self) -> Self {
         let size = self.sample_size as usize * self.num_samples as usize;
@@ -86,21 +86,21 @@ impl TrackStream {
         }
     }
 
-    pub fn rotation_format(&self) -> RotationFormat {
+    pub const fn rotation_format(&self) -> RotationFormat {
         match self.format {
             StreamFormat::Rotation(format) => format,
             StreamFormat::Vector(_) => RotationFormat::QuatfFull,
         }
     }
 
-    pub fn vector_format(&self) -> VectorFormat {
+    pub const fn vector_format(&self) -> VectorFormat {
         match self.format {
             StreamFormat::Vector(format) => format,
             StreamFormat::Rotation(_) => VectorFormat::Vector3fFull,
         }
     }
 
-    pub fn is_bit_rate_variable(&self) -> bool {
+    pub const fn is_bit_rate_variable(&self) -> bool {
         self.bit_rate != INVALID_BIT_RATE
     }
 
@@ -156,7 +156,7 @@ impl TrackStream {
     }
 
     /// `strip_last_sample`
-    pub fn strip_last_sample(&mut self) {
+    pub const fn strip_last_sample(&mut self) {
         if self.num_samples_allocated <= 1 {
             return;
         }
@@ -166,7 +166,7 @@ impl TrackStream {
 
 /// `track_stream_range`
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct TrackStreamRange {
+pub struct TrackStreamRange {
     pub min: Vector4f,
     pub max: Vector4f,
     pub extent: Vector4f,
@@ -199,10 +199,6 @@ impl TrackStreamRange {
         }
     }
 
-    pub fn center(&self) -> Vector4f {
-        self.extent.mul_add_scalar(0.5, self.min)
-    }
-
     pub fn is_constant(&self, threshold: f32) -> bool {
         let (min, max, extent) = (
             self.min.to_array(),
@@ -219,7 +215,7 @@ impl TrackStreamRange {
 
 /// `transform_range`
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct TransformRange {
+pub struct TransformRange {
     pub rotation: TrackStreamRange,
     pub translation: TrackStreamRange,
     pub scale: TrackStreamRange,
@@ -227,7 +223,7 @@ pub(crate) struct TransformRange {
 
 /// The sub-tracks of a transform in a segment (`transform_streams`).
 #[derive(Clone, Debug)]
-pub(crate) struct TransformStreams {
+pub struct TransformStreams {
     pub default_value: Vqvf,
     pub constant_rotation: Vector4f,
     pub constant_translation: Vector4f,
@@ -248,34 +244,14 @@ pub(crate) struct TransformStreams {
 }
 
 impl TransformStreams {
-    pub fn is_stripped_from_output(&self) -> bool {
+    pub const fn is_stripped_from_output(&self) -> bool {
         self.output_index == INVALID_TRACK_INDEX
-    }
-
-    /// `duplicate`: the dropped component is not copied.
-    pub fn duplicate(&self) -> Self {
-        Self {
-            rotations: self.rotations.duplicate(),
-            translations: self.translations.duplicate(),
-            scales: self.scales.duplicate(),
-            rotation_dropped_component: 3,
-            ..self.clone_header()
-        }
-    }
-
-    fn clone_header(&self) -> Self {
-        Self {
-            rotations: TrackStream::empty(self.rotations.format),
-            translations: TrackStream::empty(self.translations.format),
-            scales: TrackStream::empty(self.scales.format),
-            ..*self
-        }
     }
 }
 
 /// `keyframe_stripping_metadata_t`
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct KeyframeStrippingMetadata {
+pub struct KeyframeStrippingMetadata {
     /// Clip relative keyframe index, segment relative until `sort_contributing_error`
     pub keyframe_index: u32,
     pub segment_index: u32,
@@ -306,13 +282,11 @@ impl KeyframeStrippingMetadata {
 
 /// `segment_context`
 #[derive(Clone, Debug, Default)]
-pub(crate) struct SegmentContext {
+pub struct SegmentContext {
     pub bone_streams: Vec<TransformStreams>,
     pub ranges: Vec<TransformRange>,
     pub contributing_error: Vec<KeyframeStrippingMetadata>,
-    pub num_samples_allocated: u32,
     pub num_samples: u32,
-    pub num_bones: u32,
     pub clip_sample_offset: u32,
     pub segment_index: u32,
     pub hard_keyframes: u32,
@@ -325,13 +299,11 @@ pub(crate) struct SegmentContext {
     pub animated_pose_bit_size: u32,
     pub animated_data_size: u32,
     pub range_data_size: u32,
-    pub segment_data_size: u32,
-    pub total_header_size: u32,
 }
 
 /// `transform_metadata`
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct TransformMetadata {
+pub struct TransformMetadata {
     /// The leaf chain that holds this transform (`transform_chain`), an index in `leaf_transform_chains`.
     pub transform_chain: Option<u32>,
     pub parent_index: u32,
@@ -341,7 +313,7 @@ pub(crate) struct TransformMetadata {
 
 /// `rigid_shell_metadata_t`
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct RigidShellMetadata {
+pub struct RigidShellMetadata {
     pub local_shell_distance: f32,
     pub precision: f32,
     pub dominant_transform_index: u32,
@@ -362,7 +334,7 @@ impl RigidShellMetadata {
 }
 
 /// `clamp_scale_to_floor`: a scale with a magnitude below the floor gets the signed floor.
-pub(crate) fn clamp_scale_to_floor(scale: Vector4f, scale_floor: Vector4f) -> Vector4f {
+pub fn clamp_scale_to_floor(scale: Vector4f, scale_floor: Vector4f) -> Vector4f {
     let s = scale.to_array();
     let f = scale_floor.to_array();
     let lane = |i: usize| {
@@ -378,7 +350,7 @@ pub(crate) fn clamp_scale_to_floor(scale: Vector4f, scale_floor: Vector4f) -> Ve
 
 /// `clip_context`
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ClipContext {
+pub struct ClipContext {
     pub segments: Vec<SegmentContext>,
     pub ranges: Vec<TransformRange>,
     pub metadata: Vec<TransformMetadata>,
@@ -390,12 +362,10 @@ pub(crate) struct ClipContext {
     pub contributing_error: Vec<KeyframeStrippingMetadata>,
     pub rotation_dropped_components: Vec<u8>,
     pub num_bones: u32,
-    pub num_samples_allocated: u32,
     pub num_samples: u32,
     pub sample_rate: f32,
     pub duration: f32,
     pub looping_policy: SampleLoopingPolicy,
-    pub additive_format: AdditiveClipFormat,
     pub default_scale: f32,
     pub playback_scale: f32,
     pub are_rotations_normalized: bool,
@@ -403,43 +373,15 @@ pub(crate) struct ClipContext {
     pub are_scales_normalized: bool,
     pub has_scale: bool,
     pub has_uniform_scale: bool,
-    pub has_additive_base: bool,
     pub has_stripped_keyframes: bool,
     pub num_leaf_transforms: u32,
-    pub decomp_touched_bytes: u32,
-    pub decomp_touched_cache_lines: u32,
-}
-
-impl Default for SampleLoopingPolicy {
-    fn default() -> Self {
-        Self::Clamp
-    }
 }
 
 impl ClipContext {
-    pub fn num_segments(&self) -> u32 {
-        self.segments.len() as u32
-    }
-
-    /// `get_bone_chain`: the transforms of the leaf chain of `bone_index`, up to `bone_index`.
-    pub fn bone_chain(&self, bone_index: u32) -> impl Iterator<Item = u32> + '_ {
-        let chain = self.metadata[bone_index as usize]
-            .transform_chain
-            .map_or(
-                &[][..],
-                |leaf| &self.leaf_transform_chains[leaf as usize][..],
-            );
-        chain
-            .iter()
-            .copied()
-            .take_while(move |&index| index <= bone_index)
-    }
-
     /// `initialize_clip_context`: returns the context and whether all the samples are finite.
     pub fn new(
         track_list: &TrackArray,
         rotation_format: RotationFormat,
-        additive_format: AdditiveClipFormat,
         default_scale: f32,
         is_additive_base: bool,
         space: TransformSpace,
@@ -522,9 +464,7 @@ impl ClipContext {
 
         let segment = SegmentContext {
             bone_streams,
-            num_samples_allocated: num_samples,
             num_samples,
-            num_bones: num_transforms,
             ..Default::default()
         };
 
@@ -533,17 +473,14 @@ impl ClipContext {
             metadata,
             sorted_transforms_parent_first: (0..num_transforms).collect(),
             num_bones: num_transforms,
-            num_samples_allocated: num_samples,
             num_samples,
             sample_rate,
             duration: track_list.finite_duration(),
             looping_policy: track_list.looping_policy(),
-            additive_format,
             default_scale: clip_default_scale,
             playback_scale: track_list.playback_scale(),
             has_scale: true, // Scale detection is handled during sub-track compacting
             has_uniform_scale: !track_list.is_empty() && track_list.track_type() == TrackType::Vqsf,
-            has_additive_base: additive_format != AdditiveClipFormat::None,
             ..Default::default()
         };
 
@@ -596,7 +533,7 @@ impl ClipContext {
 }
 
 /// `get_transform_track_desc`: `vqf` tracks use `vq_scale`, `vqsf` tracks a uniform scale.
-pub(crate) fn transform_track_desc(
+pub fn transform_track_desc(
     track_list: &TrackArray,
     transform_index: usize,
     vq_scale: Vector4f,
@@ -612,7 +549,7 @@ pub(crate) fn transform_track_desc(
 }
 
 /// `transform_space_context_t`: the space of the clip and the poses of its additive base.
-pub(crate) struct SpaceContext<'a> {
+pub struct SpaceContext<'a> {
     space: TransformSpace,
     base_format: AdditiveClipFormat,
     base_adapter: Option<&'a dyn TransformBaseAdapter>,
@@ -693,7 +630,7 @@ impl<'a> SpaceContext<'a> {
         result
     }
 
-    pub fn space(&self) -> TransformSpace {
+    pub const fn space(&self) -> TransformSpace {
         self.space
     }
 
@@ -735,7 +672,7 @@ impl<'a> SpaceContext<'a> {
 }
 
 /// `get_base_sample_time`
-pub(crate) fn base_sample_time(
+pub fn base_sample_time(
     clip_sample_time: f32,
     clip_duration: f32,
     num_base_samples: u32,
@@ -749,7 +686,7 @@ pub(crate) fn base_sample_time(
 }
 
 /// `get_uniform_sample_key` without a segment: the nearest sample.
-pub(crate) fn uniform_sample_key(num_samples: u32, sample_rate: f32, sample_time: f32) -> u32 {
+pub fn uniform_sample_key(num_samples: u32, sample_rate: f32, sample_time: f32) -> u32 {
     let samples = find_linear_interpolation_samples_with_sample_rate(
         num_samples,
         sample_rate,
@@ -785,33 +722,14 @@ fn sort_transforms_parent_first(parent_indices: &[u32]) -> Vec<u32> {
             }
         }
         if order.len() == num_sorted_before {
-            for transform_index in 0..num_transforms {
-                if !is_sorted[transform_index] {
+            for (transform_index, &sorted) in is_sorted.iter().enumerate() {
+                if !sorted {
                     order.push(transform_index as u32);
                 }
             }
         }
     }
     order
-}
-
-/// `mul_in_space`
-pub(crate) fn mul_in_space(space: TransformSpace, transform: &Vqvf, parent_object: &Vqvf) -> Vqvf {
-    if space == TransformSpace::MeshRotation {
-        let mut local = *transform;
-        local.rotation =
-            quat_mul(transform.rotation, parent_object.rotation.conjugate()).normalize();
-        let product = super::rtm::vqv_mul(&local, parent_object);
-        return Vqvf {
-            rotation: transform.rotation,
-            ..product
-        };
-    }
-    let product = super::rtm::vqv_mul(transform, parent_object);
-    Vqvf {
-        rotation: product.rotation.normalize(),
-        ..product
-    }
 }
 
 /// Converts a local pose into `space` in place, with the parents first (`sort_transforms_parent_first` and
@@ -852,7 +770,7 @@ fn local_to_space(space: TransformSpace, pose: &mut [Vqvf], parent_indices: &[u3
 const MIN_SCALE_FLOOR_THRESHOLD: f32 = 1.0e-4;
 
 /// `compute_clip_shell_distances` with the clip context adapter.
-pub(crate) fn compute_clip_shell_distances(
+pub fn compute_clip_shell_distances(
     raw_clip: &ClipContext,
     space_context: &SpaceContext,
 ) -> Vec<RigidShellMetadata> {
@@ -954,18 +872,18 @@ pub(crate) fn compute_clip_shell_distances(
 
 /// `rtm::scalar_max` (SSE: `a > b ? a : b`).
 #[inline(always)]
-pub(crate) fn scalar_max(lhs: f32, rhs: f32) -> f32 {
+pub fn scalar_max(lhs: f32, rhs: f32) -> f32 {
     if lhs > rhs { lhs } else { rhs }
 }
 
 /// `rtm::scalar_min` (SSE: `a < b ? a : b`).
 #[inline(always)]
-pub(crate) fn scalar_min(lhs: f32, rhs: f32) -> f32 {
+pub fn scalar_min(lhs: f32, rhs: f32) -> f32 {
     if lhs < rhs { lhs } else { rhs }
 }
 
 impl SpaceContext<'_> {
-    pub fn num_base_samples(&self) -> u32 {
+    pub const fn num_base_samples(&self) -> u32 {
         self.num_base_samples
     }
 

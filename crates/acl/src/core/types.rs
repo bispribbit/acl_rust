@@ -1,6 +1,10 @@
 //! Enums of the compressed format. The values are serialized: they must match the C++ library.
 
 /// Identifies a raw buffer type (`buffer_tag32`).
+#[expect(
+    clippy::enum_variant_names,
+    reason = "the buffer tag names of the C++ library"
+)]
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BufferTag {
@@ -102,6 +106,10 @@ impl TrackType {
 }
 
 /// Rotation sub-track format (`rotation_format8`).
+#[expect(
+    clippy::enum_variant_names,
+    reason = "the rotation format names of the C++ library"
+)]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RotationFormat {
@@ -212,10 +220,11 @@ impl VectorFormat {
 }
 
 /// How sample times past the last sample behave (`sample_looping_policy`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SampleLoopingPolicy {
     /// Also known as non-looping.
+    #[default]
     Clamp = 0,
     Wrap = 1,
     AsCompressed = 2,

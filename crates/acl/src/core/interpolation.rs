@@ -1,6 +1,14 @@
 //! Port of `acl/core/interpolation_utils.h`.
 //!
 //! The float operations are in the same order as the C++ code, thus the results are bit-exact.
+#![expect(
+    clippy::neg_cmp_op_on_partial_ord,
+    reason = "hot path: the negated comparisons keep the NaN behavior of the C++ comparisons they port"
+)]
+#![expect(
+    clippy::inline_always,
+    reason = "hot path: mirrors the C++ forced inlining; without it the compiler may not inline across the decompression and bit rate search loops"
+)]
 
 use super::types::{SampleLoopingPolicy, SampleRoundingPolicy};
 

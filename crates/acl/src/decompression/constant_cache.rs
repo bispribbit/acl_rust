@@ -1,5 +1,13 @@
 //! Port of `acl/decompression/impl/constant_track_cache.transform.h` (unpacking variant 1, the
 //! SSE path without AVX).
+#![expect(
+    clippy::cast_ptr_alignment,
+    reason = "every cast pointer is read with read_unaligned, _mm_loadu_* or _mm_loadl_epi64, which accept any alignment"
+)]
+#![expect(
+    clippy::inline_always,
+    reason = "hot path: mirrors the C++ forced inlining; without it the compiler may not inline across the decompression and bit rate search loops"
+)]
 
 use core::mem::MaybeUninit;
 
@@ -53,15 +61,15 @@ fn rebuild_constant_rotations_x4<S: DecompressionSettings>(
 
 /// `constant_track_cache_read_cursor_v0`
 #[derive(Default)]
-pub(crate) struct ReadCursor {
+pub struct ReadCursor {
     cache_read_index: u32,
 }
 
 /// `constant_track_cache_v0`
-pub(crate) struct ConstantTrackCache {
-    cached_rotations: MaybeUninit<[Quatf; CACHE_SIZE as usize]>,
-    cache_write_index: u32,
-    num_left_to_unpack: u32,
+pub struct ConstantTrackCache {
+    pub cached_rotations: MaybeUninit<[Quatf; CACHE_SIZE as usize]>,
+    pub cache_write_index: u32,
+    pub num_left_to_unpack: u32,
     pub constant_data_rotations: *const u8,
     pub constant_data_translations: *const u8,
     pub constant_data_scales: *const u8,
@@ -105,7 +113,7 @@ impl ConstantTrackCache {
     }
 
     #[inline(always)]
-    fn cache_ptr(&mut self, index: u32) -> *mut Quatf {
+    const fn cache_ptr(&mut self, index: u32) -> *mut Quatf {
         self.cached_rotations
             .as_mut_ptr()
             .cast::<Quatf>()
@@ -321,7 +329,7 @@ impl ConstantTrackCache {
 
     /// `consume_rotation`
     #[inline(always)]
-    pub fn consume_rotation(&self, read_cursor: &mut ReadCursor) -> Quatf {
+    pub const fn consume_rotation(&self, read_cursor: &mut ReadCursor) -> Quatf {
         let cache_read_index = read_cursor.cache_read_index;
         read_cursor.cache_read_index += 1;
         // SAFETY: the entry was written by `unpack_rotation_group` before it is consumed.
@@ -386,7 +394,7 @@ impl ConstantTrackCache {
 /// # Safety
 /// `cache_ptr` must be valid for writes of 4 rotations.
 #[inline(always)]
-pub(crate) unsafe fn write_transposed(
+pub unsafe fn write_transposed(
     cache_ptr: *mut Quatf,
     xxxx: Vector4f,
     yyyy: Vector4f,

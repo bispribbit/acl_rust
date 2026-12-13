@@ -12,9 +12,14 @@
 //! - A bone starts at the end of its parent: the local translation is
 //!   `parent.direction * parent.length`. The root translation comes from the AMC file.
 //! - Lengths are in ASF units (`:units length`), converted to centimeters.
+#![expect(
+    clippy::suboptimal_flops,
+    reason = "the converted clips must match the published data set, computed without fused multiply-adds"
+)]
 
+use core::fmt::Write as _;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, anyhow, bail};
@@ -188,7 +193,7 @@ fn parse_asf(text: &str) -> anyhow::Result<Skeleton> {
             continue;
         };
         if let Some(name) = first.strip_prefix(':') {
-            section = name.to_owned();
+            name.clone_into(&mut section);
             continue;
         }
         let rest = tokens.get(1..).unwrap_or_default();
@@ -196,13 +201,17 @@ fn parse_asf(text: &str) -> anyhow::Result<Skeleton> {
             "units" => match first {
                 "length" => length_unit = parse_f64(rest.first().copied().unwrap_or("1"))?,
                 "angle" => {
-                    angle_is_degrees = rest.first().is_none_or(|unit| unit.starts_with("deg"))
+                    angle_is_degrees = rest.first().is_none_or(|unit| unit.starts_with("deg"));
                 }
                 _ => {}
             },
             "root" => match first {
                 "order" => root_order = rest.join(" "),
-                "axis" => root_axis_order = rest.first().copied().unwrap_or("XYZ").to_owned(),
+                "axis" => rest
+                    .first()
+                    .copied()
+                    .unwrap_or("XYZ")
+                    .clone_into(&mut root_axis_order),
                 "orientation" => {
                     for (dst, token) in root_orientation.iter_mut().zip(rest) {
                         *dst = parse_f64(token)?;
@@ -231,7 +240,11 @@ fn parse_asf(text: &str) -> anyhow::Result<Skeleton> {
                         continue;
                     };
                     match first {
-                        "name" => bone.name = rest.first().copied().unwrap_or_default().to_owned(),
+                        "name" => rest
+                            .first()
+                            .copied()
+                            .unwrap_or_default()
+                            .clone_into(&mut bone.name),
                         "direction" => {
                             for (dst, token) in bone.direction.iter_mut().zip(rest) {
                                 *dst = parse_f64(token)?;
@@ -251,13 +264,11 @@ fn parse_asf(text: &str) -> anyhow::Result<Skeleton> {
                     }
                 }
             },
-            "hierarchy" => {
-                if first != "begin" && first != "end" {
-                    hierarchy.push((
-                        first.to_owned(),
-                        rest.iter().map(|&child| child.to_owned()).collect(),
-                    ));
-                }
+            "hierarchy" if first != "begin" && first != "end" => {
+                hierarchy.push((
+                    first.to_owned(),
+                    rest.iter().map(|&child| child.to_owned()).collect(),
+                ));
             }
             _ => {}
         }
@@ -553,6 +564,25 @@ fn collect_jobs(subjects_dir: &Path, out_dir: &Path) -> anyhow::Result<Vec<Job>>
     Ok(jobs)
 }
 
+/// Converts one clip, parsing its skeleton the first time a thread meets it.
+fn convert_job(
+    skeletons: &mut HashMap<PathBuf, Skeleton>,
+    job: &Job,
+    sample_rate: u32,
+) -> anyhow::Result<()> {
+    if !skeletons.contains_key(&job.asf) {
+        let text = std::fs::read_to_string(&job.asf)?;
+        skeletons.insert(
+            job.asf.clone(),
+            parse_asf(&text).with_context(|| format!("{}", job.asf.display()))?,
+        );
+    }
+    let skeleton = skeletons
+        .get(&job.asf)
+        .ok_or_else(|| anyhow!("missing skeleton"))?;
+    convert_clip(skeleton, &job.amc, &job.out, sample_rate)
+}
+
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (Some(subjects_dir), Some(out_dir)) = (args.first(), args.get(1)) else {
@@ -568,32 +598,19 @@ fn main() -> anyhow::Result<()> {
     let jobs = collect_jobs(Path::new(subjects_dir), &out_dir)?;
     println!("Converting {} clips ...", jobs.len());
 
-    let num_threads = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let failures = std::sync::atomic::AtomicUsize::new(0);
+    let num_threads = std::thread::available_parallelism().map_or(8, core::num::NonZero::get);
+    let next = AtomicUsize::new(0);
+    let failures = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..num_threads {
             scope.spawn(|| {
                 let mut skeletons: HashMap<PathBuf, Skeleton> = HashMap::new();
                 loop {
-                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let index = next.fetch_add(1, Ordering::Relaxed);
                     let Some(job) = jobs.get(index) else { break };
-                    let result = (|| -> anyhow::Result<()> {
-                        if !skeletons.contains_key(&job.asf) {
-                            let text = std::fs::read_to_string(&job.asf)?;
-                            skeletons.insert(
-                                job.asf.clone(),
-                                parse_asf(&text)
-                                    .with_context(|| format!("{}", job.asf.display()))?,
-                            );
-                        }
-                        let skeleton = skeletons
-                            .get(&job.asf)
-                            .ok_or_else(|| anyhow!("missing skeleton"))?;
-                        convert_clip(skeleton, &job.amc, &job.out, sample_rate)
-                    })();
+                    let result = convert_job(&mut skeletons, job, sample_rate);
                     if let Err(error) = result {
-                        failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        failures.fetch_add(1, Ordering::Relaxed);
                         eprintln!("{}: {error:#}", job.amc.display());
                     }
                 }
@@ -601,7 +618,7 @@ fn main() -> anyhow::Result<()> {
         }
     });
 
-    let failed = failures.load(std::sync::atomic::Ordering::Relaxed);
+    let failed = failures.load(Ordering::Relaxed);
     println!("Done: {} converted, {failed} failed", jobs.len() - failed);
     Ok(())
 }

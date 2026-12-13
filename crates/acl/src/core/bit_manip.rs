@@ -2,6 +2,10 @@
 //!
 //! The Rust intrinsics compile to `popcnt`, `lzcnt`/`bsr`, `tzcnt`/`bsf`, and `andn` when the
 //! target supports them, as the C++ code does.
+#![expect(
+    clippy::inline_always,
+    reason = "hot path: mirrors the C++ forced inlining; without it the compiler may not inline across the decompression and bit rate search loops"
+)]
 
 #[inline(always)]
 pub const fn count_set_bits_u8(value: u8) -> u8 {

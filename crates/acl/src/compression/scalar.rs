@@ -4,6 +4,14 @@
 //!
 //! The C++ code works on `rtm::vector4f`. Each lane is an independent IEEE operation (no FMA in
 //! the target ISA), thus the same arithmetic on `[f32; 4]` gives the same bits.
+#![expect(
+    clippy::neg_cmp_op_on_partial_ord,
+    reason = "hot path: the negated comparisons keep the NaN behavior of the C++ comparisons they port"
+)]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "hot path: bounds-checked access costs measurable speed against the C++ library; indices come from the clip layout"
+)]
 
 use super::compress::CompressError;
 use super::metadata::{write_track_descriptions, write_track_list_name, write_track_names};
@@ -110,7 +118,7 @@ fn max4(a: V4, b: V4) -> V4 {
 }
 
 /// `vector_round_symmetric` (SSE4 path): rounds half away from zero.
-pub(crate) fn round_symmetric(value: f32) -> f32 {
+pub fn round_symmetric(value: f32) -> f32 {
     let sign = value.to_bits() & 0x8000_0000;
     let integer_part = value.trunc();
     let abs_fraction = (value - integer_part).abs();
@@ -187,7 +195,7 @@ impl<'a> Context<'a> {
         (context, are_samples_valid)
     }
 
-    fn num_tracks(&self) -> usize {
+    const fn num_tracks(&self) -> usize {
         self.tracks.len()
     }
 
@@ -284,6 +292,10 @@ impl<'a> Context<'a> {
     }
 
     /// `quantize_tracks`
+    #[expect(
+        clippy::excessive_nesting,
+        reason = "hot loop of the scalar bit rate search, kept in the shape of the C++ code it ports"
+    )]
     fn quantize_tracks(&mut self, scalar_format: ScalarFormat) {
         self.bit_rates = vec![u8::MAX; self.num_tracks()];
         for track_index in 0..self.num_tracks() {
@@ -479,7 +491,7 @@ impl<'a> Context<'a> {
 
 /// Writes values MSB first into a zeroed buffer (what `memcpy_bits` does with big endian values).
 #[derive(Default)]
-pub(crate) struct BitWriter {
+pub struct BitWriter {
     pub bytes: Vec<u8>,
     pub num_bits: u64,
 }
@@ -500,7 +512,7 @@ impl BitWriter {
     }
 }
 
-fn align4(value: usize) -> usize {
+const fn align4(value: usize) -> usize {
     value.next_multiple_of(4)
 }
 
@@ -509,7 +521,7 @@ fn put_u32(buffer: &mut [u8], offset: usize, value: u32) {
 }
 
 /// `compress_scalar_track_list`
-pub(crate) fn compress_scalar_track_list(
+pub fn compress_scalar_track_list(
     track_list: &TrackArray,
     settings: &CompressionSettings,
 ) -> Result<Vec<u8>, CompressError> {

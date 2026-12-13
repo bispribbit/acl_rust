@@ -1,4 +1,8 @@
 //! Port of `acl/core/track_writer.h`: decompression writes each sub-track through a writer.
+#![expect(
+    clippy::inline_always,
+    reason = "hot path: mirrors the C++ forced inlining; without it the compiler may not inline across the decompression and bit rate search loops"
+)]
 
 use crate::core::types::SampleRoundingPolicy;
 use crate::math::{Quatf, Vector4f};

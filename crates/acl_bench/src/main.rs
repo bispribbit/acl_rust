@@ -12,9 +12,10 @@
     reason = "rdtsc timing and volatile cache flushing, as cpp_reference does"
 )]
 
-use std::hint::black_box;
+use core::hint::black_box;
+use core::time::Duration;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use acl::core::{AlignedBuffer, CompressedTracks, SampleLoopingPolicy, SampleRoundingPolicy};
 use acl::decompression::{
@@ -36,7 +37,7 @@ fn clip_name(path: &Path) -> String {
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     name.strip_suffix(".acl")
-        .map_or(name.clone(), str::to_owned)
+        .map_or_else(|| name.clone(), str::to_owned)
 }
 
 /// The clips of the arguments: files, and the `*.acl` files of directories in name order.
@@ -105,9 +106,9 @@ impl Fnv1a64 {
     }
 
     fn add_track(&mut self, writer: &PoseWriter, track_index: usize) {
-        let rotation = writer.rotations[track_index].to_vector();
-        let translation = writer.translations[track_index];
-        let scale = writer.scales[track_index];
+        let rotation = track_value(&writer.rotations, track_index).to_vector();
+        let translation = track_value(&writer.translations, track_index);
+        let scale = track_value(&writer.scales, track_index);
         for value in [
             rotation.x(),
             rotation.y(),
@@ -129,6 +130,23 @@ impl Fnv1a64 {
 /// stores them.
 struct DumpWriter(PoseWriter);
 
+impl DumpWriter {
+    fn set_value(&mut self, track_index: u32, value: Vector4f) {
+        *self
+            .0
+            .translations
+            .get_mut(track_index as usize)
+            .expect("a track index within the pose") = value;
+    }
+}
+
+/// The value of a track of a pose.
+fn track_value<T: Copy>(values: &[T], track_index: usize) -> T {
+    *values
+        .get(track_index)
+        .expect("a track index within the pose")
+}
+
 impl TrackWriter for DumpWriter {
     fn write_rotation(&mut self, track_index: u32, rotation: Quatf) {
         self.0.write_rotation(track_index, rotation);
@@ -143,23 +161,23 @@ impl TrackWriter for DumpWriter {
     }
 
     fn write_float1(&mut self, track_index: u32, value: f32) {
-        self.0.translations[track_index as usize] = Vector4f::splat(value);
+        self.set_value(track_index, Vector4f::splat(value));
     }
 
     fn write_float2(&mut self, track_index: u32, value: Vector4f) {
-        self.0.translations[track_index as usize] = value;
+        self.set_value(track_index, value);
     }
 
     fn write_float3(&mut self, track_index: u32, value: Vector4f) {
-        self.0.translations[track_index as usize] = value;
+        self.set_value(track_index, value);
     }
 
     fn write_float4(&mut self, track_index: u32, value: Vector4f) {
-        self.0.translations[track_index as usize] = value;
+        self.set_value(track_index, value);
     }
 
     fn write_vector4(&mut self, track_index: u32, value: Vector4f) {
-        self.0.translations[track_index as usize] = value;
+        self.set_value(track_index, value);
     }
 }
 
@@ -174,7 +192,7 @@ impl Fnv1a64 {
         if num_scalar_components == 0 {
             self.add_track(&writer.0, track_index);
         } else {
-            let value = writer.0.translations[track_index];
+            let value = track_value(&writer.0.translations, track_index);
             for component in [value.x(), value.y(), value.z(), value.w()]
                 .into_iter()
                 .take(num_scalar_components)
@@ -264,7 +282,7 @@ fn dump<S: DecompressionSettings>(clips: &[PathBuf]) -> anyhow::Result<()> {
 struct Lcg(u64);
 
 impl Lcg {
-    fn next(&mut self) -> u32 {
+    const fn next(&mut self) -> u32 {
         self.0 = self
             .0
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -299,10 +317,10 @@ fn bench_sample_times(duration: f32, order: u32) -> Vec<f32> {
 fn median(mut values: Vec<f64>) -> f64 {
     values.sort_by(f64::total_cmp);
     let mid = values.len() / 2;
-    if values.len() % 2 != 0 {
-        values[mid]
-    } else {
-        (values[mid - 1] + values[mid]) * 0.5
+    match (values.get(mid.wrapping_sub(1)), values.get(mid)) {
+        (Some(&low), Some(&high)) if values.len().is_multiple_of(2) => f64::midpoint(low, high),
+        (_, Some(&value)) => value,
+        _ => f64::NAN,
     }
 }
 
@@ -352,7 +370,10 @@ impl PageAlignedClip {
             std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
         let mut storage = vec![0_u8; bytes.len() + 8192];
         let offset = storage.as_ptr().align_offset(4096);
-        storage[offset..offset + bytes.len()].copy_from_slice(&bytes);
+        storage
+            .get_mut(offset..offset + bytes.len())
+            .context("cannot align the clip")?
+            .copy_from_slice(&bytes);
         Ok(Self {
             storage,
             offset,
@@ -361,7 +382,9 @@ impl PageAlignedClip {
     }
 
     fn as_bytes(&self) -> &[u8] {
-        &self.storage[self.offset..self.offset + self.len]
+        self.storage
+            .get(self.offset..self.offset + self.len)
+            .unwrap_or_default()
     }
 }
 
@@ -463,23 +486,32 @@ fn main() -> anyhow::Result<()> {
         Some((command, rest)) if command == "dump" => {
             // --all: the settings that support every format and feature, instead of the defaults
             if rest.first().is_some_and(|arg| arg == "--all") {
-                dump::<AllFeaturesDecompressionSettings>(&collect_clips(&rest[1..])?)
+                dump::<AllFeaturesDecompressionSettings>(&collect_clips(
+                    rest.get(1..).unwrap_or_default(),
+                )?)
             } else {
                 dump::<DefaultTransformDecompressionSettings>(&collect_clips(rest)?)
             }
         }
         Some((command, rest)) if command == "bench" => {
             let cold = rest.first().is_some_and(|arg| arg == "--cold");
-            bench(&collect_clips(if cold { &rest[1..] } else { rest })?, cold)
+            let clips = if cold {
+                rest.get(1..).unwrap_or_default()
+            } else {
+                rest
+            };
+            bench(&collect_clips(clips)?, cold)
         }
-        Some((command, rest)) if command == "compress" && rest.len() >= 3 => {
-            let mut files = collect_clips(&rest[2..])?;
-            for path in raw::collect_sjson(&rest[2..])? {
+        Some((command, [mode, out_dir, inputs @ ..]))
+            if command == "compress" && !inputs.is_empty() =>
+        {
+            let mut files = collect_clips(inputs)?;
+            for path in raw::collect_sjson(inputs)? {
                 if !path.is_dir() && !files.contains(&path) {
                     files.push(path);
                 }
             }
-            raw::compress(&rest[0], &rest[1], &files)
+            raw::compress(mode, out_dir, &files)
         }
         Some((command, rest)) if command == "convert" => raw::convert(&collect_clips(rest)?),
         Some((command, rest)) if command == "read_raw" => raw::read_raw(&raw::collect_sjson(rest)?),

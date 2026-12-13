@@ -237,6 +237,10 @@ impl Default for CompressionDatabaseSettings {
 }
 
 impl CompressionDatabaseSettings {
+    /// Checks the chunk size and tier proportions.
+    ///
+    /// # Errors
+    /// The reason the settings are not valid.
     pub fn is_valid(&self) -> Result<(), &'static str> {
         if self.max_chunk_size < 4 * 1024 {
             return Err("max_chunk_size must be greater or equal to 4 KB");
@@ -289,6 +293,10 @@ impl CompressionKeyframeStrippingSettings {
         self.proportion > 0.0 || self.threshold > 0.0 || self.strip_trivial
     }
 
+    /// Checks the proportion and threshold.
+    ///
+    /// # Errors
+    /// The reason the settings are not valid.
     pub fn is_valid(&self) -> Result<(), &'static str> {
         if !self.proportion.is_finite() || self.proportion < 0.0 || self.proportion > 1.0 {
             return Err("proportion must be in the range [0.0, 1.0]");
@@ -357,6 +365,10 @@ impl CompressionSettings {
         }
     }
 
+    /// Checks the keyframe stripping settings and their combination with the database settings.
+    ///
+    /// # Errors
+    /// The reason the settings are not valid.
     pub fn is_valid(&self) -> Result<(), &'static str> {
         self.keyframe_stripping.is_valid()?;
         if self.keyframe_stripping.is_enabled() && self.enable_database_support {

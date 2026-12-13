@@ -3,7 +3,7 @@
 
 #![allow(clippy::unreadable_literal)]
 
-pub(crate) static LOCAL_BIT_RATE_PERMUTATIONS_1_DOF: [[u8; 1]; 25] = [
+pub static LOCAL_BIT_RATE_PERMUTATIONS_1_DOF: [[u8; 1]; 25] = [
     [0],
     [1],
     [2],
@@ -31,7 +31,7 @@ pub(crate) static LOCAL_BIT_RATE_PERMUTATIONS_1_DOF: [[u8; 1]; 25] = [
     [24],
 ];
 
-pub(crate) static LOCAL_BIT_RATE_PERMUTATIONS_2_DOF: [[u8; 2]; 625] = [
+pub static LOCAL_BIT_RATE_PERMUTATIONS_2_DOF: [[u8; 2]; 625] = [
     [0, 0],
     [0, 1],
     [1, 0],
@@ -659,7 +659,7 @@ pub(crate) static LOCAL_BIT_RATE_PERMUTATIONS_2_DOF: [[u8; 2]; 625] = [
     [24, 24],
 ];
 
-pub(crate) static LOCAL_BIT_RATE_PERMUTATIONS_3_DOF: [[u8; 3]; 15625] = [
+pub static LOCAL_BIT_RATE_PERMUTATIONS_3_DOF: [[u8; 3]; 15625] = [
     [0, 0, 0],
     [0, 0, 1],
     [0, 1, 0],

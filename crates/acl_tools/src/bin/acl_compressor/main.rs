@@ -111,7 +111,10 @@ struct Cli {
 }
 
 fn parse_output(value: &str) -> Result<PathBuf, String> {
-    if value.ends_with(".acl") {
+    if Path::new(value)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("acl"))
+    {
         Ok(PathBuf::from(value))
     } else {
         Err("Binary output file must be an ACL binary file of the form: [*.acl]".to_owned())
@@ -169,7 +172,9 @@ fn read_config(
     let version = parser
         .read_f64("version")
         .ok_or_else(|| anyhow!("Missing config version"))?;
-    if version != 2.0 {
+    #[expect(clippy::float_cmp, reason = "the C++ tool accepts exactly version 2.0")]
+    let is_supported_version = version == 2.0;
+    if !is_supported_version {
         bail!("Unsupported version: {version}");
     }
     let algorithm_name = parser
@@ -227,7 +232,7 @@ fn read_config(
         "constant_scale_threshold",
         "error_threshold",
     ] {
-        let _ = parser.try_read_f64(key, 0.0);
+        _ = parser.try_read_f64(key, 0.0);
     }
     let (regression_error_threshold, _) = parser.try_read_f64("regression_error_threshold", 0.0);
 
@@ -338,7 +343,7 @@ fn read_config(
 struct BuiltinBaseAdapter(AdditiveClipFormat);
 
 impl TransformBaseAdapter for BuiltinBaseAdapter {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "acl_compressor_builtin_base_adapter_t"
     }
 
@@ -357,41 +362,43 @@ impl TransformBaseAdapter for BuiltinBaseAdapter {
 
 /// A sample of a transform track as a `vqvf`: a VQ track has a scale of 1.0, a VQS track its uniform scale in [xyz].
 fn read_vqv(samples: &TrackSamples, sample_index: usize) -> Vqvf {
-    match samples {
-        TrackSamples::Vqv(v) => v[sample_index],
-        TrackSamples::Vq(v) => Vqvf {
-            rotation: v[sample_index].rotation,
-            translation: v[sample_index].translation,
+    let sample = match samples {
+        TrackSamples::Vqv(v) => v.get(sample_index).copied(),
+        TrackSamples::Vq(v) => v.get(sample_index).map(|sample| Vqvf {
+            rotation: sample.rotation,
+            translation: sample.translation,
             scale: Vector4f::splat(1.0),
-        },
-        TrackSamples::Vqs(v) => Vqvf {
-            rotation: v[sample_index].rotation,
-            translation: v[sample_index].translation_scale,
-            scale: v[sample_index].translation_scale.dup_w(),
-        },
-        _ => unreachable!("Expected a transform track"),
-    }
+        }),
+        TrackSamples::Vqs(v) => v.get(sample_index).map(|sample| Vqvf {
+            rotation: sample.rotation,
+            translation: sample.translation_scale,
+            scale: sample.translation_scale.dup_w(),
+        }),
+        _ => None,
+    };
+    sample.expect("a sample of a transform track")
 }
 
 /// Writes a `vqvf` into a sample: a VQ track drops the scale, a VQS track keeps the [x] scale.
 fn write_vqv(samples: &mut TrackSamples, sample_index: usize, transform: &Vqvf) {
-    match samples {
-        TrackSamples::Vqv(v) => v[sample_index] = *transform,
-        TrackSamples::Vq(v) => {
-            v[sample_index] = Vqf {
+    let [x, y, z, _] = transform.translation.to_array();
+    let written = match samples {
+        TrackSamples::Vqv(v) => v.get_mut(sample_index).map(|sample| *sample = *transform),
+        TrackSamples::Vq(v) => v.get_mut(sample_index).map(|sample| {
+            *sample = Vqf {
                 rotation: transform.rotation,
                 translation: transform.translation,
             };
-        }
-        TrackSamples::Vqs(v) => {
-            let [x, y, z, _] = transform.translation.to_array();
-            v[sample_index] = Vqsf {
+        }),
+        TrackSamples::Vqs(v) => v.get_mut(sample_index).map(|sample| {
+            *sample = Vqsf {
                 rotation: transform.rotation,
                 translation_scale: Vector4f::new(x, y, z, transform.scale.x()),
             };
-        }
-        _ => unreachable!("Expected a transform track"),
-    }
+        }),
+        _ => None,
+    };
+    assert!(written.is_some(), "a sample of a transform track");
 }
 
 /// The bind transform of a track: its default value, with the scale of its track type.
@@ -485,7 +492,11 @@ fn create_additive_base_clip(
             write_vqv(track.samples_mut(), sample_index, &additive);
         }
 
-        let base_transform = local_bind_pose.map_or(bind, |pose| pose[bone_index]);
+        let base_transform = local_bind_pose.map_or(bind, |pose| {
+            *pose
+                .get(bone_index)
+                .expect("a bind pose transform per bone")
+        });
         base_tracks.push(Track::new_vqvf(
             TrackDescTransform::default(),
             vec![base_transform],
@@ -526,7 +537,7 @@ fn run(mut options: Options) -> anyhow::Result<()> {
             .map_err(|err| anyhow!("Invalid input binary track list: {err:?}"))?;
         is_transform = tracks.track_type().is_transform();
         let track_list = convert_to_track_array(tracks)
-            .map_err(|_| anyhow!("Failed to convert input binary track list"))?;
+            .map_err(|err| anyhow!("Failed to convert input binary track list: {err:?}"))?;
         if is_transform {
             transform_tracks = track_list;
         } else {
@@ -607,7 +618,7 @@ fn run(mut options: Options) -> anyhow::Result<()> {
 
     // The option and the config replace the playback scale of the clip file, scalar tracks do not use it
     if let Some(playback_scale) = options.playback_scale {
-        if !(playback_scale > 0.0) || !playback_scale.is_finite() {
+        if !(playback_scale.is_finite() && playback_scale > 0.0) {
             bail!("The playback scale must be positive and finite");
         }
         transform_tracks.set_playback_scale(playback_scale);
@@ -616,8 +627,7 @@ fn run(mut options: Options) -> anyhow::Result<()> {
     let mut transform_runtime_type = TransformRuntimeType::Automatic;
     if is_transform {
         // Convert a local space clip without a base into mesh or mesh rotation space
-        let mut local_bind_pose = None;
-        if (options.is_mesh_space || options.is_mesh_rotation_space)
+        let local_bind_pose = if (options.is_mesh_space || options.is_mesh_rotation_space)
             && transform_tracks.transform_space() == TransformSpace::Local
             && base_clip.is_empty()
         {
@@ -626,8 +636,10 @@ fn run(mut options: Options) -> anyhow::Result<()> {
             } else {
                 TransformSpace::Mesh
             };
-            local_bind_pose = Some(convert_clip_to_space(&mut transform_tracks, new_space));
-        }
+            Some(convert_clip_to_space(&mut transform_tracks, new_space))
+        } else {
+            None
+        };
         if base_clip.is_empty() && has_bind_pose_base {
             (base_clip, additive_format) = create_additive_base_clip(
                 &options,
@@ -738,7 +750,7 @@ fn run(mut options: Options) -> anyhow::Result<()> {
                 let tracks1 = CompressedTracks::new(buffer1.as_bytes(), true)
                     .map_err(|err| anyhow!("Compressed tracks are invalid: {err:?}"))?;
                 anyhow::ensure!(tracks.hash() != tracks1.hash(), "Hashes should not match");
-                let _ = database_settings; // TODO: validate_db once the database is ported
+                _ = database_settings; // TODO: validate_db once the database is ported
             }
         } else {
             validate::validate_accuracy_scalars(

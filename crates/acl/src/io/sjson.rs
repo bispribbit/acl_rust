@@ -837,7 +837,7 @@ impl<'a> Parser<'a> {
         true
     }
 
-    fn set_error(&mut self, kind: ParserErrorKind) {
+    const fn set_error(&mut self, kind: ParserErrorKind) {
         self.state.error = ParserError {
             kind,
             line: self.state.line,
@@ -882,7 +882,9 @@ fn parse_strtoull(text: &[u8], base: u32) -> Option<u64> {
     })
 }
 
-/// `strtoull(text, nullptr, 16)` as the clip reader uses it on binary exact values: leading white
+/// `strtoull(text, nullptr, 16)` as the clip reader uses it on binary exact values.
+///
+/// It skips leading white
 /// space, an optional sign and `0x` prefix, then as many hexadecimal digits as there are.
 /// The value saturates at `u64::MAX` on overflow.
 pub fn parse_hex_prefix(text: &[u8]) -> u64 {

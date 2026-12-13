@@ -1,9 +1,19 @@
 //! The parts of RTM `quatf` and ACL `acl/math/quatf.h` that decompression uses.
 //!
 //! As in [`super::vector4f`], the float operations are in the same order as the C++ SSE code.
+#![expect(
+    clippy::inline_always,
+    reason = "hot path: mirrors the C++ forced inlining; without it the compiler may not inline across the decompression and bit rate search loops"
+)]
 
+use core::arch::x86_64::{
+    __m128, _mm_add_ps, _mm_and_ps, _mm_and_si128, _mm_castsi128_ps, _mm_cmpeq_epi32,
+    _mm_cvtsi32_si128, _mm_div_ps, _mm_dp_ps, _mm_mul_ps, _mm_set_ps1, _mm_set1_epi32,
+    _mm_setzero_si128, _mm_shuffle_ps, _mm_sqrt_ss, _mm_sub_ps, _mm_unpacklo_epi8,
+    _mm_unpacklo_epi16, _mm_xor_ps,
+};
 #[cfg(target_arch = "x86_64")]
-use core::arch::x86_64::*;
+use core::ops::{Div as _, Mul as _};
 
 use super::vector4f::{Mask4f, Vector4f};
 
@@ -40,18 +50,21 @@ impl Quatf {
 
     /// `quat_set_w`
     #[inline(always)]
+    #[must_use]
     pub fn with_w(self, w: f32) -> Self {
         let [x, y, z, _] = self.to_array();
         Self::new(x, y, z, w)
     }
 
     #[inline(always)]
+    #[must_use]
     pub fn conjugate(self) -> Self {
         Self(self.0.xor(Vector4f::new(-0.0, -0.0, -0.0, 0.0)))
     }
 
     /// `rtm::quat_normalize` (SSE2 path): `input / sqrt(dot(input, input))`.
     #[inline(always)]
+    #[must_use]
     pub fn normalize(self) -> Self {
         #[cfg(target_arch = "x86_64")]
         {

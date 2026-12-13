@@ -55,11 +55,11 @@ impl TrackArray {
         }
     }
 
-    pub fn num_tracks(&self) -> u32 {
+    pub const fn num_tracks(&self) -> u32 {
         self.tracks.len() as u32
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.tracks.is_empty()
     }
 
@@ -72,11 +72,15 @@ impl TrackArray {
     }
 
     pub fn track(&self, index: u32) -> &Track {
-        &self.tracks[index as usize]
+        self.tracks
+            .get(index as usize)
+            .expect("a track index within the track array")
     }
 
     pub fn track_mut(&mut self, index: u32) -> &mut Track {
-        &mut self.tracks[index as usize]
+        self.tracks
+            .get_mut(index as usize)
+            .expect("a track index within the track array")
     }
 
     /// The number of samples of the first track, or 0.
@@ -161,8 +165,11 @@ impl TrackArray {
     }
 
     /// `track_array::is_valid`.
+    ///
+    /// # Errors
+    /// The reason the track list is not valid.
     pub fn is_valid(&self) -> Result<(), &'static str> {
-        if !(self.playback_scale > 0.0) || !self.playback_scale.is_finite() {
+        if !(self.playback_scale.is_finite() && self.playback_scale > 0.0) {
             return Err("The playback scale must be positive and finite");
         }
         let track_type = self.track_type();
@@ -284,17 +291,17 @@ impl TrackArray {
         );
         let constant_alpha_per_policy = [
             constant_none_alpha,
-            alpha_per_policy[SampleRoundingPolicy::Floor as usize],
-            alpha_per_policy[SampleRoundingPolicy::Ceil as usize],
-            alpha_per_policy[SampleRoundingPolicy::Nearest as usize],
+            per_policy(alpha_per_policy, SampleRoundingPolicy::Floor),
+            per_policy(alpha_per_policy, SampleRoundingPolicy::Ceil),
+            per_policy(alpha_per_policy, SampleRoundingPolicy::Nearest),
             constant_none_alpha,
         ];
 
         for (track_index, track) in self.tracks.iter().enumerate() {
             let track_index = track_index as u32;
             let policy = writer.rounding_policy(rounding_policy, track_index);
-            let alpha = alpha_per_policy[policy as usize];
-            let constant_alpha = constant_alpha_per_policy[policy as usize];
+            let alpha = per_policy(alpha_per_policy, policy);
+            let constant_alpha = per_policy(constant_alpha_per_policy, policy);
             sample_track_impl(
                 track,
                 key_frame0,
@@ -351,7 +358,19 @@ impl TrackArray {
 }
 
 /// `scalar_lerp`/`vector_lerp`: `end * alpha + (start - start * alpha)`.
-#[inline(always)]
+/// The value of a rounding policy in a table in `SampleRoundingPolicy` order.
+const fn per_policy(values: [f32; 5], policy: SampleRoundingPolicy) -> f32 {
+    let [none, floor, ceil, nearest, per_track] = values;
+    match policy {
+        SampleRoundingPolicy::None => none,
+        SampleRoundingPolicy::Floor => floor,
+        SampleRoundingPolicy::Ceil => ceil,
+        SampleRoundingPolicy::Nearest => nearest,
+        SampleRoundingPolicy::PerTrack => per_track,
+    }
+}
+
+#[inline]
 fn scalar_lerp(start: f32, end: f32, alpha: f32) -> f32 {
     end * alpha + (start - start * alpha)
 }
@@ -368,7 +387,6 @@ fn lerp_transform<T: TransformSample>(
     let rotation1 = quat_normalize_stable(value1.rotation());
     if policy != SampleRoundingPolicy::None {
         // Quat lerp isn't truly stable since we normalize, return a stable value explicitly
-        #[expect(clippy::float_cmp, reason = "vector_equal(alpha, 0) in C++")]
         let use_first = alpha == 0.0;
         if use_first {
             (rotation0, value0.translation(), true)
@@ -406,61 +424,63 @@ fn sample_track_impl<W: TrackWriter>(
     fn lerp<T: LoadVector>(v0: T, v1: T, alpha: f32) -> Vector4f {
         Vector4f::lerp(v0.load(), v1.load(), alpha)
     }
+    fn key_pair<T>(samples: &[T], key_frame0: usize, key_frame1: usize) -> (&T, &T) {
+        let sample = |key_frame| {
+            samples
+                .get(key_frame)
+                .expect("a key frame within the track")
+        };
+        (sample(key_frame0), sample(key_frame1))
+    }
 
     match track.samples() {
-        TrackSamples::Float1(v) => writer.write_float1(
-            track_index,
-            scalar_lerp(v[key_frame0], v[key_frame1], alpha),
-        ),
+        TrackSamples::Float1(v) => {
+            let (v0, v1) = key_pair(v, key_frame0, key_frame1);
+            writer.write_float1(track_index, scalar_lerp(*v0, *v1, alpha));
+        }
         TrackSamples::Float2(v) => {
-            writer.write_float2(track_index, lerp(v[key_frame0], v[key_frame1], alpha))
+            let (v0, v1) = key_pair(v, key_frame0, key_frame1);
+            writer.write_float2(track_index, lerp(*v0, *v1, alpha));
         }
         TrackSamples::Float3(v) => {
-            writer.write_float3(track_index, lerp(v[key_frame0], v[key_frame1], alpha))
+            let (v0, v1) = key_pair(v, key_frame0, key_frame1);
+            writer.write_float3(track_index, lerp(*v0, *v1, alpha));
         }
         TrackSamples::Float4(v) => {
-            writer.write_float4(track_index, lerp(v[key_frame0], v[key_frame1], alpha))
+            let (v0, v1) = key_pair(v, key_frame0, key_frame1);
+            writer.write_float4(track_index, lerp(*v0, *v1, alpha));
         }
         TrackSamples::Vector4(v) => {
-            writer.write_vector4(track_index, lerp(v[key_frame0], v[key_frame1], alpha))
+            let (v0, v1) = key_pair(v, key_frame0, key_frame1);
+            writer.write_vector4(track_index, lerp(*v0, *v1, alpha));
         }
         TrackSamples::Float1Ex(v) => {
-            let a = ex_alpha(v[key_frame0].interpolator, alpha, constant_alpha);
-            writer.write_float1(
-                track_index,
-                scalar_lerp(v[key_frame0].value, v[key_frame1].value, a),
-            );
+            let (v0, v1) = key_pair(v, key_frame0, key_frame1);
+            let a = ex_alpha(v0.interpolator, alpha, constant_alpha);
+            writer.write_float1(track_index, scalar_lerp(v0.value, v1.value, a));
         }
         TrackSamples::Float2Ex(v) => {
-            let a = ex_alpha(v[key_frame0].interpolator, alpha, constant_alpha);
-            writer.write_float2(
-                track_index,
-                lerp(v[key_frame0].value, v[key_frame1].value, a),
-            );
+            let (v0, v1) = key_pair(v, key_frame0, key_frame1);
+            let a = ex_alpha(v0.interpolator, alpha, constant_alpha);
+            writer.write_float2(track_index, lerp(v0.value, v1.value, a));
         }
         TrackSamples::Float3Ex(v) => {
-            let a = ex_alpha(v[key_frame0].interpolator, alpha, constant_alpha);
-            writer.write_float3(
-                track_index,
-                lerp(v[key_frame0].value, v[key_frame1].value, a),
-            );
+            let (v0, v1) = key_pair(v, key_frame0, key_frame1);
+            let a = ex_alpha(v0.interpolator, alpha, constant_alpha);
+            writer.write_float3(track_index, lerp(v0.value, v1.value, a));
         }
         TrackSamples::Float4Ex(v) => {
-            let a = ex_alpha(v[key_frame0].interpolator, alpha, constant_alpha);
-            writer.write_float4(
-                track_index,
-                lerp(v[key_frame0].value, v[key_frame1].value, a),
-            );
+            let (v0, v1) = key_pair(v, key_frame0, key_frame1);
+            let a = ex_alpha(v0.interpolator, alpha, constant_alpha);
+            writer.write_float4(track_index, lerp(v0.value, v1.value, a));
         }
         TrackSamples::Vector4Ex(v) => {
-            let a = ex_alpha(v[key_frame0].interpolator, alpha, constant_alpha);
-            writer.write_vector4(
-                track_index,
-                lerp(v[key_frame0].value, v[key_frame1].value, a),
-            );
+            let (v0, v1) = key_pair(v, key_frame0, key_frame1);
+            let a = ex_alpha(v0.interpolator, alpha, constant_alpha);
+            writer.write_vector4(track_index, lerp(v0.value, v1.value, a));
         }
         TrackSamples::Vqv(v) => {
-            let (value0, value1) = (&v[key_frame0], &v[key_frame1]);
+            let (value0, value1) = key_pair(v, key_frame0, key_frame1);
             let (rotation, translation, use_first) = lerp_transform(value0, value1, alpha, policy);
             let scale = if policy != SampleRoundingPolicy::None {
                 if use_first {
@@ -476,15 +496,15 @@ fn sample_track_impl<W: TrackWriter>(
             writer.write_scale(track_index, scale);
         }
         TrackSamples::Vq(v) => {
-            let (rotation, translation, _) =
-                lerp_transform(&v[key_frame0], &v[key_frame1], alpha, policy);
+            let (v0, v1) = key_pair(v, key_frame0, key_frame1);
+            let (rotation, translation, _) = lerp_transform(v0, v1, alpha, policy);
             writer.write_rotation(track_index, rotation);
             writer.write_translation(track_index, translation);
         }
         TrackSamples::Vqs(v) => {
             // A VQS track has a uniform scale in [w]
-            let (rotation, translation_scale, _) =
-                lerp_transform(&v[key_frame0], &v[key_frame1], alpha, policy);
+            let (v0, v1) = key_pair(v, key_frame0, key_frame1);
+            let (rotation, translation_scale, _) = lerp_transform(v0, v1, alpha, policy);
             writer.write_rotation(track_index, rotation);
             writer.write_translation(track_index, translation_scale);
             write_scale(
