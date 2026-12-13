@@ -47,6 +47,47 @@ impl TransformBase<'_> {
     pub fn has_base(&self) -> bool {
         self.format != AdditiveClipFormat::None
     }
+
+    /// `transform_base_desc_t::is_valid`
+    ///
+    /// # Errors
+    /// The C++ message when the base is not valid for a clip in `space`.
+    pub fn is_valid(&self, space: TransformSpace) -> Result<(), &'static str> {
+        if self.format == AdditiveClipFormat::Custom {
+            let Some(adapter) = self.adapter else {
+                return Err("The custom base format requires a base adapter");
+            };
+            let default_scale = adapter.default_scale();
+            if default_scale != 0.0 && default_scale != 1.0 {
+                return Err("The default scale of the base adapter must be 0.0 or 1.0");
+            }
+        } else if self.adapter.is_some() {
+            return Err("A base adapter requires the custom base format");
+        }
+        if space == TransformSpace::MeshRotation && self.format == AdditiveClipFormat::Relative {
+            return Err("The mesh rotation space does not support the relative base format");
+        }
+        if self.format == AdditiveClipFormat::None {
+            if self.tracks.is_some() {
+                return Err("A base requires a base format");
+            }
+            return Ok(());
+        }
+        let Some(tracks) = self.tracks else {
+            return Err("The base format requires a base");
+        };
+        tracks.is_valid()?;
+        if tracks.is_empty() {
+            return Err("The base cannot be empty");
+        }
+        if !tracks.track_type().is_transform() {
+            return Err("The base must contain transform tracks");
+        }
+        if tracks.transform_space() != TransformSpace::Local {
+            return Err("The base must be in local space");
+        }
+        Ok(())
+    }
 }
 
 /// `get_additive_default_scale`
@@ -66,12 +107,40 @@ fn vqv_set(rotation: Quatf, translation: Vector4f, scale: Vector4f) -> Vqvf {
     }
 }
 
-/// `acl::apply_additive_to_base`
-pub(crate) fn apply_additive_to_base(
-    format: AdditiveClipFormat,
-    base: &Vqvf,
-    additive: &Vqvf,
-) -> Vqvf {
+/// `acl::convert_to_relative`: a transform relative to its base transform (the `relative` format).
+pub fn convert_to_relative(base: &Vqvf, transform: &Vqvf) -> Vqvf {
+    // rtm::vqv_inverse
+    let inv_rotation = base.rotation.conjugate();
+    let inv_scale = Vector4f::splat(1.0).div(base.scale);
+    let inv_translation =
+        super::rtm::quat_mul_vector3(base.translation.mul(inv_scale), inv_rotation).neg();
+    vqv_mul(
+        transform,
+        &vqv_set(inv_rotation, inv_translation, inv_scale),
+    )
+}
+
+/// `acl::convert_to_additive0`: an additive transform with the `additive0` format.
+pub fn convert_to_additive0(base: &Vqvf, transform: &Vqvf) -> Vqvf {
+    vqv_set(
+        quat_mul(transform.rotation, base.rotation.conjugate()),
+        transform.translation.sub(base.translation),
+        transform.scale.div(base.scale),
+    )
+}
+
+/// `acl::convert_to_additive1`: an additive transform with the `additive1` format.
+pub fn convert_to_additive1(base: &Vqvf, transform: &Vqvf) -> Vqvf {
+    let reciprocal = Vector4f::splat(1.0).div(base.scale);
+    vqv_set(
+        quat_mul(base.rotation.conjugate(), transform.rotation),
+        transform.translation.sub(base.translation),
+        transform.scale.mul(reciprocal).sub(Vector4f::splat(1.0)),
+    )
+}
+
+/// `acl::apply_additive_to_base`: combines an additive transform with its base transform.
+pub fn apply_additive_to_base(format: AdditiveClipFormat, base: &Vqvf, additive: &Vqvf) -> Vqvf {
     match format {
         AdditiveClipFormat::Relative => vqv_mul(additive, base),
         AdditiveClipFormat::Additive0 => vqv_set(

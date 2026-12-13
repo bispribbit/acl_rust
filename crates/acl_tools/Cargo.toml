@@ -10,4 +10,5 @@ publish = false
 workspace = true
 
 [dependencies]
+acl.workspace = true
 anyhow.workspace = true

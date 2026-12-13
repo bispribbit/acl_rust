@@ -1,0 +1,663 @@
+//! `acl_compressor`: port of the regression and compression tool of ACL (`tools/acl_compressor`).
+//!
+//! `acl_compressor -acl=<clip.acl.sjson> [-config=<config.sjson>] [-out=<output.acl>] [-test] [-level=<level>]`
+//!
+//! It reads a raw clip, applies the options of the config (transform space, additive base, error metric, formats),
+//! pre-processes the tracks, compresses them, writes the compressed tracks and, with `-test`, validates them.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use acl::compression::convert_to_track_array;
+use acl::compression::settings::{rotation_format_from_name, vector_format_from_name};
+use acl::compression::{
+    AdditiveClipFormat, CompressionDatabaseSettings, CompressionKeyframeStrippingSettings,
+    CompressionLevel, CompressionSettings, PreProcessActions, PreProcessPrecisionPolicy,
+    PreProcessSettings, ScalarFormat, Track, TrackArray, TrackDescTransform, TrackSamples,
+    TransformBase, TransformBaseAdapter, TransformRuntimeType, TransformSpace,
+    apply_additive_to_base, compress_track_list, compress_track_list_with_base,
+    convert_pose_to_space, convert_to_additive0, convert_to_additive1, convert_to_relative,
+    pre_process_track_list,
+};
+use acl::core::{AlignedBuffer, CompressedTracks, RotationFormat, TrackType, VectorFormat};
+use acl::io::sjson::Parser;
+use acl::io::{ClipReader, SjsonFileType};
+use acl::math::Vector4f;
+use acl::math::transform::{Vqf, Vqsf, Vqvf};
+use anyhow::{Context as _, anyhow, bail};
+
+#[derive(Default)]
+struct Options {
+    input_filename: PathBuf,
+    config_filename: Option<PathBuf>,
+    output_bin_filename: Option<PathBuf>,
+    regression_testing: bool,
+    compression_level: Option<CompressionLevel>,
+
+    is_bind_pose_relative: bool,
+    is_bind_pose_additive0: bool,
+    is_bind_pose_additive1: bool,
+    is_mesh_space: bool,
+    is_mesh_rotation_space: bool,
+    use_custom_base_format: bool,
+    playback_scale: Option<f32>,
+    use_matrix_error_metric: bool,
+    use_precise_error_metric: bool,
+    use_vqv_error_metric: bool,
+}
+
+fn parse_options() -> anyhow::Result<Options> {
+    let mut options = Options::default();
+    for arg in std::env::args().skip(1) {
+        if let Some(value) = arg.strip_prefix("-acl=") {
+            options.input_filename = PathBuf::from(value);
+        } else if let Some(value) = arg.strip_prefix("-config=") {
+            options.config_filename = Some(PathBuf::from(value));
+        } else if let Some(value) = arg.strip_prefix("-out=") {
+            if !value.ends_with(".acl") {
+                bail!("Binary output file must be an ACL binary file of the form: [*.acl]");
+            }
+            options.output_bin_filename = Some(PathBuf::from(value));
+        } else if arg == "-test" {
+            options.regression_testing = true;
+        } else if let Some(value) = arg.strip_prefix("-level=") {
+            options.compression_level = Some(
+                CompressionLevel::from_name(value.as_bytes())
+                    .ok_or_else(|| anyhow!("Invalid compression level: {value}"))?,
+            );
+        } else if arg == "-bind_rel" {
+            options.is_bind_pose_relative = true;
+        } else if arg == "-bind_add0" {
+            options.is_bind_pose_additive0 = true;
+        } else if arg == "-bind_add1" {
+            options.is_bind_pose_additive1 = true;
+        } else if arg == "-mesh_space" {
+            options.is_mesh_space = true;
+        } else if arg == "-mesh_rotation_space" {
+            options.is_mesh_rotation_space = true;
+        } else if arg == "-base_custom" {
+            options.use_custom_base_format = true;
+        } else if let Some(value) = arg.strip_prefix("-playback_scale=") {
+            options.playback_scale = Some(value.parse().context("Invalid playback scale")?);
+        } else if arg == "-error_mtx" {
+            options.use_matrix_error_metric = true;
+        } else if arg == "-error_vqv" {
+            options.use_vqv_error_metric = true;
+        } else if arg == "-error_precise" {
+            options.use_precise_error_metric = true;
+        } else {
+            bail!("Unrecognized option {arg}");
+        }
+    }
+    if options.input_filename.as_os_str().is_empty() {
+        bail!("An input file is required: -acl=<clip.acl.sjson>");
+    }
+    Ok(options)
+}
+
+/// `read_config`
+fn read_config(
+    options: &mut Options,
+    settings: &mut CompressionSettings,
+    database_settings: &mut CompressionDatabaseSettings,
+) -> anyhow::Result<f64> {
+    let path = options.config_filename.clone().expect("a config");
+    let buffer =
+        std::fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))?;
+    let mut parser = Parser::new(&buffer);
+
+    let version = parser
+        .read_f64("version")
+        .ok_or_else(|| anyhow!("Missing config version"))?;
+    if version != 2.0 {
+        bail!("Unsupported version: {version}");
+    }
+    let algorithm_name = parser
+        .read_str("algorithm_name")
+        .ok_or_else(|| anyhow!("Missing algorithm name"))?;
+    if !algorithm_name.starts_with(b"uniformly_sampled")
+        && !algorithm_name.starts_with(b"UniformlySampled")
+    {
+        bail!(
+            "Invalid algorithm name: {}",
+            String::from_utf8_lossy(algorithm_name)
+        );
+    }
+
+    let default_settings = CompressionSettings::default();
+    let (level, _) = parser.try_read_str("level", default_settings.level.name().as_bytes());
+    settings.level = CompressionLevel::from_name(level).ok_or_else(|| {
+        anyhow!(
+            "Invalid compression level: {}",
+            String::from_utf8_lossy(level)
+        )
+    })?;
+    let (name, _) = parser.try_read_str(
+        "rotation_format",
+        default_settings.rotation_format.name().as_bytes(),
+    );
+    settings.rotation_format = rotation_format_from_name(name)
+        .ok_or_else(|| anyhow!("Invalid rotation format: {}", String::from_utf8_lossy(name)))?;
+    let (name, _) = parser.try_read_str(
+        "translation_format",
+        default_settings.translation_format.name().as_bytes(),
+    );
+    settings.translation_format = vector_format_from_name(name).ok_or_else(|| {
+        anyhow!(
+            "Invalid translation format: {}",
+            String::from_utf8_lossy(name)
+        )
+    })?;
+    let (name, _) = parser.try_read_str(
+        "scale_format",
+        default_settings.scale_format.name().as_bytes(),
+    );
+    settings.scale_format = vector_format_from_name(name)
+        .ok_or_else(|| anyhow!("Invalid scale format: {}", String::from_utf8_lossy(name)))?;
+    let (name, _) = parser.try_read_str(
+        "scalar_format",
+        default_settings.scalar_format.name().as_bytes(),
+    );
+    settings.scalar_format = ScalarFormat::from_name(name)
+        .ok_or_else(|| anyhow!("Invalid scalar format: {}", String::from_utf8_lossy(name)))?;
+
+    for key in [
+        "constant_rotation_threshold_angle",
+        "constant_translation_threshold",
+        "constant_scale_threshold",
+        "error_threshold",
+    ] {
+        let _ = parser.try_read_f64(key, 0.0);
+    }
+    let (regression_error_threshold, _) = parser.try_read_f64("regression_error_threshold", 0.0);
+
+    let mut read_bool = |parser: &mut Parser, key: &str, value: &mut bool| {
+        let (read, found) = parser.try_read_bool(key, false);
+        if found {
+            *value = read;
+        }
+    };
+    read_bool(
+        &mut parser,
+        "is_bind_pose_relative",
+        &mut options.is_bind_pose_relative,
+    );
+    read_bool(
+        &mut parser,
+        "is_bind_pose_additive0",
+        &mut options.is_bind_pose_additive0,
+    );
+    read_bool(
+        &mut parser,
+        "is_bind_pose_additive1",
+        &mut options.is_bind_pose_additive1,
+    );
+    read_bool(&mut parser, "is_mesh_space", &mut options.is_mesh_space);
+    read_bool(
+        &mut parser,
+        "is_mesh_rotation_space",
+        &mut options.is_mesh_rotation_space,
+    );
+    read_bool(
+        &mut parser,
+        "use_custom_base_format",
+        &mut options.use_custom_base_format,
+    );
+    let (playback_scale, found) = parser.try_read_f64("playback_scale", 1.0);
+    if found {
+        options.playback_scale = Some(playback_scale as f32);
+    }
+    read_bool(
+        &mut parser,
+        "use_matrix_error_metric",
+        &mut options.use_matrix_error_metric,
+    );
+    read_bool(
+        &mut parser,
+        "use_precise_error_metric",
+        &mut options.use_precise_error_metric,
+    );
+    read_bool(
+        &mut parser,
+        "use_vqv_error_metric",
+        &mut options.use_vqv_error_metric,
+    );
+    let (split_into_database, found) = parser.try_read_bool(
+        "split_into_database",
+        default_settings.enable_database_support,
+    );
+    if found {
+        settings.enable_database_support = split_into_database;
+    }
+
+    let default_database_settings = CompressionDatabaseSettings::default();
+    let (value, found) = parser.try_read_u32(
+        "database_max_chunk_size",
+        default_database_settings.max_chunk_size,
+    );
+    if found {
+        database_settings.max_chunk_size = value;
+    }
+    let (value, found) = parser.try_read_f32(
+        "medium_importance_tier",
+        default_database_settings.medium_importance_tier_proportion,
+    );
+    if found {
+        database_settings.medium_importance_tier_proportion = value;
+    }
+    let (value, found) = parser.try_read_f32(
+        "low_importance_tier",
+        default_database_settings.low_importance_tier_proportion,
+    );
+    if found {
+        database_settings.low_importance_tier_proportion = value;
+    }
+    let (value, found) = parser.try_read_f32(
+        "keyframe_stripping_proportion",
+        default_settings.keyframe_stripping.proportion,
+    );
+    if found {
+        settings.keyframe_stripping.proportion = value;
+    }
+    let (value, found) = parser.try_read_f32(
+        "keyframe_stripping_threshold",
+        default_settings.keyframe_stripping.threshold,
+    );
+    if found {
+        settings.keyframe_stripping.threshold = value;
+    }
+
+    if !parser.is_valid() || !parser.remainder_is_comments_and_whitespace() {
+        bail!("Error in {}: Expected end of file", path.display());
+    }
+    Ok(regression_error_threshold)
+}
+
+/// The base adapter of the `-base_custom` option: it combines the transforms with a built-in base format.
+/// Thus the custom base format must give the same compressed data and the same error as the built-in format.
+struct BuiltinBaseAdapter(AdditiveClipFormat);
+
+impl TransformBaseAdapter for BuiltinBaseAdapter {
+    fn name(&self) -> &str {
+        "acl_compressor_builtin_base_adapter_t"
+    }
+
+    fn default_scale(&self) -> f32 {
+        if self.0 == AdditiveClipFormat::Additive1 {
+            0.0
+        } else {
+            1.0
+        }
+    }
+
+    fn apply_base(&self, _transform_index: u32, base_transform: &Vqvf, transform: &Vqvf) -> Vqvf {
+        apply_additive_to_base(self.0, base_transform, transform)
+    }
+}
+
+/// A sample of a transform track as a `vqvf`: a VQ track has a scale of 1.0, a VQS track its uniform scale in [xyz].
+fn read_vqv(samples: &TrackSamples, sample_index: usize) -> Vqvf {
+    match samples {
+        TrackSamples::Vqv(v) => v[sample_index],
+        TrackSamples::Vq(v) => Vqvf {
+            rotation: v[sample_index].rotation,
+            translation: v[sample_index].translation,
+            scale: Vector4f::splat(1.0),
+        },
+        TrackSamples::Vqs(v) => Vqvf {
+            rotation: v[sample_index].rotation,
+            translation: v[sample_index].translation_scale,
+            scale: v[sample_index].translation_scale.dup_w(),
+        },
+        _ => unreachable!("Expected a transform track"),
+    }
+}
+
+/// Writes a `vqvf` into a sample: a VQ track drops the scale, a VQS track keeps the [x] scale.
+fn write_vqv(samples: &mut TrackSamples, sample_index: usize, transform: &Vqvf) {
+    match samples {
+        TrackSamples::Vqv(v) => v[sample_index] = *transform,
+        TrackSamples::Vq(v) => {
+            v[sample_index] = Vqf {
+                rotation: transform.rotation,
+                translation: transform.translation,
+            };
+        }
+        TrackSamples::Vqs(v) => {
+            let [x, y, z, _] = transform.translation.to_array();
+            v[sample_index] = Vqsf {
+                rotation: transform.rotation,
+                translation_scale: Vector4f::new(x, y, z, transform.scale.x()),
+            };
+        }
+        _ => unreachable!("Expected a transform track"),
+    }
+}
+
+/// The bind transform of a track: its default value, with the scale of its track type.
+fn bind_transform(track_type: TrackType, desc: &TrackDescTransform) -> Vqvf {
+    let mut transform = desc.default_value;
+    match track_type {
+        TrackType::Vqf => transform.scale = Vector4f::splat(1.0),
+        TrackType::Vqsf => transform.scale = transform.scale.dup_x(),
+        _ => {}
+    }
+    transform
+}
+
+/// `convert_clip_to_space`: converts a local space clip and its default values into `space`. Returns the local
+/// space bind pose.
+fn convert_clip_to_space(clip: &mut TrackArray, space: TransformSpace) -> Vec<Vqvf> {
+    let track_type = clip.track_type();
+    let num_samples = clip.num_samples_per_track() as usize;
+    let descs: Vec<TrackDescTransform> = clip
+        .tracks()
+        .iter()
+        .map(|track| *track.transform_desc().expect("Expected a transform track"))
+        .collect();
+    let parent_indices: Vec<u32> = descs.iter().map(|desc| desc.parent_index).collect();
+    let local_bind_pose: Vec<Vqvf> = descs
+        .iter()
+        .map(|desc| bind_transform(track_type, desc))
+        .collect();
+
+    // The default values are the bind pose, we put it in the new space as well
+    let mut pose = local_bind_pose.clone();
+    convert_pose_to_space(space, &mut pose, &parent_indices);
+    for (track, transform) in clip.tracks_mut().iter_mut().zip(&pose) {
+        track
+            .transform_desc_mut()
+            .expect("Expected a transform track")
+            .default_value = *transform;
+    }
+
+    for sample_index in 0..num_samples {
+        for (transform, track) in pose.iter_mut().zip(clip.tracks()) {
+            *transform = read_vqv(track.samples(), sample_index);
+        }
+        convert_pose_to_space(space, &mut pose, &parent_indices);
+        for (track, transform) in clip.tracks_mut().iter_mut().zip(&pose) {
+            write_vqv(track.samples_mut(), sample_index, transform);
+        }
+    }
+    clip.set_transform_space(space);
+    local_bind_pose
+}
+
+/// `create_additive_base_clip`: converts the clip to be relative to the bind pose (its default values).
+/// With `local_bind_pose`, the clip is in mesh or mesh rotation space: its default values hold the bind pose in
+/// that space, and `local_bind_pose` holds it in local space. The base is always in local space.
+fn create_additive_base_clip(
+    options: &Options,
+    clip: &mut TrackArray,
+    local_bind_pose: Option<&[Vqvf]>,
+) -> (TrackArray, AdditiveClipFormat) {
+    let track_type = clip.track_type();
+    let num_samples = clip.num_samples_per_track() as usize;
+    let additive_format = if options.is_bind_pose_relative {
+        AdditiveClipFormat::Relative
+    } else if options.is_bind_pose_additive0 {
+        AdditiveClipFormat::Additive0
+    } else {
+        AdditiveClipFormat::Additive1
+    };
+
+    let mut base_tracks = Vec::with_capacity(clip.num_tracks() as usize);
+    for (bone_index, track) in clip.tracks_mut().iter_mut().enumerate() {
+        let desc = track
+            .transform_desc_mut()
+            .expect("Expected a transform track");
+        let bind = bind_transform(track_type, desc);
+
+        // Reset our default value to the additive identity
+        desc.default_value = Vqvf::identity();
+        if options.is_bind_pose_additive1 {
+            desc.default_value.scale = Vector4f::splat(0.0);
+        }
+
+        for sample_index in 0..num_samples {
+            let transform = read_vqv(track.samples(), sample_index);
+            let additive = match additive_format {
+                AdditiveClipFormat::Relative => convert_to_relative(&bind, &transform),
+                AdditiveClipFormat::Additive0 => convert_to_additive0(&bind, &transform),
+                _ => convert_to_additive1(&bind, &transform),
+            };
+            write_vqv(track.samples_mut(), sample_index, &additive);
+        }
+
+        let base_transform = local_bind_pose.map_or(bind, |pose| pose[bone_index]);
+        base_tracks.push(Track::new_vqvf(
+            TrackDescTransform::default(),
+            vec![base_transform],
+            30.0,
+        ));
+    }
+    (TrackArray::from_tracks(base_tracks), additive_format)
+}
+
+fn write_output(options: &Options, bytes: &[u8]) -> anyhow::Result<()> {
+    if let Some(path) = &options.output_bin_filename {
+        std::fs::write(path, bytes)
+            .with_context(|| format!("Failed to write {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn run(mut options: Options) -> anyhow::Result<()> {
+    if options.is_mesh_space && options.is_mesh_rotation_space {
+        bail!("Cannot use '-mesh_space' and '-mesh_rotation_space' together");
+    }
+    if options.is_mesh_rotation_space && options.is_bind_pose_relative {
+        bail!("The mesh rotation space does not support '-bind_rel'");
+    }
+
+    let input = std::fs::read(&options.input_filename)
+        .with_context(|| format!("Failed to read {}", options.input_filename.display()))?;
+    let mut transform_tracks = TrackArray::default();
+    let mut base_clip = TrackArray::default();
+    let mut additive_format = AdditiveClipFormat::None;
+    let mut scalar_tracks = TrackArray::default();
+    let mut file_settings = None;
+    // The category of the tracks: an empty track list keeps the type of its file
+    let mut is_transform = true;
+    let file_type = if is_acl_bin_file(&options.input_filename) {
+        let buffer = AlignedBuffer::from_bytes(&input);
+        let tracks = CompressedTracks::new(buffer.as_bytes(), true)
+            .map_err(|err| anyhow!("Invalid input binary track list: {err:?}"))?;
+        is_transform = tracks.track_type().is_transform();
+        let track_list = convert_to_track_array(tracks)
+            .map_err(|_| anyhow!("Failed to convert input binary track list"))?;
+        if is_transform {
+            transform_tracks = track_list;
+        } else {
+            scalar_tracks = track_list;
+        }
+        None
+    } else {
+        Some(ClipReader::new(&input).file_type())
+    };
+    let mut reader = ClipReader::new(&input);
+    if let Some(file_type) = file_type {
+        match file_type {
+            SjsonFileType::RawClip => {
+                let clip = reader.read_raw_clip().map_err(|err| anyhow!("{err}"))?;
+                transform_tracks = clip.track_list;
+                base_clip = clip.additive_base_track_list;
+                additive_format = clip.additive_format;
+                file_settings = clip.settings;
+            }
+            SjsonFileType::RawTrackList => {
+                let list = reader
+                    .read_raw_track_list()
+                    .map_err(|err| anyhow!("{err}"))?;
+                if !list.track_list.is_empty() && list.track_list.track_type().is_transform() {
+                    // Re-interpret things as a raw clip
+                    transform_tracks = list.track_list;
+                } else {
+                    is_transform = false;
+                    scalar_tracks = list.track_list;
+                }
+                file_settings = list.settings;
+            }
+            SjsonFileType::Unknown => bail!("Unknown SJSON file type"),
+        }
+    }
+
+    // A clip file holds only the name of the custom base format, not its base adapter
+    if additive_format == AdditiveClipFormat::Custom {
+        bail!("The clip uses the custom base format, acl_compressor has no base adapter for it");
+    }
+
+    let mut regression_error_threshold = 0.1;
+    let mut database_settings = CompressionDatabaseSettings::default();
+    let mut settings = match (&options.config_filename, file_settings) {
+        (Some(_), _) => {
+            // Override whatever the ACL SJSON file might have contained
+            let mut settings = CompressionSettings::default_settings();
+            regression_error_threshold =
+                read_config(&mut options, &mut settings, &mut database_settings)?;
+
+            // If we enable database support, make sure we don't use keyframe stripping
+            if settings.enable_database_support {
+                settings.keyframe_stripping = CompressionKeyframeStrippingSettings::default();
+            }
+            // If we aren't using the variable packing formats, disable keyframe stripping
+            if !settings.rotation_format.is_variable()
+                && !settings.translation_format.is_variable()
+                && !settings.scale_format.is_variable()
+            {
+                settings.keyframe_stripping = CompressionKeyframeStrippingSettings::default();
+            }
+            settings
+        }
+        (None, Some(settings)) => settings,
+        (None, None) => CompressionSettings::default_settings(),
+    };
+
+    // The custom base format needs a base, scalar tracks do not use one
+    let has_bind_pose_base = options.is_bind_pose_relative
+        || options.is_bind_pose_additive0
+        || options.is_bind_pose_additive1;
+    if options.use_custom_base_format && is_transform && base_clip.is_empty() && !has_bind_pose_base
+    {
+        bail!(
+            "'-base_custom' requires a clip with a base: use a clip file with a base or a '-bind_*' option"
+        );
+    }
+
+    // The option and the config replace the playback scale of the clip file, scalar tracks do not use it
+    if let Some(playback_scale) = options.playback_scale {
+        if !(playback_scale > 0.0) || !playback_scale.is_finite() {
+            bail!("The playback scale must be positive and finite");
+        }
+        transform_tracks.set_playback_scale(playback_scale);
+    }
+
+    let mut transform_runtime_type = TransformRuntimeType::Automatic;
+    if is_transform {
+        // Convert a local space clip without a base into mesh or mesh rotation space
+        let mut local_bind_pose = None;
+        if (options.is_mesh_space || options.is_mesh_rotation_space)
+            && transform_tracks.transform_space() == TransformSpace::Local
+            && base_clip.is_empty()
+        {
+            let new_space = if options.is_mesh_rotation_space {
+                TransformSpace::MeshRotation
+            } else {
+                TransformSpace::Mesh
+            };
+            local_bind_pose = Some(convert_clip_to_space(&mut transform_tracks, new_space));
+        }
+        if base_clip.is_empty() && has_bind_pose_base {
+            (base_clip, additive_format) = create_additive_base_clip(
+                &options,
+                &mut transform_tracks,
+                local_bind_pose.as_deref(),
+            );
+        }
+
+        if options.use_vqv_error_metric {
+            transform_runtime_type = TransformRuntimeType::Vqvf;
+        } else if options.use_matrix_error_metric {
+            transform_runtime_type = TransformRuntimeType::Matrix3x4f;
+        } else if additive_format == AdditiveClipFormat::None
+            && transform_tracks.transform_space() == TransformSpace::Local
+            && options.use_precise_error_metric
+        {
+            bail!("The legacy precise error metric is not supported");
+        }
+    }
+
+    if let Some(level) = options.compression_level {
+        settings.level = level;
+    }
+    settings.transform_runtime_type = transform_runtime_type;
+
+    // The base of the clip, if any: the clip tracks hold their transform space
+    // With '-base_custom', the custom base format combines the transforms with the built-in base format of the clip
+    let base_adapter = BuiltinBaseAdapter(additive_format);
+    let mut transform_base = TransformBase::default();
+    if additive_format != AdditiveClipFormat::None && !base_clip.is_empty() {
+        transform_base.tracks = Some(&base_clip);
+        if options.use_custom_base_format {
+            transform_base.format = AdditiveClipFormat::Custom;
+            transform_base.adapter = Some(&base_adapter);
+        } else {
+            transform_base.format = additive_format;
+        }
+    }
+
+    // Pre-process
+    let is_lossless = settings.rotation_format == RotationFormat::QuatfFull
+        && settings.translation_format == VectorFormat::Vector3fFull
+        && settings.scale_format == VectorFormat::Vector3fFull;
+    let pre_process_settings = PreProcessSettings {
+        actions: PreProcessActions::RECOMMENDED,
+        precision_policy: if is_lossless {
+            PreProcessPrecisionPolicy::Lossless
+        } else {
+            PreProcessPrecisionPolicy::Lossy
+        },
+        transform_runtime_type: settings.transform_runtime_type,
+        transform_base,
+        ..PreProcessSettings::default()
+    };
+    pre_process_track_list(&pre_process_settings, &mut transform_tracks)
+        .map_err(|err| anyhow!("Failed to pre-process the track list: {err:?}"))?;
+
+    // When regression testing or writing to a binary output, we include all the metadata
+    if options.regression_testing || options.output_bin_filename.is_some() {
+        settings.metadata.include_track_list_name = true;
+        settings.metadata.include_track_names = true;
+        settings.metadata.include_parent_track_indices = is_transform;
+        settings.metadata.include_track_descriptions = true;
+    }
+
+    if !is_transform && scalar_tracks.is_empty() {
+        return Ok(()); // Nothing to compress
+    }
+    let compressed = if is_transform {
+        compress_track_list_with_base(&transform_tracks, &settings, transform_base)
+    } else {
+        compress_track_list(&scalar_tracks, &settings)
+    }
+    .map_err(|err| anyhow!("Failed to compress: {err:?}"))?;
+    write_output(&options, &compressed)?;
+    let _ = (regression_error_threshold, database_settings);
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let result = parse_options().and_then(run);
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            println!("{err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn is_acl_bin_file(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "acl")
+}

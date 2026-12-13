@@ -1657,11 +1657,11 @@ impl<'a> QuantizationContext<'a> {
             };
 
             // Measures the error of the critical transforms, stops at the first above `reject_error`
-            let mut measure_critical = |this: &mut Self,
-                                        bit_rates: BitRates,
-                                        reject_error: f32,
-                                        order: &mut Vec<u32>,
-                                        mut on_error: Option<&mut dyn FnMut(u32, f32)>|
+            let measure_critical = |this: &mut Self,
+                                    bit_rates: BitRates,
+                                    reject_error: f32,
+                                    order: &mut Vec<u32>,
+                                    mut on_error: Option<&mut dyn FnMut(u32, f32)>|
              -> bool {
                 for measure_index in 0..num_critical_transforms {
                     let critical_chain_index = order[measure_index] as usize;

@@ -50,6 +50,28 @@ pub fn compress_track_list(
     compress_scalar_track_list(track_list, settings)
 }
 
+/// `compress_track_list` with a `transform_base_desc_t`: compresses transform tracks with the base
+/// of an additive clip, or a clip in mesh space.
+///
+/// # Errors
+/// When the track list, the base or the settings are invalid, or when some samples are not finite.
+pub fn compress_track_list_with_base(
+    track_list: &TrackArray,
+    settings: &CompressionSettings,
+    transform_base: TransformBase,
+) -> Result<Vec<u8>, CompressError> {
+    track_list
+        .is_valid()
+        .map_err(CompressError::InvalidTrackList)?;
+    if !track_list.is_empty() && !track_list.track_type().is_transform() {
+        return Err(CompressError::InvalidTrackList("Expected transform tracks"));
+    }
+    transform_base
+        .is_valid(track_list.transform_space())
+        .map_err(CompressError::InvalidTrackList)?;
+    compress_transform_track_list(track_list, settings, transform_base)
+}
+
 /// `convert_track_list(track_array, compressed_tracks)`: lossless compression that keeps the
 /// names, parents and descriptions, thus the tracks convert back to raw tracks.
 ///

@@ -813,6 +813,13 @@ pub(crate) fn mul_in_space(space: TransformSpace, transform: &Vqvf, parent_objec
     }
 }
 
+/// Converts a local pose into `space` in place, with the parents first (`sort_transforms_parent_first` and
+/// `local_to_space`).
+pub fn convert_pose_to_space(space: TransformSpace, pose: &mut [Vqvf], parent_indices: &[u32]) {
+    let order = sort_transforms_parent_first(parent_indices);
+    local_to_space(space, pose, parent_indices, &order);
+}
+
 /// `local_to_space`: converts a local pose in place.
 fn local_to_space(space: TransformSpace, pose: &mut [Vqvf], parent_indices: &[u32], order: &[u32]) {
     let num_transforms = pose.len();

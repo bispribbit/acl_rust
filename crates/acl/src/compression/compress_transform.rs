@@ -418,8 +418,13 @@ fn write_clip_range_data(
     output_bone_mapping: &[u32],
 ) -> u32 {
     let segment = &clip.segments[0];
-    // The same for every track
-    let rotation_format = segment.bone_streams[0].rotations.rotation_format();
+    // The same for every track; without tracks, nothing is written (C++ reads past the end and ignores it)
+    let rotation_format = segment
+        .bone_streams
+        .first()
+        .map_or(RotationFormat::QuatfFull, |streams| {
+            streams.rotations.rotation_format()
+        });
     let groups = animated_groups(
         segment,
         clip.has_scale,

@@ -7,6 +7,7 @@ mod compress_transform;
 pub mod convert;
 mod metadata;
 mod metric;
+mod pre_process;
 mod quantize;
 mod rtm;
 mod scalar;
@@ -16,8 +17,18 @@ pub mod track;
 pub mod track_array;
 mod transform_passes;
 
-pub use compress::{CompressError, compress_track_list, convert_track_list};
+pub use clip_context::convert_pose_to_space;
+pub use compress::{
+    CompressError, compress_track_list, compress_track_list_with_base, convert_track_list,
+};
 pub use convert::{ConvertError, convert_to_track_array};
+pub use metric::{
+    TransformBase, TransformBaseAdapter, apply_additive_to_base, convert_to_additive0,
+    convert_to_additive1, convert_to_relative,
+};
+pub use pre_process::{
+    PreProcessActions, PreProcessPrecisionPolicy, PreProcessSettings, pre_process_track_list,
+};
 pub use settings::{
     AdditiveClipFormat, CompressionDatabaseSettings, CompressionKeyframeStrippingSettings,
     CompressionLevel, CompressionMetadataSettings, CompressionSettings, ScalarFormat,

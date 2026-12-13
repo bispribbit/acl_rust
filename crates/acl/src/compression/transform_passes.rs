@@ -79,7 +79,7 @@ fn vector_all_equal3(lhs: Vector4f, rhs: Vector4f) -> bool {
 // optimize_looping.transform.h
 
 /// `is_clip_looping` with the clip context adapter.
-fn is_clip_looping(
+pub(crate) fn is_clip_looping(
     raw_clip: &ClipContext,
     space_context: &SpaceContext,
     error_metric: &ErrorMetric,
