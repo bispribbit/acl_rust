@@ -121,7 +121,7 @@ jobs:
       run: |
         cargo build --release -p acl_tools --bin acl_compressor --target ${{ matrix.target }}
         clips=$(dirname "$(find "$RUNNER_TEMP/data" -name '*.acl' | head -1)")
-        .github/scripts/regression_hashes.sh "$PWD/target/${{ matrix.target }}/release/acl_compressor" "$clips" "$RUNNER_TEMP/acl/test_data/configs" > hashes_${{ matrix.name }}.txt
+        bash .github/scripts/regression_hashes.sh "$PWD/target/${{ matrix.target }}/release/acl_compressor" "$clips" "$RUNNER_TEMP/acl/test_data/configs" > hashes_${{ matrix.name }}.txt
         echo "$(wc -l < hashes_${{ matrix.name }}.txt) outputs, $(awk '$3 != 0' hashes_${{ matrix.name }}.txt | wc -l) failed"
         ! awk '$3 != 0' hashes_${{ matrix.name }}.txt | grep -q .
     - uses: actions/upload-artifact@v4
