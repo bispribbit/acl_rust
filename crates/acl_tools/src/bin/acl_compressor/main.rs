@@ -8,6 +8,8 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod validate;
+
 use acl::compression::convert_to_track_array;
 use acl::compression::settings::{rotation_format_from_name, vector_format_from_name};
 use acl::compression::{
@@ -642,8 +644,48 @@ fn run(mut options: Options) -> anyhow::Result<()> {
         compress_track_list(&scalar_tracks, &settings)
     }
     .map_err(|err| anyhow!("Failed to compress: {err:?}"))?;
+    if options.regression_testing {
+        let buffer = AlignedBuffer::from_bytes(&compressed);
+        let tracks = CompressedTracks::new(buffer.as_bytes(), true)
+            .map_err(|err| anyhow!("Compressed tracks are invalid: {err:?}"))?;
+        if is_transform {
+            validate::validate_accuracy_transforms(
+                &transform_tracks,
+                transform_base,
+                &settings,
+                tracks,
+                regression_error_threshold,
+            )?;
+            validate::validate_metadata(&transform_tracks, tracks)?;
+            validate::validate_convert(&transform_tracks)?;
+            if settings.enable_database_support {
+                // Drop all the metadata and make a second copy for testing
+                // This will ensure we have two clips with different hashes
+                let mut settings1 = settings;
+                settings1.metadata.include_track_list_name = false;
+                settings1.metadata.include_track_names = false;
+                settings1.metadata.include_parent_track_indices = false;
+                settings1.metadata.include_track_descriptions = false;
+                let compressed1 =
+                    compress_track_list_with_base(&transform_tracks, &settings1, transform_base)
+                        .map_err(|err| anyhow!("Failed to compress: {err:?}"))?;
+                let buffer1 = AlignedBuffer::from_bytes(&compressed1);
+                let tracks1 = CompressedTracks::new(buffer1.as_bytes(), true)
+                    .map_err(|err| anyhow!("Compressed tracks are invalid: {err:?}"))?;
+                anyhow::ensure!(tracks.hash() != tracks1.hash(), "Hashes should not match");
+                let _ = database_settings; // TODO: validate_db once the database is ported
+            }
+        } else {
+            validate::validate_accuracy_scalars(
+                &scalar_tracks,
+                tracks,
+                regression_error_threshold,
+            )?;
+            validate::validate_metadata(&scalar_tracks, tracks)?;
+            validate::validate_convert(&scalar_tracks)?;
+        }
+    }
     write_output(&options, &compressed)?;
-    let _ = (regression_error_threshold, database_settings);
     Ok(())
 }
 

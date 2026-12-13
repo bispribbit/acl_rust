@@ -1195,11 +1195,11 @@ fn write_transform_buffer(
         let metadata_header = buffer_size - OPTIONAL_METADATA_HEADER_SIZE as u32;
         let mut offset = metadata_start_offset;
         let mut fields = [u32::MAX; 5];
-        let mut copy = |buffer: &mut [u8],
-                        offset: &mut u32,
-                        field: &mut u32,
-                        bytes: &Option<Vec<u8>>,
-                        align: bool| {
+        let copy = |buffer: &mut [u8],
+                    offset: &mut u32,
+                    field: &mut u32,
+                    bytes: &Option<Vec<u8>>,
+                    align: bool| {
             if let Some(bytes) = bytes {
                 if align {
                     *offset = align_to(*offset, 4);

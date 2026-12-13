@@ -734,7 +734,7 @@ impl<'a> SpaceContext<'a> {
 }
 
 /// `get_base_sample_time`
-fn base_sample_time(
+pub(crate) fn base_sample_time(
     clip_sample_time: f32,
     clip_duration: f32,
     num_base_samples: u32,

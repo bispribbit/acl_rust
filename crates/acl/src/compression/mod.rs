@@ -15,6 +15,7 @@ pub mod settings;
 mod topology;
 pub mod track;
 pub mod track_array;
+mod track_error;
 mod transform_passes;
 
 pub use clip_context::convert_pose_to_space;
@@ -39,3 +40,4 @@ pub use track::{
     TrackInterpolator, TrackSamples,
 };
 pub use track_array::TrackArray;
+pub use track_error::{TrackError, calculate_compression_error};
