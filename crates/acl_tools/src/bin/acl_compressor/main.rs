@@ -36,6 +36,8 @@ struct Options {
     config_filename: Option<PathBuf>,
     output_bin_filename: Option<PathBuf>,
     regression_testing: bool,
+    /// `-stats`: prints the compression time, measured like `compression_time` of the C++ stats
+    output_stats: bool,
     compression_level: Option<CompressionLevel>,
 
     is_bind_pose_relative: bool,
@@ -70,6 +72,9 @@ struct Cli {
     /// Validates the compressed tracks, as the regression tests do
     #[arg(long)]
     test: bool,
+    /// Prints the compression time in seconds (`compression_time` of the C++ stats)
+    #[arg(long)]
+    stats: bool,
     /// The compression level, which replaces the level of the settings
     #[arg(long, value_parser = parse_level)]
     level: Option<CompressionLevel>,
@@ -135,6 +140,7 @@ fn parse_options() -> Options {
         config_filename: cli.config,
         output_bin_filename: cli.output,
         regression_testing: cli.test,
+        output_stats: cli.stats,
         compression_level: cli.level,
         is_bind_pose_relative: cli.bind_rel,
         is_bind_pose_additive0: cli.bind_add0,
@@ -690,12 +696,19 @@ fn run(mut options: Options) -> anyhow::Result<()> {
     if !is_transform && scalar_tracks.is_empty() {
         return Ok(()); // Nothing to compress
     }
+    let compression_start = std::time::Instant::now();
     let compressed = if is_transform {
         compress_track_list_with_base(&transform_tracks, &settings, transform_base)
     } else {
         compress_track_list(&scalar_tracks, &settings)
     }
     .map_err(|err| anyhow!("Failed to compress: {err:?}"))?;
+    if options.output_stats {
+        println!(
+            "compression_time: {:.9}",
+            compression_start.elapsed().as_secs_f64()
+        );
+    }
     if options.regression_testing {
         let buffer = AlignedBuffer::from_bytes(&compressed);
         let tracks = CompressedTracks::new(buffer.as_bytes(), true)
