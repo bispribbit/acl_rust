@@ -8,8 +8,8 @@ use super::bit_rate_permutations::{
     LOCAL_BIT_RATE_PERMUTATIONS_3_DOF,
 };
 use super::clip_context::{
-    ClipContext, INVALID_BIT_RATE, SegmentContext, SpaceContext, StreamFormat, TrackStream,
-    TrackStreamRange, TransformStreams,
+    ClipContext, INVALID_BIT_RATE, KeyframeStrippingMetadata, SegmentContext, SpaceContext,
+    StreamFormat, TrackStream, TrackStreamRange, TransformStreams,
 };
 use super::metric::{Adapter, ErrorMetric, Selection, Xform};
 use super::rtm::quat_mul_vector3;
@@ -18,14 +18,16 @@ use super::settings::CompressionSettings;
 use super::transform_passes::{
     clamp_scale_to_signed_floor, quat_ensure_positive_w, signed_scale_floor,
 };
-use crate::core::interpolation::find_linear_interpolation_samples_with_sample_rate;
+use crate::core::interpolation::{
+    find_linear_interpolation_alpha, find_linear_interpolation_samples_with_sample_rate,
+};
 use crate::core::types::{
     INVALID_TRACK_INDEX, RotationFormat, SampleLoopingPolicy, SampleRoundingPolicy, VectorFormat,
 };
 use crate::math::packing::{unpack_vector3_u48_unsafe, unpack_vector3_uxx_unsafe};
 use crate::math::quatf::{
     decode_dropped_component_from_floats, quat_drop_component, quat_from_positive_w_stable,
-    quat_normalize_stable, quat_restore_dropped_component,
+    quat_lerp_stable, quat_normalize_stable, quat_restore_dropped_component,
 };
 use crate::math::transform::Vqvf;
 use crate::math::{Quatf, Vector4f};
@@ -2218,8 +2220,388 @@ pub(crate) fn quantize_streams(
         if is_any_variable {
             context.find_optimal_bit_rates(clip, segment_index);
         }
+        // If we need the contributing error of each frame, find it now before we quantize
+        if settings.metadata.include_contributing_error {
+            let contributing_error = context.find_contributing_error(clip, segment_index);
+            clip.segments[segment_index].contributing_error = contributing_error;
+        }
         context.quantize_all_streams(clip, segment_index);
         bit_rates_per_segment.push(context.bit_rates().to_vec());
     }
+    // If we need the contributing error of each keyframe, sort them for the whole clip
+    if settings.metadata.include_contributing_error {
+        sort_contributing_error(clip);
+    }
     bit_rates_per_segment
+}
+
+// Contributing error: `find_contributing_error_impl`, `contributing_error_v2_t` and `sort_contributing_error`
+
+impl QuantizationContext<'_> {
+    /// `find_contributing_error_v2`: the order in which we strip the keyframes of a segment, and the error that
+    /// each keyframe contributes. We always measure with the policy with scale, to ensure that when we strip
+    /// keyframes based on the measured error the resulting clip error remains consistent.
+    pub fn find_contributing_error(
+        &mut self,
+        clip: &ClipContext,
+        segment_index: usize,
+    ) -> Vec<KeyframeStrippingMetadata> {
+        let segment = &clip.segments[segment_index];
+        let num_frames = segment.num_samples;
+        let num_transforms = clip.num_bones;
+        let n = num_transforms as usize;
+        let segment_sample_start_index = segment.clip_sample_offset;
+        let sample_rate = clip.sample_rate;
+        let clip_duration = clip.duration;
+        let playback_scale = clip.playback_scale;
+        let has_additive_base = self.space_context.has_base();
+        let is_mesh_rotation = self.space_context.space() == TransformSpace::MeshRotation;
+        let policy = Policy::new(self.error_metric.selection(true), is_mesh_rotation);
+        let topology = &*clip.topology;
+        let parents: Vec<u32> = topology.transforms.iter().map(|t| t.parent_index).collect();
+        let roots_first: Vec<u32> = topology.roots_first().collect();
+        let clip_shell_metadata = &clip.clip_shell_metadata;
+
+        // contributing_error_v2_t: samples the raw poses of the segment and converts them to object space
+        let clip_needs_scale_clamp = clip_shell_metadata
+            .iter()
+            .take(n)
+            .any(|shell| shell.needs_scale_clamp);
+        let mut segment_needs_scale_clamp = false;
+        for sample_index in 0..num_frames {
+            let clip_sample_index = segment_sample_start_index + sample_index;
+            let sample_time = scalar_min(clip_sample_index as f32 / sample_rate, clip_duration);
+            let pose = sample_index as usize * n..(sample_index as usize + 1) * n;
+            sample_streams(
+                self.raw_clip,
+                sample_time,
+                &mut self.local_raw[pose.clone()],
+            );
+            if has_additive_base {
+                for transform_index in 0..num_transforms {
+                    let i = pose.start + transform_index as usize;
+                    self.local_raw[i] = self.space_context.apply_base(
+                        clip_sample_index,
+                        transform_index,
+                        &self.local_raw[i],
+                    );
+                }
+            }
+            if clip_needs_scale_clamp && !segment_needs_scale_clamp {
+                for transform_index in 0..n {
+                    let shell = &clip_shell_metadata[transform_index];
+                    if !shell.needs_scale_clamp {
+                        continue;
+                    }
+                    let floor = shell.scale_floor().to_array();
+                    let raw = self.local_raw[pose.start + transform_index]
+                        .scale
+                        .abs()
+                        .to_array();
+                    if (0..3).any(|i| raw[i] < floor[i]) {
+                        segment_needs_scale_clamp = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if segment_needs_scale_clamp {
+            let size = self.local_raw.len();
+            self.local_raw_clamped.resize(size, Vqvf::identity());
+            self.object_raw_clamped.resize(size, Xform::default());
+            self.cached_lossy_clamped.resize(size, Xform::default());
+            self.signed_scale_floors.resize(size, Vector4f::zero());
+            self.transform_has_clamped_scale.fill(false);
+            for sample_index in 0..num_frames as usize {
+                for transform_index in 0..n {
+                    let i = sample_index * n + transform_index;
+                    let mut raw_transform = self.local_raw[i];
+                    let shell = &clip_shell_metadata[transform_index];
+                    if shell.needs_scale_clamp {
+                        let floor = shell.scale_floor();
+                        let signed_floor = signed_scale_floor(raw_transform.scale, floor);
+                        self.signed_scale_floors[i] = signed_floor;
+                        let clamped_scale =
+                            clamp_scale_to_signed_floor(raw_transform.scale, floor, signed_floor);
+                        let (a, b) = (clamped_scale.to_array(), raw_transform.scale.to_array());
+                        if !(a[0] == b[0] && a[1] == b[1] && a[2] == b[2]) {
+                            self.transform_has_clamped_scale[transform_index] = true;
+                        }
+                        raw_transform.scale = clamped_scale;
+                    }
+                    self.local_raw_clamped[i] = raw_transform;
+                }
+                let pose = sample_index * n..(sample_index + 1) * n;
+                policy.local_to_object_space(
+                    &roots_first,
+                    &parents,
+                    &self.local_raw_clamped[pose.clone()],
+                    &mut self.object_raw_clamped[pose],
+                );
+            }
+            for transform_index in clip.topology.roots_first() {
+                let ti = transform_index as usize;
+                let parent_index = clip.topology.transforms[ti].parent_index;
+                let parent_clamped = parent_index != INVALID_TRACK_INDEX
+                    && self.has_clamped_ancestor_or_self[parent_index as usize];
+                self.has_clamped_ancestor_or_self[ti] =
+                    self.transform_has_clamped_scale[ti] || parent_clamped;
+            }
+        }
+
+        for sample_index in 0..num_frames as usize {
+            let pose = sample_index * n..(sample_index + 1) * n;
+            policy.local_to_object_space(
+                &roots_first,
+                &parents,
+                &self.local_raw[pose.clone()],
+                &mut self.object_raw[pose],
+            );
+        }
+
+        // find_contributing_error_impl
+        let mut contributing_error =
+            vec![KeyframeStrippingMetadata::default(); num_frames as usize];
+        let segment_index_u32 = segment.segment_index;
+        let mut frames_retained = u32::MAX; // By default, every frame is present
+        let is_retained = |frames: u32, frame_index: u32| (frames & (1 << (31 - frame_index))) != 0;
+
+        // First and last frame of the segment cannot be removed and thus contribute infinite error
+        contributing_error[0] =
+            KeyframeStrippingMetadata::new(0, segment_index_u32, u32::MAX, f32::INFINITY, false);
+        contributing_error[num_frames as usize - 1] = KeyframeStrippingMetadata::new(
+            num_frames - 1,
+            segment_index_u32,
+            u32::MAX,
+            f32::INFINITY,
+            false,
+        );
+
+        let src = SampleSource {
+            clip,
+            segment,
+            raw: self.raw_clip,
+        };
+        let all_indices: Vec<CacheIndices> = (0..num_transforms)
+            .map(|t| {
+                self.database
+                    .find_cache_entries(t, self.bit_rates[t as usize])
+            })
+            .collect();
+        let mut lossy_transforms_start = vec![Vqvf::identity(); n];
+        let mut lossy_transforms_end = vec![Vqvf::identity(); n];
+        let mut lossy_local_pose = vec![Vqvf::identity(); n];
+        let mut lossy_local_pose_clamped = vec![Vqvf::identity(); n];
+        let mut lossy_object_pose = vec![Xform::default(); n];
+        let mut lossy_object_pose_clamped = vec![Xform::default(); n];
+
+        // We iterate until every frame but the first and last have been removed
+        for iteration_count in 1..num_frames.saturating_sub(1) {
+            let mut best_error = KeyframeStrippingMetadata::new(
+                u32::MAX,
+                segment_index_u32,
+                u32::MAX,
+                f32::INFINITY,
+                false,
+            );
+
+            // Calculate how much error each frame contributes as we remove them, skip the first and last
+            for frame_index in 1..num_frames - 1 {
+                if !is_retained(frames_retained, frame_index) {
+                    continue; // This frame has already been removed, skip it
+                }
+                let mut interp_start_frame_index = frame_index - 1;
+                while !is_retained(frames_retained, interp_start_frame_index) {
+                    interp_start_frame_index -= 1;
+                }
+                let mut interp_end_frame_index = frame_index + 1;
+                while !is_retained(frames_retained, interp_end_frame_index) {
+                    interp_end_frame_index += 1;
+                }
+
+                // The sample time is calculated from the full clip duration to be consistent with decompression
+                let interp_start_time = scalar_min(
+                    (interp_start_frame_index + segment_sample_start_index) as f32 / sample_rate,
+                    clip_duration,
+                );
+                let interp_end_time = scalar_min(
+                    (interp_end_frame_index + segment_sample_start_index) as f32 / sample_rate,
+                    clip_duration,
+                );
+                for transform_index in 0..num_transforms {
+                    let ti = transform_index as usize;
+                    lossy_transforms_start[ti] = self.database.sample(
+                        src,
+                        transform_index,
+                        self.bit_rates[ti],
+                        all_indices[ti],
+                        interp_start_time,
+                    );
+                }
+                for transform_index in 0..num_transforms {
+                    let ti = transform_index as usize;
+                    lossy_transforms_end[ti] = self.database.sample(
+                        src,
+                        transform_index,
+                        self.bit_rates[ti],
+                        all_indices[ti],
+                        interp_end_time,
+                    );
+                }
+
+                // We'll retain the worst error as the current frame's contributing error
+                let mut max_contributing_error_sq = 0.0_f32;
+                let mut is_keyframe_trivial = true;
+                for interp_frame_index in interp_start_frame_index + 1..interp_end_frame_index {
+                    let interpolation_alpha = find_linear_interpolation_alpha(
+                        interp_frame_index as f32,
+                        interp_start_frame_index,
+                        interp_end_frame_index,
+                        SampleRoundingPolicy::None,
+                        SampleLoopingPolicy::Clamp,
+                    );
+
+                    // Interpolate our transforms in local space before we convert or apply the additive
+                    for ti in 0..n {
+                        let start = &lossy_transforms_start[ti];
+                        let end = &lossy_transforms_end[ti];
+                        lossy_local_pose[ti] = Vqvf {
+                            rotation: quat_lerp_stable(
+                                start.rotation,
+                                end.rotation,
+                                interpolation_alpha,
+                            ),
+                            translation: Vector4f::lerp(
+                                start.translation,
+                                end.translation,
+                                interpolation_alpha,
+                            ),
+                            scale: Vector4f::lerp(start.scale, end.scale, interpolation_alpha),
+                        };
+                    }
+
+                    // contributing_error_v2_t::measure
+                    let clip_sample_index = segment_sample_start_index + interp_frame_index;
+                    if has_additive_base {
+                        for transform_index in 0..num_transforms {
+                            let ti = transform_index as usize;
+                            lossy_local_pose[ti] = self.space_context.apply_base(
+                                clip_sample_index,
+                                transform_index,
+                                &lossy_local_pose[ti],
+                            );
+                        }
+                    }
+                    if segment_needs_scale_clamp {
+                        let pose_signed_floors =
+                            &self.signed_scale_floors[interp_frame_index as usize * n..];
+                        for ti in 0..n {
+                            let mut lossy_transform = lossy_local_pose[ti];
+                            if self.transform_has_clamped_scale[ti] {
+                                let floor = clip_shell_metadata[ti].scale_floor();
+                                lossy_transform.scale = clamp_scale_to_signed_floor(
+                                    lossy_transform.scale,
+                                    floor,
+                                    pose_signed_floors[ti],
+                                );
+                            }
+                            lossy_local_pose_clamped[ti] = lossy_transform;
+                        }
+                        policy.local_to_object_space(
+                            &roots_first,
+                            &parents,
+                            &lossy_local_pose_clamped,
+                            &mut lossy_object_pose_clamped,
+                        );
+                    }
+                    policy.local_to_object_space(
+                        &roots_first,
+                        &parents,
+                        &lossy_local_pose,
+                        &mut lossy_object_pose,
+                    );
+
+                    let pose_start = interp_frame_index as usize * n;
+                    for ti in 0..n {
+                        let transform_data = &clip.metadata[ti];
+                        let mut error_sq = policy.error(
+                            transform_data.shell_distance,
+                            &self.object_raw[pose_start + ti],
+                            &lossy_object_pose[ti],
+                        );
+                        if segment_needs_scale_clamp && self.has_clamped_ancestor_or_self[ti] {
+                            let clamped_error_sq = policy.error(
+                                transform_data.shell_distance,
+                                &self.object_raw_clamped[pose_start + ti],
+                                &lossy_object_pose_clamped[ti],
+                            );
+                            error_sq = scalar_max(error_sq, clamped_error_sq);
+                        }
+                        let precision_sq = transform_data.precision * transform_data.precision;
+                        max_contributing_error_sq = scalar_max(max_contributing_error_sq, error_sq);
+                        is_keyframe_trivial &= error_sq <= precision_sq;
+                    }
+                }
+
+                // The keyframe stripping threshold and the database compare the contributing error of clips with
+                // different playback scales, thus we store it in playback units
+                let max_contributing_errorf = max_contributing_error_sq.sqrt() * playback_scale;
+
+                // If our current frame's contributing error is lowest, it is the best candidate for removal
+                if max_contributing_errorf < best_error.stripping_error
+                    || best_error.keyframe_index == u32::MAX
+                {
+                    best_error = KeyframeStrippingMetadata::new(
+                        frame_index,
+                        segment_index_u32,
+                        iteration_count - 1,
+                        max_contributing_errorf,
+                        is_keyframe_trivial,
+                    );
+                }
+            }
+
+            // We found the best frame to remove, remove it
+            contributing_error[best_error.keyframe_index as usize] = best_error;
+            frames_retained &= !(1 << (31 - best_error.keyframe_index));
+        }
+
+        // Sort them by the order they should be stripped from this segment
+        // `std::sort` uses an insertion sort with 32 entries or less: it is stable, like `sort_by_key`
+        contributing_error.sort_by_key(|entry| entry.stripping_index);
+        contributing_error
+    }
+}
+
+/// `sort_contributing_error`: the stripping order relative to the whole clip.
+fn sort_contributing_error(clip: &mut ClipContext) {
+    let num_samples = clip.num_samples;
+    let num_segments = clip.segments.len();
+    let mut num_stripped_in_segment = vec![0_u32; num_segments];
+    let mut contributing_error = Vec::with_capacity(num_samples as usize);
+    for stripping_index in 0..num_samples {
+        let mut best_error =
+            KeyframeStrippingMetadata::new(u32::MAX, 0, u32::MAX, f32::INFINITY, false);
+        for (segment, &segment_strip_index) in clip.segments.iter().zip(&num_stripped_in_segment) {
+            if segment_strip_index >= segment.num_samples {
+                continue; // We've stripped every keyframe from this segment
+            }
+            // We use <= because if the stripping error is the same, the order in which we remove keyframes
+            // doesn't matter
+            if segment.contributing_error[segment_strip_index as usize].stripping_error
+                <= best_error.stripping_error
+            {
+                best_error = segment.contributing_error[segment_strip_index as usize];
+            }
+        }
+
+        // Update our stripping and keyframe indices to make it relative to the clip
+        best_error.stripping_index = stripping_index;
+        best_error.keyframe_index +=
+            clip.segments[best_error.segment_index as usize].clip_sample_offset;
+        num_stripped_in_segment[best_error.segment_index as usize] += 1;
+        contributing_error.push(best_error);
+    }
+    clip.contributing_error = contributing_error;
 }

@@ -784,17 +784,24 @@ pub(crate) fn compress_transform_track_list(
     error_metric.set_clip_has_scale(true);
 
     let mut segmenting_settings = SegmentingSettings::default();
-    if settings.enable_database_support
-        || settings.keyframe_stripping.is_enabled()
-        || settings.metadata.include_contributing_error
-    {
-        // The contributing error is not ported yet
-        return Err(CompressError::Unsupported);
+    // If we enable database support or keyframe stripping, include the metadata we need
+    let mut remove_contributing_error = false;
+    if settings.enable_database_support {
+        settings.metadata.include_contributing_error = true;
+    } else if settings.keyframe_stripping.is_enabled() {
+        // If we only enable the contributing error for keyframe stripping, make sure to strip it afterwards
+        remove_contributing_error = !settings.metadata.include_contributing_error;
+        settings.metadata.include_contributing_error = true;
     }
     let is_any_variable = settings.rotation_format.is_variable()
         || settings.translation_format.is_variable()
         || settings.scale_format.is_variable();
     if !is_any_variable {
+        if settings.metadata.include_contributing_error {
+            return Err(CompressError::InvalidSettings(
+                "Raw tracks have no contributing error",
+            ));
+        }
         segmenting_settings.ideal_num_samples = u32::MAX;
         segmenting_settings.max_num_samples = u32::MAX;
     }
@@ -907,6 +914,12 @@ pub(crate) fn compress_transform_track_list(
     let num_output_bones = output_bone_mapping.len() as u32;
     calculate_animated_data_size(&mut lossy_clip, &output_bone_mapping);
 
+    // Remove whole keyframes as needed
+    strip_keyframes(&mut lossy_clip, &settings);
+    if remove_contributing_error {
+        settings.metadata.include_contributing_error = false;
+    }
+
     write_transform_buffer(
         track_list,
         &lossy_clip,
@@ -984,11 +997,14 @@ fn write_transform_buffer(
         .include_track_descriptions
         .then(|| write_track_descriptions(track_list, output_bone_mapping));
     let len = |v: &Option<Vec<u8>>| v.as_ref().map_or(0, |v| v.len() as u32);
+    let contributing_error = metadata
+        .include_contributing_error
+        .then(|| write_contributing_error(clip));
     let mut metadata_size = len(&list_name);
     metadata_size = align_to(metadata_size, 4) + len(&names);
     metadata_size = align_to(metadata_size, 4) + len(&parents);
     metadata_size = align_to(metadata_size, 4) + len(&descriptions);
-    metadata_size = align_to(metadata_size, 4);
+    metadata_size = align_to(metadata_size, 4) + len(&contributing_error);
     if metadata_size != 0 {
         buffer_size = align_to(align_to(buffer_size, 4) + metadata_size, 4)
             + OPTIONAL_METADATA_HEADER_SIZE as u32;
@@ -1188,11 +1204,12 @@ fn write_transform_buffer(
                 *offset += bytes.len() as u32;
             }
         };
-        let [f0, f1, f2, f3, _] = &mut fields;
+        let [f0, f1, f2, f3, f4] = &mut fields;
         copy(&mut buffer, &mut offset, f0, &list_name, false);
         copy(&mut buffer, &mut offset, f1, &names, true);
         copy(&mut buffer, &mut offset, f2, &parents, true);
         copy(&mut buffer, &mut offset, f3, &descriptions, true);
+        copy(&mut buffer, &mut offset, f4, &contributing_error, true);
         for (i, field) in fields.iter().enumerate() {
             put_u32(&mut buffer, metadata_header + i as u32 * 4, *field);
         }
@@ -1202,4 +1219,83 @@ fn write_transform_buffer(
     let hash = hash32(&buffer[RAW_BUFFER_HEADER_SIZE as usize..]);
     put_u32(&mut buffer, 4, hash);
     Ok(buffer)
+}
+
+/// `write_contributing_error`: one `keyframe_stripping_metadata_t` (20 bytes) per keyframe of the clip.
+fn write_contributing_error(clip: &ClipContext) -> Vec<u8> {
+    let mut out = Vec::with_capacity(clip.contributing_error.len() * 20);
+    for entry in &clip.contributing_error {
+        out.extend_from_slice(&entry.keyframe_index.to_le_bytes());
+        out.extend_from_slice(&entry.segment_index.to_le_bytes());
+        out.extend_from_slice(&entry.stripping_index.to_le_bytes());
+        out.extend_from_slice(&entry.stripping_error.to_le_bytes());
+        out.extend_from_slice(&[u8::from(entry.is_keyframe_trivial), 0, 0, 0]);
+    }
+    out
+}
+
+/// `strip_keyframes`: removes whole keyframes, in the order of their contributing error.
+fn strip_keyframes(clip: &mut ClipContext, settings: &CompressionSettings) {
+    if !settings.keyframe_stripping.is_enabled() {
+        return; // We don't want to strip keyframes, nothing to do
+    }
+    let num_keyframes = clip.num_samples;
+    let num_segments = clip.segments.len() as u32;
+    for segment in &mut clip.segments {
+        // `bitset_set_range(0, num_samples, true)`: the most significant bit is the first sample
+        segment.hard_keyframes = if segment.num_samples >= 32 {
+            u32::MAX
+        } else {
+            !(u32::MAX >> segment.num_samples)
+        };
+    }
+
+    let num_movable_frames = if num_keyframes >= 2 {
+        num_keyframes - num_segments * 2
+    } else {
+        0
+    };
+    let contributing_error = &clip.contributing_error;
+    let mut num_keyframes_to_strip = 0;
+    if settings.keyframe_stripping.strip_trivial {
+        while num_keyframes_to_strip < num_movable_frames {
+            if !contributing_error[num_keyframes_to_strip as usize].is_keyframe_trivial {
+                break; // Found the first non-trivial keyframe
+            }
+            num_keyframes_to_strip += 1;
+        }
+    }
+    while num_keyframes_to_strip < num_movable_frames {
+        if contributing_error[num_keyframes_to_strip as usize].stripping_error
+            > settings.keyframe_stripping.threshold
+        {
+            break; // The error exceeds our threshold, stop stripping keyframes
+        }
+        num_keyframes_to_strip += 1;
+    }
+    let num_proportion_keyframes_to_strip = num_movable_frames
+        .min((settings.keyframe_stripping.proportion * num_keyframes as f32) as u32);
+    num_keyframes_to_strip = num_keyframes_to_strip.max(num_proportion_keyframes_to_strip);
+
+    let num_bits_saved: u32 = contributing_error[..num_keyframes_to_strip as usize]
+        .iter()
+        .map(|entry| clip.segments[entry.segment_index as usize].animated_pose_bit_size)
+        .sum();
+    let num_bytes_segment_overhead = (STRIPPED_SEGMENT_HEADER_SIZE - SEGMENT_HEADER_SIZE) as u32;
+    let num_bytes_stripping_overhead = num_segments * num_bytes_segment_overhead;
+    let num_bytes_saved = num_bits_saved / 8; // Round down to a full byte to be conservative
+    if num_bytes_saved <= num_bytes_stripping_overhead {
+        num_keyframes_to_strip = 0;
+    }
+
+    for index in 0..num_keyframes_to_strip as usize {
+        let entry = clip.contributing_error[index];
+        let segment = &mut clip.segments[entry.segment_index as usize];
+        let segment_keyframe_index = entry.keyframe_index - segment.clip_sample_offset;
+        segment.hard_keyframes &= !(1 << (31 - segment_keyframe_index));
+        let num_stored_samples = segment.hard_keyframes.count_ones();
+        let num_animated_data_bits = segment.animated_pose_bit_size * num_stored_samples;
+        segment.animated_data_size = align_to(num_animated_data_bits, 8) / 8;
+    }
+    clip.has_stripped_keyframes = num_keyframes_to_strip != 0;
 }

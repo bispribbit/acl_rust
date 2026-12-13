@@ -275,10 +275,32 @@ impl TransformStreams {
 /// `keyframe_stripping_metadata_t`
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct KeyframeStrippingMetadata {
+    /// Clip relative keyframe index, segment relative until `sort_contributing_error`
     pub keyframe_index: u32,
+    pub segment_index: u32,
+    /// In which order to strip the keyframes, `u32::MAX` when the keyframe cannot be stripped
     pub stripping_index: u32,
-    pub contributing_error: f32,
+    /// The error that remains when the keyframe is removed, in playback units
+    pub stripping_error: f32,
     pub is_keyframe_trivial: bool,
+}
+
+impl KeyframeStrippingMetadata {
+    pub const fn new(
+        keyframe_index: u32,
+        segment_index: u32,
+        stripping_index: u32,
+        stripping_error: f32,
+        is_keyframe_trivial: bool,
+    ) -> Self {
+        Self {
+            keyframe_index,
+            segment_index,
+            stripping_index,
+            stripping_error,
+            is_keyframe_trivial,
+        }
+    }
 }
 
 /// `segment_context`
