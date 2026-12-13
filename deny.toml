@@ -70,6 +70,7 @@ allow = [
     "CC0-1.0",
     "ISC",
     "MIT",
+    "MIT-0",                          # MIT without the attribution clause (encase, used by Bevy)
     "Unicode-3.0",
     "MPL-2.0",                        # Considered copyleft. Fine as long as you don't modify anything.
     "Zlib",
