@@ -5,7 +5,7 @@
     reason = "bit-exact port: these comparisons are exact in the C++ library, a tolerance would change the output"
 )]
 
-use alloc::rc::Rc;
+use alloc::{rc::Rc, vec, vec::Vec};
 use core::ops::Sub as _;
 
 use super::clip_context::{

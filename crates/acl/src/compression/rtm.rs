@@ -11,6 +11,7 @@
     reason = "hot path: bounds-checked access costs measurable speed against the C++ library; indices come from the clip layout"
 )]
 
+use crate::math::scalar;
 use crate::math::transform::{Vqsf, Vqvf};
 use crate::math::{Quatf, Vector4f};
 use core::ops::{Add as _, Div as _, Mul as _, Sub as _};
@@ -52,7 +53,7 @@ pub fn vector_dot3(lhs: Vector4f, rhs: Vector4f) -> f32 {
 
 /// `rtm::vector_length3`
 pub fn vector_length3(input: Vector4f) -> f32 {
-    vector_dot3(input, input).sqrt()
+    scalar::sqrt(vector_dot3(input, input))
 }
 
 /// `rtm::vqv_mul_no_scale`
@@ -84,7 +85,7 @@ pub fn quat_dot_d(lhs: Quatd, rhs: Quatd) -> f64 {
 
 /// `rtm::quat_normalize`: `input * (1.0 / sqrt(dot))`.
 pub fn quat_normalize_d(input: Quatd) -> Quatd {
-    let inv_len = 1.0 / quat_dot_d(input, input).sqrt();
+    let inv_len = 1.0 / scalar::sqrt_f64(quat_dot_d(input, input));
     input.map(|v| v * inv_len)
 }
 
@@ -111,7 +112,7 @@ pub fn vector_dot3_d(lhs: Vector4d, rhs: Vector4d) -> f64 {
 
 /// `rtm::vector_normalize3`: `input * (1.0 / sqrt(dot3))`.
 pub fn vector_normalize3_d(input: Vector4d) -> Vector4d {
-    let inv_len = 1.0 / vector_dot3_d(input, input).sqrt();
+    let inv_len = 1.0 / scalar::sqrt_f64(vector_dot3_d(input, input));
     input.map(|v| v * inv_len)
 }
 
@@ -144,10 +145,10 @@ pub fn rigid_error_terms_precise(
     }
     let delta_rotation = quat_mul_d(quat_conjugate_d(raw_rotation), lossy_rotation);
     let rotation_axis = vector_normalize3_d(delta_rotation);
-    let half_sin_angle = (1.0 - raw_lossy_quat_dot * raw_lossy_quat_dot).sqrt();
+    let half_sin_angle = scalar::sqrt_f64(1.0 - raw_lossy_quat_dot * raw_lossy_quat_dot);
     let along_axis = vector_dot3_d(delta_translation, rotation_axis);
     let along_axis_sq = along_axis * along_axis;
-    let inner_side = max_d(delta_translation_len_sq - along_axis_sq, 0.0).sqrt();
+    let inner_side = scalar::sqrt_f64(max_d(delta_translation_len_sq - along_axis_sq, 0.0));
     RigidErrorTerms {
         along_axis_sq,
         inner_side,
@@ -227,8 +228,11 @@ pub fn vqs_error_squared_precise(
     if scale_error == 0.0 {
         return raw_rigid_error_sq;
     }
-    let raw_rigid_error = raw_rigid_error_sq.sqrt();
-    let lossy_rigid_error = rigid_error_squared(&terms, lossy_scale.abs() * sphere_radius).sqrt();
+    let raw_rigid_error = scalar::sqrt_f64(raw_rigid_error_sq);
+    let lossy_rigid_error = scalar::sqrt_f64(rigid_error_squared(
+        &terms,
+        lossy_scale.abs() * sphere_radius,
+    ));
     let error = min_d(raw_rigid_error, lossy_rigid_error) + scale_error;
     error * error
 }
@@ -601,7 +605,7 @@ impl Matrix3x4 {
 pub fn vector_normalize3_or(input: Vector4f, fallback: Vector4f) -> Vector4f {
     let len_sq = vector_dot3(input, input);
     if len_sq >= 1.0e-8 {
-        input.div(Vector4f::splat(len_sq.sqrt()))
+        input.div(Vector4f::splat(scalar::sqrt(len_sq)))
     } else {
         fallback
     }
@@ -623,7 +627,7 @@ pub fn quat_from_matrix(x_axis: Vector4f, y_axis: Vector4f, z_axis: Vector4f) ->
     let rows = [x_axis.to_array(), y_axis.to_array(), z_axis.to_array()];
     let trace = rows[0][0] + rows[1][1] + rows[2][2];
     if trace > 0.0 {
-        let trace_sqrt = (trace + 1.0).sqrt();
+        let trace_sqrt = scalar::sqrt(trace + 1.0);
         let half_inv_trace = (1.0 / trace_sqrt) * 0.5;
         let x = (rows[1][2] - rows[2][1]) * half_inv_trace;
         let y = (rows[2][0] - rows[0][2]) * half_inv_trace;
@@ -638,7 +642,7 @@ pub fn quat_from_matrix(x_axis: Vector4f, y_axis: Vector4f, z_axis: Vector4f) ->
     let next = (best + 1) % 3;
     let next_next = (next + 1) % 3;
     let pseudo_trace = 1.0 + rows[best][best] - rows[next][next] - rows[next_next][next_next];
-    let pseudo_trace_sqrt = pseudo_trace.sqrt();
+    let pseudo_trace_sqrt = scalar::sqrt(pseudo_trace);
     let half_inv = (1.0 / pseudo_trace_sqrt) * 0.5;
     let mut values = [0.0_f32; 4];
     values[best] = pseudo_trace_sqrt * 0.5;

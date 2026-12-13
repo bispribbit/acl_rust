@@ -28,6 +28,7 @@ use crate::core::types::{
     CompressedTracksVersion, RotationFormat, SampleLoopingPolicy, SampleRoundingPolicy, TrackType,
     VectorFormat,
 };
+use crate::math::scalar;
 
 /// Byte offsets of the `tracks_header` fields from the start of the buffer.
 pub mod tracks_header {
@@ -410,7 +411,7 @@ pub fn seek<S: DecompressionSettings>(
                     looping_policy,
                 );
                 if rounding_policy != SampleRoundingPolicy::PerTrack
-                    && context.interpolation_alpha.floor() != context.interpolation_alpha
+                    && scalar::floor(context.interpolation_alpha) != context.interpolation_alpha
                 {
                     context.effective_rounding_policy = SampleRoundingPolicy::None;
                 }
@@ -506,7 +507,7 @@ pub fn seek<S: DecompressionSettings>(
                     looping_policy,
                 );
                 if rounding_policy != SampleRoundingPolicy::PerTrack
-                    && context.interpolation_alpha.floor() != context.interpolation_alpha
+                    && scalar::floor(context.interpolation_alpha) != context.interpolation_alpha
                 {
                     context.effective_rounding_policy = SampleRoundingPolicy::None;
                 }

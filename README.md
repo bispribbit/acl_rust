@@ -34,6 +34,8 @@ context.decompress_tracks(&mut pose);
 
 As in C++, `TrackWriter` lets you write the output straight into your own pose format. `DecompressionSettings` removes the code for formats and features you don't use at compile time.
 
+`acl` is `no_std` and needs only `alloc`. Its default `std` feature only makes it use the `std` float functions. Without that feature, `acl` uses SSE4.1 instructions on x86-64, or the `libm` crate on other targets. These functions are exactly rounded, so the output is the same with or without `std`.
+
 The build targets `x86-64-v2` (SSE4.2 and POPCNT, see `.cargo/config.toml`), which is the instruction set of ACL's `ACL_ISA_LEVEL=v2`.
 
 ## Validation against the C++ library

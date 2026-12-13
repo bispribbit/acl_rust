@@ -11,6 +11,7 @@
 )]
 
 use super::types::{SampleLoopingPolicy, SampleRoundingPolicy};
+use crate::math::scalar;
 
 /// Result of a search for the two samples to interpolate.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -27,7 +28,7 @@ pub fn apply_rounding_policy(interpolation_alpha: f32, policy: SampleRoundingPol
         SampleRoundingPolicy::None | SampleRoundingPolicy::PerTrack => interpolation_alpha,
         SampleRoundingPolicy::Floor => 0.0,
         SampleRoundingPolicy::Ceil => 1.0,
-        SampleRoundingPolicy::Nearest => (interpolation_alpha + 0.5).floor(),
+        SampleRoundingPolicy::Nearest => scalar::floor(interpolation_alpha + 0.5),
     }
 }
 
@@ -146,7 +147,7 @@ pub fn find_linear_interpolation_alpha(
         interpolation_alpha
     } else {
         // SampleRoundingPolicy::Nearest
-        (interpolation_alpha + 0.5).floor()
+        scalar::floor(interpolation_alpha + 0.5)
     }
 }
 

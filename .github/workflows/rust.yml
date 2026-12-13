@@ -33,3 +33,23 @@ jobs:
 
     - name: Cargo Test
       run: cargo test --all-features --all-targets
+
+    # `acl` without its default `std` feature is `no_std` (it needs only `alloc`)
+    - name: Cargo Clippy (acl, no_std)
+      run: cargo clippy -p acl --no-default-features --all-targets -- -D warnings
+
+    - name: Cargo Test (acl, no_std)
+      run: cargo test -p acl --no-default-features --all-targets
+
+    # Without SSE4.1 `acl` uses its scalar code paths, and `libm` when `std` is off
+    - name: Cargo Clippy (acl, no SSE4.1)
+      env:
+        RUSTFLAGS: -C target-cpu=x86-64
+      run: |
+        cargo clippy -p acl --all-targets -- -D warnings
+        cargo clippy -p acl --no-default-features --all-targets -- -D warnings
+
+    - name: Cargo Test (acl, no SSE4.1, no_std)
+      env:
+        RUSTFLAGS: -C target-cpu=x86-64
+      run: cargo test -p acl --no-default-features --all-targets

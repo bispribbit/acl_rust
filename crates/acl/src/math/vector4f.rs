@@ -16,9 +16,8 @@
 
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{
-    __m128, _MM_FROUND_NO_EXC, _MM_FROUND_TO_ZERO, _mm_add_ps, _mm_and_ps, _mm_andnot_ps,
-    _mm_cmpge_ps, _mm_cvtss_f32, _mm_loadu_ps, _mm_movehl_ps, _mm_movelh_ps, _mm_or_ps,
-    _mm_round_ps, _mm_set_ps1, _mm_shuffle_ps, _mm_sub_ps, _mm_unpackhi_ps, _mm_unpacklo_ps,
+    __m128, _mm_and_ps, _mm_andnot_ps, _mm_cvtss_f32, _mm_loadu_ps, _mm_movehl_ps, _mm_movelh_ps,
+    _mm_or_ps, _mm_shuffle_ps, _mm_unpackhi_ps, _mm_unpacklo_ps,
 };
 
 /// A 4-wide float vector (`rtm::vector4f`).
@@ -40,9 +39,9 @@ pub type Mask4f = Vector4f;
 mod imp {
     use super::{_mm_and_ps, _mm_andnot_ps, _mm_or_ps, Vector4f};
     use core::arch::x86_64::{
-        _mm_add_ps, _mm_blendv_ps, _mm_cmpeq_ps, _mm_cmpge_ps, _mm_cmple_ps, _mm_cmplt_ps,
-        _mm_cmpneq_ps, _mm_div_ps, _mm_movemask_ps, _mm_mul_ps, _mm_set_ps, _mm_set_ps1,
-        _mm_sqrt_ps, _mm_storeu_ps, _mm_sub_ps, _mm_xor_ps,
+        _mm_add_ps, _mm_cmpeq_ps, _mm_cmpge_ps, _mm_cmple_ps, _mm_cmplt_ps, _mm_cmpneq_ps,
+        _mm_div_ps, _mm_movemask_ps, _mm_mul_ps, _mm_set_ps, _mm_set_ps1, _mm_sqrt_ps,
+        _mm_storeu_ps, _mm_sub_ps, _mm_xor_ps,
     };
 
     #[inline(always)]
@@ -106,7 +105,7 @@ mod imp {
         #[cfg(target_feature = "sse4.1")]
         {
             // SAFETY: the `sse4.1` target feature is enabled at compile time.
-            Vector4f(unsafe { _mm_blendv_ps(if_false.0, if_true.0, mask.0) })
+            Vector4f(unsafe { core::arch::x86_64::_mm_blendv_ps(if_false.0, if_true.0, mask.0) })
         }
         #[cfg(not(target_feature = "sse4.1"))]
         {
@@ -521,6 +520,10 @@ impl Vector4f {
     pub fn round_symmetric(self) -> Self {
         #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
         {
+            use core::arch::x86_64::{
+                _MM_FROUND_NO_EXC, _MM_FROUND_TO_ZERO, _mm_add_ps, _mm_cmpge_ps, _mm_round_ps,
+                _mm_set_ps1, _mm_sub_ps,
+            };
             // SAFETY: the `sse4.1` target feature is enabled at compile time.
             unsafe {
                 let sign_mask = _mm_set_ps1(-0.0);
@@ -537,7 +540,8 @@ impl Vector4f {
         #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
         {
             let [x, y, z, w] = self.to_array();
-            Self::new(x.round(), y.round(), z.round(), w.round())
+            let round = super::scalar::round;
+            Self::new(round(x), round(y), round(z), round(w))
         }
     }
 }
@@ -626,6 +630,7 @@ impl core::ops::Neg for Vector4f {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
 
     #[test]
     fn arithmetic_matches_scalar_order() {

@@ -41,8 +41,10 @@ use crate::math::quatf::{
     decode_dropped_component_from_floats, quat_drop_component, quat_from_positive_w_stable,
     quat_lerp_stable, quat_normalize_stable, quat_restore_dropped_component,
 };
+use crate::math::scalar;
 use crate::math::transform::Vqvf;
 use crate::math::{Quatf, Vector4f};
+use alloc::{vec, vec::Vec};
 use core::ops::{Add as _, Mul as _};
 
 // variable_bit_rates.h
@@ -1966,7 +1968,7 @@ impl<'a> QuantizationContext<'a> {
                 break; // The error is too high, early out
             }
         }
-        max_error_sq.sqrt()
+        scalar::sqrt(max_error_sq)
     }
 
     /// `update_cached_transforms_v2`
@@ -2644,7 +2646,8 @@ impl QuantizationContext<'_> {
 
                 // The keyframe stripping threshold and the database compare the contributing error of clips with
                 // different playback scales, thus we store it in playback units
-                let max_contributing_errorf = max_contributing_error_sq.sqrt() * playback_scale;
+                let max_contributing_errorf =
+                    scalar::sqrt(max_contributing_error_sq) * playback_scale;
 
                 // If our current frame's contributing error is lowest, it is the best candidate for removal
                 if max_contributing_errorf < best_error.stripping_error

@@ -6,11 +6,11 @@
     reason = "hot path: mirrors the C++ forced inlining; without it the compiler may not inline across the decompression and bit rate search loops"
 )]
 
+use crate::math::scalar;
 use core::arch::x86_64::{
     __m128, _mm_add_ps, _mm_and_ps, _mm_and_si128, _mm_castsi128_ps, _mm_cmpeq_epi32,
-    _mm_cvtsi32_si128, _mm_div_ps, _mm_dp_ps, _mm_mul_ps, _mm_set_ps1, _mm_set1_epi32,
-    _mm_setzero_si128, _mm_shuffle_ps, _mm_sqrt_ss, _mm_sub_ps, _mm_unpacklo_epi8,
-    _mm_unpacklo_epi16, _mm_xor_ps,
+    _mm_cvtsi32_si128, _mm_div_ps, _mm_mul_ps, _mm_set_ps1, _mm_set1_epi32, _mm_setzero_si128,
+    _mm_shuffle_ps, _mm_sqrt_ss, _mm_sub_ps, _mm_unpacklo_epi8, _mm_unpacklo_epi16, _mm_xor_ps,
 };
 #[cfg(target_arch = "x86_64")]
 use core::ops::{Div as _, Mul as _};
@@ -136,7 +136,7 @@ pub fn lerp_no_normalization(start: Quatf, end: Quatf, alpha: f32) -> Quatf {
             let start = start.0.0;
             let end = end.0.0;
             #[cfg(target_feature = "sse4.1")]
-            let dot = _mm_dp_ps::<0xFF>(start, end);
+            let dot = core::arch::x86_64::_mm_dp_ps::<0xFF>(start, end);
             #[cfg(not(target_feature = "sse4.1"))]
             let dot = {
                 let x2_y2_z2_w2 = _mm_mul_ps(start, end);
@@ -247,7 +247,7 @@ pub fn quat_from_positive_w_stable(input: Vector4f) -> Quatf {
     let result = 1.0 - x * x;
     let result = result - y * y;
     let w_squared = result - z * z;
-    let w = w_squared.abs().sqrt();
+    let w = scalar::sqrt(w_squared.abs());
     Quatf::new(x, y, z, w)
 }
 
@@ -256,7 +256,7 @@ pub fn quat_from_positive_w_stable(input: Vector4f) -> Quatf {
 pub fn quat_normalize_stable(input: Quatf) -> Quatf {
     let input_v = input.0;
     let dot = vector_dot_stable(input_v, input_v);
-    let inv_len = 1.0 / dot.sqrt();
+    let inv_len = 1.0 / scalar::sqrt(dot);
     Quatf(input_v.mul_scalar(inv_len))
 }
 

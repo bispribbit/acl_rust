@@ -9,7 +9,9 @@ use super::track_array::TrackArray;
 use crate::core::types::{INVALID_TRACK_INDEX, SampleRoundingPolicy, TrackType};
 use crate::decompression::{DecompressionContext, DecompressionSettings};
 use crate::math::Vector4f;
+use crate::math::scalar;
 use crate::math::transform::Vqvf;
+use alloc::{vec, vec::Vec};
 
 /// `track_error`: the largest error of a track list, and where it happens.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -284,7 +286,7 @@ fn calculate_transform_error<S: DecompressionSettings>(
     }
 
     // We computed the squared error in the units of the clip, we return it in playback units
-    result.error = result.error.sqrt() * raw_tracks.playback_scale();
+    result.error = scalar::sqrt(result.error) * raw_tracks.playback_scale();
     result
 }
 

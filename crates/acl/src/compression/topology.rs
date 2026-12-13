@@ -3,6 +3,7 @@
 use super::settings::TransformSpace;
 use super::track_array::TrackArray;
 use crate::core::types::INVALID_TRACK_INDEX;
+use alloc::vec::Vec;
 
 /// `transform_topology_t`
 #[derive(Clone, Debug, Default)]

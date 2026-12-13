@@ -1,5 +1,7 @@
 //! Port of `acl/core/time_utils.h`.
 
+use crate::math::scalar;
+
 /// Returns the number of samples for a duration and a sample rate.
 pub fn calculate_num_samples(duration: f32, sample_rate: f32) -> u32 {
     if duration == 0.0 {
@@ -8,7 +10,7 @@ pub fn calculate_num_samples(duration: f32, sample_rate: f32) -> u32 {
     if duration == f32::INFINITY {
         return 1; // An infinite duration, we have a single sample (static pose)
     }
-    ((duration * sample_rate) + 0.5).floor() as u32 + 1
+    scalar::floor((duration * sample_rate) + 0.5) as u32 + 1
 }
 
 /// Returns the duration for a number of samples and a sample rate.

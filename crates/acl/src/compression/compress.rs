@@ -5,6 +5,7 @@ use super::metric::TransformBase;
 use super::scalar::compress_scalar_track_list;
 use super::settings::CompressionSettings;
 use super::track_array::TrackArray;
+use alloc::vec::Vec;
 
 /// Why a compression failed (`error_result`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

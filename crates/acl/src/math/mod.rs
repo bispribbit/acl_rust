@@ -2,6 +2,7 @@
 
 pub mod packing;
 pub mod quatf;
+pub mod scalar;
 pub mod transform;
 pub mod vector4f;
 

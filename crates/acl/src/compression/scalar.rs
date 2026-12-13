@@ -22,6 +22,8 @@ use crate::core::compressed_tracks::{OPTIONAL_METADATA_HEADER_SIZE, hash32};
 use crate::core::types::{
     BufferTag, CompressedTracksVersion, INVALID_TRACK_INDEX, SampleLoopingPolicy,
 };
+use crate::math::scalar;
+use alloc::{vec, vec::Vec};
 
 /// `k_bit_rate_num_bits`
 const BIT_RATE_NUM_BITS: [u8; 25] = [
@@ -119,15 +121,7 @@ fn max4(a: V4, b: V4) -> V4 {
 
 /// `vector_round_symmetric` (SSE4 path): rounds half away from zero.
 pub fn round_symmetric(value: f32) -> f32 {
-    let sign = value.to_bits() & 0x8000_0000;
-    let integer_part = value.trunc();
-    let abs_fraction = (value - integer_part).abs();
-    let bias = if abs_fraction >= 0.5 {
-        f32::from_bits(sign | 1.0_f32.to_bits())
-    } else {
-        0.0
-    };
-    f32::from_bits((integer_part + bias).to_bits() | sign)
+    scalar::round(value)
 }
 
 /// The state of a compression (`track_list_context`).

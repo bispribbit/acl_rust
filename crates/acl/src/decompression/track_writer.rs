@@ -6,6 +6,7 @@
 
 use crate::core::types::SampleRoundingPolicy;
 use crate::math::{Quatf, Vector4f};
+use alloc::{vec, vec::Vec};
 
 /// `default_sub_track_mode`: how default sub-tracks are written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

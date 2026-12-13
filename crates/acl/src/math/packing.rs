@@ -7,9 +7,12 @@
 //!
 //! With SSE4.1 (part of x86-64-v2) the code uses the same intrinsics as the C++ code. Otherwise a
 //! scalar version produces the same values.
-#![expect(
-    clippy::cast_ptr_alignment,
-    reason = "every cast pointer is read with read_unaligned, _mm_loadu_* or _mm_loadl_epi64, which accept any alignment"
+#![cfg_attr(
+    all(target_arch = "x86_64", target_feature = "sse4.1"),
+    expect(
+        clippy::cast_ptr_alignment,
+        reason = "every cast pointer is read with read_unaligned, _mm_loadu_* or _mm_loadl_epi64, which accept any alignment"
+    )
 )]
 #![expect(
     clippy::inline_always,
@@ -48,9 +51,11 @@ const fn inv_max_value(num_bits: u32) -> f32 {
 /// `SSEConstants_t` of `unpack_vector3_uXX_unsafe`: shift offsets of x, y, z, the number of bits to
 /// shift right, and the inverse of the largest value. The C++ table has 24 entries; `unpack_vector3_mixed_unsafe`
 /// can read entry 32 whose value it discards. Here the table has 33 entries so that read stays in bounds.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
 #[repr(C, align(256))]
 struct PackedConstants([[u8; 8]; 33]);
 
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
 static PACKED_CONSTANTS: PackedConstants = {
     let mut table = [[0_u8; 8]; 33];
     let mut num_bits = 0_u32;
@@ -276,7 +281,7 @@ unsafe fn unpack_vector3_uxx_sse(
 
 #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
 #[inline(always)]
-unsafe fn read_bits(data: *const u8, bit_offset: u32, num_bits: u32) -> u32 {
+const unsafe fn read_bits(data: *const u8, bit_offset: u32, num_bits: u32) -> u32 {
     // SAFETY: the caller guarantees the reads are in bounds.
     let value = unsafe { load_u64_be(data.add((bit_offset / 8) as usize)) };
     let shifted = value << (bit_offset % 8);
@@ -540,6 +545,7 @@ pub unsafe fn unpack_vector2_64_unsafe(vector_data: *const u8, bit_offset: u32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::{vec, vec::Vec};
 
     /// Packs `values` of `num_bits` each, big endian, after `bit_offset` bits.
     fn pack_bits(values: &[u32], num_bits: u32, bit_offset: u32) -> Vec<u8> {

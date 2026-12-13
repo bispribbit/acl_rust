@@ -16,6 +16,7 @@ use crate::decompression::context::scalar_clamp;
 use crate::decompression::track_writer::{TrackWriter, write_scale};
 use crate::math::quatf::{quat_lerp_stable, quat_normalize_stable};
 use crate::math::{Quatf, Vector4f};
+use alloc::{string::String, vec, vec::Vec};
 
 /// Tracks with the same type, number of samples and sample rate (`acl::track_array`).
 #[derive(Clone, Debug)]

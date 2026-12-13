@@ -3,6 +3,7 @@
 //! Text values are parsed as doubles and rounded to floats, as in C++. Binary exact files store
 //! the bits of each value in hexadecimal.
 
+use alloc::{string::String, vec, vec::Vec};
 use core::fmt;
 
 use super::sjson::{Parser, ParserError, ParserErrorKind, parse_hex_prefix};

@@ -20,6 +20,7 @@ use crate::decompression::settings::{
 use crate::decompression::track_writer::{DefaultSubTrackMode, TrackWriter};
 use crate::math::transform::{Vqf, Vqsf, Vqvf};
 use crate::math::{Quatf, Vector4f};
+use alloc::{vec, vec::Vec};
 
 /// Field index of `track_descriptions` in `optional_metadata_header`.
 const METADATA_TRACK_DESCRIPTIONS: usize = 3;

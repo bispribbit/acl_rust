@@ -2,6 +2,7 @@
 //! and `vqsf` (rotation, translation, uniform scale).
 
 use super::{Quatf, Vector4f};
+use crate::math::scalar;
 use core::ops::Div as _;
 
 /// A rotation, a translation and a 3D scale (`rtm::vqvf`).
@@ -136,7 +137,7 @@ pub fn quat_normalize_deterministic(input: Quatf) -> Quatf {
     let sum_xy_sq = core::hint::black_box(x_sq + y_sq);
     let sum_zw_sq = core::hint::black_box(z_sq + w_sq);
     let len_sq = sum_xy_sq + sum_zw_sq;
-    let len = f64::from(len_sq).sqrt() as f32;
+    let len = scalar::sqrt_f64(f64::from(len_sq)) as f32;
     Quatf::from_vector(input.to_vector().div(Vector4f::splat(len)))
 }
 

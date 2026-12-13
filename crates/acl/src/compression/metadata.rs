@@ -2,6 +2,7 @@
 
 use super::track_array::TrackArray;
 use crate::core::types::{INVALID_TRACK_INDEX, TrackType};
+use alloc::vec::Vec;
 
 pub use crate::core::compressed_tracks::INVALID_PTR_OFFSET;
 

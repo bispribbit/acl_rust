@@ -13,7 +13,7 @@
     reason = "hot path: bounds-checked access costs measurable speed against the C++ library; indices come from the clip layout"
 )]
 
-use alloc::rc::Rc;
+use alloc::{rc::Rc, vec, vec::Vec};
 use core::ops::{Add as _, Sub as _};
 
 use super::metric::{TransformBase, TransformBaseAdapter, apply_additive_to_base};

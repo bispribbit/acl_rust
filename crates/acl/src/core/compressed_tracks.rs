@@ -9,6 +9,7 @@
     reason = "hot path: mirrors the C++ forced inlining; without it the compiler may not inline across the decompression and bit rate search loops"
 )]
 
+use alloc::{vec, vec::Vec};
 use core::fmt;
 
 use super::time_utils::{calculate_duration, calculate_finite_duration};

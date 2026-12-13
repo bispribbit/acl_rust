@@ -5,8 +5,6 @@
     reason = "hot path: bounds-checked access costs measurable speed against the C++ library; indices come from the clip layout"
 )]
 
-use alloc::rc::Rc;
-
 use super::clip_context::{
     ClipContext, SegmentContext, SpaceContext, TrackStream, compute_clip_shell_distances,
     transform_track_desc,
@@ -38,6 +36,7 @@ use crate::core::types::{
     SampleLoopingPolicy, TrackType, VectorFormat,
 };
 use crate::math::Vector4f;
+use alloc::{rc::Rc, vec, vec::Vec};
 
 const RAW_BUFFER_HEADER_SIZE: u32 = 8;
 const TRACKS_HEADER_SIZE: u32 = 24;
@@ -98,14 +97,10 @@ fn has_trivial_default_values(track_list: &TrackArray, clip: &ClipContext) -> bo
     };
     for track_index in 0..track_list.num_tracks() as usize {
         let desc = transform_track_desc(track_list, track_index, vq_scale);
-        // `quat_near_identity(rotation, 0.0)`: acos(min(|w|, 1)) * 2 <= 0
+        // `quat_near_identity(rotation, 0.0)`: acos(min(|w|, 1)) * 2 <= 0. acos is 0 only at 1 and
+        // positive below it, and min(NaN, 1) is 1, so this is |w| >= 1 or NaN.
         let abs_w = desc.default_value.rotation.to_vector().w().abs();
-        let abs_w = if abs_w < 1.0 { abs_w } else { 1.0 };
-        // Also true when the angle is NaN
-        if !matches!(
-            (abs_w.acos() * 2.0).partial_cmp(&0.0),
-            Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
-        ) {
+        if abs_w < 1.0 {
             return false;
         }
         if !near_equal3(desc.default_value.translation, 0.0) {

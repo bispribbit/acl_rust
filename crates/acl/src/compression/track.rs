@@ -6,6 +6,7 @@
 use crate::core::types::{INVALID_TRACK_INDEX, TrackType};
 use crate::math::transform::{Vqf, Vqsf, Vqvf, quat_is_normalized};
 use crate::math::{Quatf, Vector4f};
+use alloc::{string::String, vec, vec::Vec};
 
 /// How the samples of a track are interpolated (`track_interpolator_t`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]

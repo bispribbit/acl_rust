@@ -29,8 +29,10 @@ use crate::math::quatf::{
     decode_dropped_component_from_floats, encode_dropped_component_in_floats, quat_drop_component,
     quat_get_largest_component,
 };
+use crate::math::scalar;
 use crate::math::transform::Vqvf;
 use crate::math::{Quatf, Vector4f};
+use alloc::{vec, vec::Vec};
 use core::ops::{Add as _, Mul as _, Sub as _};
 
 /// `compression_segmenting_settings`
@@ -364,7 +366,7 @@ pub fn extract_segment_bone_ranges(context: &mut ClipContext) {
     let fixup_range = |range: &TrackStreamRange| {
         let range_min = range.min;
         let scaled_min = range_min.mul(max_range_value);
-        let quantized_min0 = clamp(map(scaled_min, f32::floor));
+        let quantized_min0 = clamp(map(scaled_min, scalar::floor));
         let quantized_min1 = vector_max(quantized_min0.sub(one), zero);
         let padded_range_min0 = quantized_min0.mul(inv_max_range_value);
         let padded_range_min1 = quantized_min1.mul(inv_max_range_value);
@@ -379,7 +381,7 @@ pub fn extract_segment_bone_ranges(context: &mut ClipContext) {
 
         let range_extent = range.max.sub(padded_range_min);
         let scaled_extent = range_extent.mul(max_range_value);
-        let quantized_extent0 = clamp(map(scaled_extent, f32::ceil));
+        let quantized_extent0 = clamp(map(scaled_extent, scalar::ceil));
         let quantized_extent1 = vector_min(quantized_extent0.add(one), max_range_value);
         let padded_range_extent0 = quantized_extent0.mul(inv_max_range_value);
         let padded_range_extent1 = quantized_extent1.mul(inv_max_range_value);
