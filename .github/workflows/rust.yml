@@ -53,3 +53,92 @@ jobs:
       env:
         RUSTFLAGS: -C target-cpu=x86-64
       run: cargo test -p acl --no-default-features --all-targets
+
+  # `acl` on the other targets that C++ ACL supports. They use the scalar fallback of `Vector4f`.
+  cross-targets:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-unknown-linux-gnu
+          - armv7-unknown-linux-gnueabihf
+          - i686-unknown-linux-gnu
+          - riscv64gc-unknown-linux-gnu
+          - wasm32-unknown-unknown
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: 1.100.1
+        components: clippy
+        targets: ${{ matrix.target }}
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: ${{ matrix.target }}
+    - name: Cargo Clippy
+      run: cargo clippy -p acl --lib --target ${{ matrix.target }} -- -D warnings
+    - name: Cargo Clippy (no_std)
+      run: cargo clippy -p acl --lib --no-default-features --target ${{ matrix.target }} -- -D warnings
+
+  # Runs the tests and the regression suite on each architecture. The compressed output must be
+  # bit-exact on all of them.
+  regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - name: aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - name: i686
+            os: ubuntu-latest
+            target: i686-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: 1.100.1
+        targets: ${{ matrix.target }}
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: ${{ matrix.target }}
+    - name: Install the 32-bit C toolchain
+      if: matrix.name == 'i686'
+      run: sudo apt-get update && sudo apt-get install -y gcc-multilib
+    - name: Cargo Test
+      run: cargo test -p acl -p acl_tools --target ${{ matrix.target }}
+    - name: Get the C++ ACL v2.2.0 regression data
+      run: |
+        git clone --depth 1 --branch v2.2.0 https://github.com/nfrechette/acl.git "$RUNNER_TEMP/acl"
+        curl -sSfL -o "$RUNNER_TEMP/data.zip" https://github.com/nfrechette/acl-test-data/releases/download/v5/acl_regression_tests_v5.zip
+        unzip -q "$RUNNER_TEMP/data.zip" -d "$RUNNER_TEMP/data"
+    - name: Regression hashes
+      run: |
+        cargo build --release -p acl_tools --bin acl_compressor --target ${{ matrix.target }}
+        clips=$(dirname "$(find "$RUNNER_TEMP/data" -name '*.acl' | head -1)")
+        .github/scripts/regression_hashes.sh "$PWD/target/${{ matrix.target }}/release/acl_compressor" "$clips" "$RUNNER_TEMP/acl/test_data/configs" > hashes_${{ matrix.name }}.txt
+        echo "$(wc -l < hashes_${{ matrix.name }}.txt) outputs, $(awk '$3 != 0' hashes_${{ matrix.name }}.txt | wc -l) failed"
+        ! awk '$3 != 0' hashes_${{ matrix.name }}.txt | grep -q .
+    - uses: actions/upload-artifact@v4
+      with:
+        name: hashes-${{ matrix.name }}
+        path: hashes_${{ matrix.name }}.txt
+
+  regression-compare:
+    needs: regression
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: hashes-*
+        merge-multiple: true
+    - name: Compare the outputs of every architecture
+      run: |
+        wc -l hashes_*.txt
+        diff hashes_x86_64.txt hashes_aarch64.txt
+        diff hashes_x86_64.txt hashes_i686.txt

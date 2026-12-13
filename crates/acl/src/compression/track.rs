@@ -457,7 +457,7 @@ impl Track {
         if self.samples.is_empty() {
             return Ok(());
         }
-        if self.samples.len() >= 0xFFFF_FFFF {
+        if self.samples.len() as u64 >= 0xFFFF_FFFF {
             return Err("Too many samples");
         }
         if self.sample_rate <= 0.0 || !self.sample_rate.is_finite() {

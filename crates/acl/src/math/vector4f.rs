@@ -5,9 +5,19 @@
 //! (two roundings), not a fused multiply-add, because the reference build (x86-64-v2) has no FMA.
 //!
 //! On `x86_64` the types wrap `__m128`. Other targets use a scalar fallback with the same rounding.
-#![expect(
-    clippy::cast_ptr_alignment,
-    reason = "every cast pointer is read with read_unaligned, _mm_loadu_* or _mm_loadl_epi64, which accept any alignment"
+#![cfg_attr(
+    target_arch = "x86_64",
+    expect(
+        clippy::cast_ptr_alignment,
+        reason = "every cast pointer is read with read_unaligned, _mm_loadu_* or _mm_loadl_epi64, which accept any alignment"
+    )
+)]
+#![cfg_attr(
+    not(target_arch = "x86_64"),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "the scalar fallback could be const, but the x86-64 code it stands in for cannot"
+    )
 )]
 #![expect(
     clippy::inline_always,
@@ -133,6 +143,10 @@ mod imp {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
+#[expect(
+    clippy::float_cmp,
+    reason = "lane comparisons are exact, as _mm_cmp*_ps"
+)]
 mod imp {
     use super::Vector4f;
 
@@ -209,8 +223,7 @@ mod imp {
     }
 
     pub fn sqrt(v: Vector4f) -> Vector4f {
-        let [x, y, z, w] = v.0;
-        Vector4f([x.sqrt(), y.sqrt(), z.sqrt(), w.sqrt()])
+        Vector4f(v.0.map(crate::math::scalar::sqrt))
     }
 
     pub fn select(mask: Vector4f, if_true: Vector4f, if_false: Vector4f) -> Vector4f {
@@ -480,7 +493,15 @@ impl Vector4f {
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            let lane = |v: Self, index: i32| v.0[(index & 3) as usize];
+            let lane = |v: Self, index: i32| {
+                let [lane0, lane1, lane2, lane3] = v.0;
+                match index & 3 {
+                    0 => lane0,
+                    1 => lane1,
+                    2 => lane2,
+                    _ => lane3,
+                }
+            };
             Self([
                 lane(a, IMM),
                 lane(a, IMM >> 2),

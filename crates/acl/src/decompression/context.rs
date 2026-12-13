@@ -76,6 +76,13 @@ pub const unsafe fn read_u32(ptr: *const u8, offset: usize) -> u32 {
 
 /// `memory_prefetch`: a hint, the address does not need to be valid.
 #[inline(always)]
+#[cfg_attr(
+    not(target_arch = "x86_64"),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "a no-op without x86-64, where it cannot be const"
+    )
+)]
 pub fn prefetch(ptr: *const u8) {
     #[cfg(target_arch = "x86_64")]
     {
@@ -88,7 +95,7 @@ pub fn prefetch(ptr: *const u8) {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = ptr;
+        _ = ptr;
     }
 }
 

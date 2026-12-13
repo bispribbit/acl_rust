@@ -142,7 +142,7 @@ mod masks {
             Self((u64::from(clip_range_ignore_mask) << 32) | u64::from(segment_range_ignore_mask))
         }
 
-        pub fn zero() -> Self {
+        pub const fn zero() -> Self {
             Self(0)
         }
 

@@ -7,12 +7,12 @@
 )]
 
 use crate::math::scalar;
+#[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{
     __m128, _mm_add_ps, _mm_and_ps, _mm_and_si128, _mm_castsi128_ps, _mm_cmpeq_epi32,
     _mm_cvtsi32_si128, _mm_div_ps, _mm_mul_ps, _mm_set_ps1, _mm_set1_epi32, _mm_setzero_si128,
     _mm_shuffle_ps, _mm_sqrt_ss, _mm_sub_ps, _mm_unpacklo_epi8, _mm_unpacklo_epi16, _mm_xor_ps,
 };
-#[cfg(target_arch = "x86_64")]
 use core::ops::{Div as _, Mul as _};
 
 use super::vector4f::{Mask4f, Vector4f};
@@ -82,7 +82,7 @@ impl Quatf {
             let y2 = y * y;
             let z2 = z * z;
             let w2 = w * w;
-            let len = ((x2 + z2) + (y2 + w2)).sqrt();
+            let len = scalar::sqrt((x2 + z2) + (y2 + w2));
             Self::new(x / len, y / len, z / len, w / len)
         }
     }
