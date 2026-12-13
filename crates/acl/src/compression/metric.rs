@@ -253,22 +253,48 @@ impl Xform {
 
 /// A built-in transform adapter (`builtin_transform_adapter`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub(crate) enum Adapter {
-    Vq,
-    Vqs,
-    Vqv,
-    Vqm,
-    Matrix,
+    Vq = 0,
+    Vqs = 1,
+    Vqv = 2,
+    Vqm = 3,
+    Matrix = 4,
+}
+
+impl Adapter {
+    /// The adapter of a `Policy` const parameter.
+    #[inline(always)]
+    pub(crate) const fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::Vq,
+            1 => Self::Vqs,
+            2 => Self::Vqv,
+            3 => Self::Vqm,
+            _ => Self::Matrix,
+        }
+    }
 }
 
 /// A transform metric.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub(crate) enum Metric {
-    Shell,
-    Precise,
+    Shell = 0,
+    Precise = 1,
 }
 
 impl Metric {
+    /// The metric of a `Policy` const parameter.
+    #[inline(always)]
+    pub(crate) const fn from_u8(value: u8) -> Self {
+        if value == 0 {
+            Self::Shell
+        } else {
+            Self::Precise
+        }
+    }
+
     fn is_supported(self, adapter: Adapter) -> bool {
         self == Self::Shell || matches!(adapter, Adapter::Vq | Adapter::Vqs)
     }
@@ -292,6 +318,7 @@ impl Adapter {
     }
 
     /// `transform_math::from_vqv`
+    #[inline(always)]
     pub fn convert(self, t: &Vqvf) -> Xform {
         match self {
             Self::Vq | Self::Vqv => Xform::from_vqv(t),
@@ -302,6 +329,7 @@ impl Adapter {
     }
 
     /// `transform_math::mul`
+    #[inline(always)]
     pub fn mul(self, lhs: &Xform, rhs: &Xform) -> Xform {
         match self {
             Self::Vq => {
@@ -331,6 +359,7 @@ impl Adapter {
     }
 
     /// `mul_mesh_rotation_impl`: the rotation of `transform` is in object space.
+    #[inline(always)]
     pub(crate) fn mul_mesh_rotation(self, transform: &Xform, parent_object: &Xform) -> Xform {
         if self == Self::Matrix {
             return self.mul(transform, parent_object);
@@ -345,6 +374,7 @@ impl Adapter {
     }
 
     /// `transform_math::mul_point3_x4`
+    #[inline(always)]
     pub fn mul_point3_x4(self, points: Points4, t: &Xform) -> Points4 {
         match self {
             Self::Vq => vqv_mul_point3_no_scale_x4(points, &t.vqv()),
@@ -365,6 +395,7 @@ pub(crate) struct Selection {
 
 impl Selection {
     /// `itransform_metric::calculate_error_squared`
+    #[inline(always)]
     pub fn error_squared(&self, shell_distance: f32, raw: &Xform, lossy: &Xform) -> f32 {
         match self.metric {
             Metric::Precise => {

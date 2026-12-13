@@ -11,7 +11,7 @@ use super::clip_context::{
     ClipContext, INVALID_BIT_RATE, KeyframeStrippingMetadata, SegmentContext, SpaceContext,
     StreamFormat, TrackStream, TrackStreamRange, TransformStreams,
 };
-use super::metric::{Adapter, ErrorMetric, Selection, Xform};
+use super::metric::{Adapter, ErrorMetric, Metric, Selection, Xform};
 use super::rtm::quat_mul_vector3;
 use super::scalar::round_symmetric;
 use super::settings::CompressionSettings;
@@ -946,15 +946,49 @@ fn mesh_rotation_update(
     }
 }
 
-/// `v2_static_policy`: measures the error of a transform in object space with the cached transforms.
-struct Policy {
+/// Runs `$body` with `$policy` bound to the `Policy` of the selection, compiled for the selection like the
+/// `v2_static_policy` instances of C++ `find_optimal_bit_rates_v2`.
+macro_rules! with_policy {
+    ($selection:expr, $is_mesh_rotation:expr, |$policy:ident| $body:block) => {{
+        let selection: Selection = $selection;
+        let is_mesh_rotation: bool = $is_mesh_rotation;
+        macro_rules! run {
+            ($a:expr, $m:expr) => {{
+                let $policy = Policy::<{ $a }, { $m }>::new(selection, is_mesh_rotation);
+                $body
+            }};
+        }
+        const SHELL: u8 = Metric::Shell as u8;
+        const PRECISE: u8 = Metric::Precise as u8;
+        match (selection.adapter, selection.metric) {
+            (Adapter::Vq, Metric::Precise) => run!(Adapter::Vq as u8, PRECISE),
+            (Adapter::Vqs, Metric::Precise) => run!(Adapter::Vqs as u8, PRECISE),
+            (Adapter::Vq, Metric::Shell) => run!(Adapter::Vq as u8, SHELL),
+            (Adapter::Vqs, Metric::Shell) => run!(Adapter::Vqs as u8, SHELL),
+            (Adapter::Vqv, Metric::Shell) => run!(Adapter::Vqv as u8, SHELL),
+            (Adapter::Vqm, Metric::Shell) => run!(Adapter::Vqm as u8, SHELL),
+            (Adapter::Matrix, Metric::Shell) => run!(Adapter::Matrix as u8, SHELL),
+            _ => run!(DYNAMIC, DYNAMIC),
+        }
+    }};
+}
+
+/// A `Policy` const parameter that reads the adapter or the metric from the runtime selection.
+const DYNAMIC: u8 = u8::MAX;
+
+/// `v2_static_policy`: measures the error of a transform in object space with the cached transforms. As in C++,
+/// the adapter `A` and the metric `M` are compile time parameters (`Adapter` and `Metric` as `u8`), so that the
+/// hot loops of the bit rate search have no dispatch; `DYNAMIC` falls back to the runtime selection.
+struct Policy<const A: u8, const M: u8> {
     selection: Selection,
     is_mesh_rotation: bool,
     identity: Xform,
 }
 
-impl Policy {
+impl<const A: u8, const M: u8> Policy<A, M> {
     fn new(selection: Selection, is_mesh_rotation: bool) -> Self {
+        debug_assert!(A == DYNAMIC || Adapter::from_u8(A) == selection.adapter);
+        debug_assert!(M == DYNAMIC || Metric::from_u8(M) == selection.metric);
         Self {
             selection,
             is_mesh_rotation,
@@ -962,8 +996,25 @@ impl Policy {
         }
     }
 
+    #[inline(always)]
     fn adapter(&self) -> Adapter {
-        self.selection.adapter
+        if A == DYNAMIC {
+            self.selection.adapter
+        } else {
+            Adapter::from_u8(A)
+        }
+    }
+
+    #[inline(always)]
+    fn selection(&self) -> Selection {
+        Selection {
+            adapter: self.adapter(),
+            metric: if M == DYNAMIC {
+                self.selection.metric
+            } else {
+                Metric::from_u8(M)
+            },
+        }
     }
 
     fn supports_mesh_rotation_cache(&self) -> bool {
@@ -998,7 +1049,7 @@ impl Policy {
 
     #[inline(always)]
     fn error(&self, shell_distance: f32, raw: &Xform, lossy: &Xform) -> f32 {
-        self.selection.error_squared(shell_distance, raw, lossy)
+        self.selection().error_squared(shell_distance, raw, lossy)
     }
 
     /// `local_to_object_space`
@@ -1464,7 +1515,6 @@ impl<'a> QuantizationContext<'a> {
 
         let has_scale = !has_default_scale || segment_needs_scale_clamp;
         let is_mesh_rotation = self.space_context.space() == TransformSpace::MeshRotation;
-        let policy = Policy::new(self.error_metric.selection(has_scale), is_mesh_rotation);
         let env = SegmentEnv {
             src,
             space_context: self.space_context,
@@ -1476,15 +1526,21 @@ impl<'a> QuantizationContext<'a> {
             clip_duration,
             has_additive_base,
         };
-        self.find_optimal_bit_rates_impl(clip, &env, &policy, segment_needs_scale_clamp);
+        with_policy!(
+            self.error_metric.selection(has_scale),
+            is_mesh_rotation,
+            |policy| {
+                self.find_optimal_bit_rates_impl(clip, &env, &policy, segment_needs_scale_clamp);
+            }
+        );
     }
 
     /// `find_optimal_bit_rates_v2_impl`
-    fn find_optimal_bit_rates_impl(
+    fn find_optimal_bit_rates_impl<const A: u8, const M: u8>(
         &mut self,
         clip: &ClipContext,
         env: &SegmentEnv,
-        policy: &Policy,
+        policy: &Policy<A, M>,
         segment_needs_scale_clamp: bool,
     ) {
         let topology = &*clip.topology;
@@ -1815,10 +1871,10 @@ impl<'a> QuantizationContext<'a> {
 
     /// `calculate_max_error_at_bit_rate_object_v2`
     #[allow(clippy::too_many_arguments)]
-    fn max_error(
+    fn max_error<const A: u8, const M: u8>(
         &mut self,
         env: &SegmentEnv,
-        policy: &Policy,
+        policy: &Policy<A, M>,
         bit_rates: BitRates,
         transform_index_being_optimized: u32,
         transform_index_to_measure: u32,
@@ -1891,10 +1947,10 @@ impl<'a> QuantizationContext<'a> {
 
     /// `update_cached_transforms_v2`
     #[allow(clippy::too_many_arguments)]
-    fn update_cached_transforms(
+    fn update_cached_transforms<const A: u8, const M: u8>(
         &mut self,
         env: &SegmentEnv,
-        policy: &Policy,
+        policy: &Policy<A, M>,
         transform_index_being_optimized: u32,
         critical_transform_indices: &[u32],
         critical_chain_child_indices: &[u32],
@@ -2246,6 +2302,20 @@ impl QuantizationContext<'_> {
         clip: &ClipContext,
         segment_index: usize,
     ) -> Vec<KeyframeStrippingMetadata> {
+        let is_mesh_rotation = self.space_context.space() == TransformSpace::MeshRotation;
+        with_policy!(
+            self.error_metric.selection(true),
+            is_mesh_rotation,
+            |policy| { self.find_contributing_error_impl(clip, segment_index, &policy) }
+        )
+    }
+
+    fn find_contributing_error_impl<const A: u8, const M: u8>(
+        &mut self,
+        clip: &ClipContext,
+        segment_index: usize,
+        policy: &Policy<A, M>,
+    ) -> Vec<KeyframeStrippingMetadata> {
         let segment = &clip.segments[segment_index];
         let num_frames = segment.num_samples;
         let num_transforms = clip.num_bones;
@@ -2255,8 +2325,6 @@ impl QuantizationContext<'_> {
         let clip_duration = clip.duration;
         let playback_scale = clip.playback_scale;
         let has_additive_base = self.space_context.has_base();
-        let is_mesh_rotation = self.space_context.space() == TransformSpace::MeshRotation;
-        let policy = Policy::new(self.error_metric.selection(true), is_mesh_rotation);
         let topology = &*clip.topology;
         let parents: Vec<u32> = topology.transforms.iter().map(|t| t.parent_index).collect();
         let roots_first: Vec<u32> = topology.roots_first().collect();
