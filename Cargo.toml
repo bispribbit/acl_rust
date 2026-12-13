@@ -40,7 +40,7 @@ rust_2024_compatibility = { level = "warn", priority = -1 }
 
 tail_expr_drop_order = { level = "allow" } # Warns on all significant drop
 
-elided-lifetimes-in-paths = "allow" # Adds lots of noise in Bevy code for no benefit
+elided_lifetimes_in_paths = "allow" # Adds lots of noise in Bevy code for no benefit
 unsafe_code = "deny"
 
 [workspace.lints.clippy]
