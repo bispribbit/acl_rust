@@ -420,6 +420,21 @@ impl Track {
         }
     }
 
+    /// `get_transform_track_sample`: a transform sample as a `vqvf`; `vqf` samples use `vq_scale`.
+    pub(crate) fn transform_sample(&self, sample_index: u32, vq_scale: Vector4f) -> Vqvf {
+        let index = sample_index as usize;
+        match &self.samples {
+            TrackSamples::Vqv(v) => v[index],
+            TrackSamples::Vq(v) => Vqvf { rotation: v[index].rotation, translation: v[index].translation, scale: vq_scale },
+            TrackSamples::Vqs(v) => Vqvf {
+                rotation: v[index].rotation,
+                translation: v[index].translation_scale,
+                scale: v[index].translation_scale.dup_w(),
+            },
+            _ => panic!("Expected a transform track"),
+        }
+    }
+
     /// `track::is_valid`.
     pub fn is_valid(&self) -> Result<(), &'static str> {
         if self.samples.is_empty() {
