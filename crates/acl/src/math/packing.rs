@@ -77,9 +77,14 @@ static SCALAR_CONSTANTS: [ScalarConstant; 24] = {
     table
 };
 
-/// `k_swizzle_masks_z`
+/// `k_swizzle_masks_z`, indexed by `num_bits >> 4`. C++ has two entries and reads past them with the 32 bits of
+/// raw floats (index 2), whose lossy lanes are then discarded. The third entry keeps that read in bounds.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
-static SWIZZLE_MASKS_Z: [u64; 2] = [0x0001_0203_0405_0607, 0x0405_0607_0809_1011];
+static SWIZZLE_MASKS_Z: [u64; 3] = [
+    0x0001_0203_0405_0607,
+    0x0405_0607_0809_1011,
+    0x0405_0607_0809_1011,
+];
 
 /// `k_sse_selection_masks`
 #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]

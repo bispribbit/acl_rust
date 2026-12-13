@@ -38,6 +38,16 @@ const UNIFORM_SCALE_CLIP_RANGE_DATA_SIZE: usize = 8;
 const NUM_ROUNDING_MODES: usize = 4;
 const CACHE_SIZE: u32 = 8;
 
+/// The entry of a rounding mode in a cache of `CACHE_SIZE` entries per mode; the index is below 8 and 4 more entries fit.
+#[inline(always)]
+const fn entry_ptr_from(
+    base: *mut Vector4f,
+    policy: SampleRoundingPolicy,
+    cache_index: u32,
+) -> *mut Vector4f {
+    base.wrapping_add(policy as usize * CACHE_SIZE as usize + cache_index as usize)
+}
+
 #[inline(always)]
 fn num_raw_bit_rate_bits(version: CompressedTracksVersion) -> u32 {
     if version >= CompressedTracksVersion::V02_01_99_1 {
@@ -198,10 +208,14 @@ impl TrackCache {
     /// Pointer to the entry of a rounding mode; the index is below 8 and 4 more entries fit.
     #[inline(always)]
     fn entry_ptr(&mut self, policy: SampleRoundingPolicy, cache_index: u32) -> *mut Vector4f {
-        self.cached_samples
-            .as_mut_ptr()
-            .cast::<Vector4f>()
-            .wrapping_add(policy as usize * CACHE_SIZE as usize + cache_index as usize)
+        entry_ptr_from(self.base_ptr(), policy, cache_index)
+    }
+
+    /// The pointer that every entry pointer derives from: pointers to several entries that live at the same time
+    /// must come from one `base_ptr`, since each `&mut self` call invalidates the pointers of the previous one.
+    #[inline(always)]
+    fn base_ptr(&mut self) -> *mut Vector4f {
+        self.cached_samples.as_mut_ptr().cast::<Vector4f>()
     }
 
     #[inline(always)]
@@ -1827,10 +1841,16 @@ impl AnimatedTrackCache {
         let interpolation_alpha = Vector4f::splat(context.interpolation_alpha);
         let use_sample0 = interpolation_alpha.less_than(Vector4f::splat(0.5));
 
-        let cache_ptr_none = cache.entry_ptr(SampleRoundingPolicy::None, cache_write_index);
-        let cache_ptr_floor = cache.entry_ptr(SampleRoundingPolicy::Floor, cache_write_index);
-        let cache_ptr_ceil = cache.entry_ptr(SampleRoundingPolicy::Ceil, cache_write_index);
-        let cache_ptr_nearest = cache.entry_ptr(SampleRoundingPolicy::Nearest, cache_write_index);
+        // The four pointers live at the same time, they derive from one base pointer
+        let cache_base = cache.base_ptr();
+        let cache_ptr_none =
+            entry_ptr_from(cache_base, SampleRoundingPolicy::None, cache_write_index);
+        let cache_ptr_floor =
+            entry_ptr_from(cache_base, SampleRoundingPolicy::Floor, cache_write_index);
+        let cache_ptr_ceil =
+            entry_ptr_from(cache_base, SampleRoundingPolicy::Ceil, cache_write_index);
+        let cache_ptr_nearest =
+            entry_ptr_from(cache_base, SampleRoundingPolicy::Nearest, cache_write_index);
 
         for unpack_index in 0..num_to_unpack as usize {
             // SAFETY: `unpack_index` is below 4 and the cache has room for 4 entries after the
