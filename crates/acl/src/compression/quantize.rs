@@ -239,7 +239,7 @@ pub fn convert_rotation(
 /// `vector_mul_add(value, extent, min)` for a range.
 #[inline(always)]
 fn denormalize(value: Vector4f, range: &TrackStreamRange) -> Vector4f {
-    value.mul(range.extent).add(range.min)
+    value.mul_add(range.extent, range.min)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -911,7 +911,7 @@ fn mesh_rotation_measure(
     );
     if adapter == Adapter::Vqs {
         let scale = transform_object.0[1].dup_w();
-        let translation = offset.mul(scale).add(transform_object.0[1]);
+        let translation = offset.mul_add(scale, transform_object.0[1]);
         let scale_w = offset.mul(scale);
         let [x, y, z, _] = translation.to_array();
         Xform([

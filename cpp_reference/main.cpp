@@ -18,7 +18,7 @@
 
 #if defined(_MSC_VER)
 #include <intrin.h>
-#else
+#elif defined(__x86_64__) || defined(__i386__)
 #include <x86intrin.h>
 #endif
 
@@ -206,10 +206,13 @@ namespace
 					hash.add_scalar_track(writer, track_index, num_scalar_components);
 			};
 
-			fnv1a64 pose_hash;
+			// One pose hash per rounding policy, to tell which policy differs
+			fnv1a64 pose_hashes[4];
 			pose_writer writer(num_tracks);
-			for (acl::sample_rounding_policy policy : policies)
+			for (int policy_index = 0; policy_index < 4; ++policy_index)
 			{
+				const acl::sample_rounding_policy policy = policies[policy_index];
+				fnv1a64& pose_hash = pose_hashes[policy_index];
 				for (float time : times)
 				{
 					context.seek(time, policy);
@@ -231,7 +234,10 @@ namespace
 				}
 			}
 
-			std::printf("%s %016llx %016llx\n", path.stem().string().c_str(), (unsigned long long)pose_hash.value, (unsigned long long)track_hash.value);
+			std::printf("%s %016llx %016llx %016llx %016llx %016llx\n", path.stem().string().c_str(),
+				(unsigned long long)pose_hashes[0].value, (unsigned long long)pose_hashes[1].value,
+				(unsigned long long)pose_hashes[2].value, (unsigned long long)pose_hashes[3].value,
+				(unsigned long long)track_hash.value);
 		}
 		return 0;
 	}
@@ -266,10 +272,20 @@ namespace
 	// Same as acl_bench: serialized rdtsc, converted to nanoseconds with a calibrated frequency
 	uint64_t read_tsc()
 	{
+#if defined(_M_X64) || defined(__x86_64__)
 		_mm_lfence();
 		const uint64_t tsc = __rdtsc();
 		_mm_lfence();
 		return tsc;
+#elif defined(__aarch64__)
+		uint64_t ticks;
+		asm volatile("isb" ::: "memory");
+		asm volatile("mrs %0, cntvct_el0" : "=r"(ticks));
+		asm volatile("isb" ::: "memory");
+		return ticks;
+#else
+		return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
 	}
 
 	double calibrate_ns_per_tick()

@@ -34,6 +34,75 @@ pub fn trunc(value: f32) -> f32 {
     imp::trunc(value)
 }
 
+/// `a * b + c` with one rounding (`fmaf`). Only the NEON algorithms use it: RTM fuses
+/// `scalar_mul_add` with `std::fma` on NEON, and vector multiply-adds with `vfmaq_f32` on ARM64.
+#[cfg(acl_neon)]
+#[cfg_attr(
+    feature = "std",
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "not const without `std`, where it calls `libm::fmaf`"
+    )
+)]
+#[inline]
+pub fn fused_mul_add(a: f32, b: f32, c: f32) -> f32 {
+    #[cfg(feature = "std")]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        libm::fmaf(a, b, c)
+    }
+}
+
+/// `a * b + c` with one rounding (`fma`), as [`fused_mul_add`].
+#[cfg(acl_neon)]
+#[cfg_attr(
+    feature = "std",
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "not const without `std`, where it calls `libm::fma`"
+    )
+)]
+#[inline]
+pub fn fused_mul_add_f64(a: f64, b: f64, c: f64) -> f64 {
+    #[cfg(feature = "std")]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        libm::fma(a, b, c)
+    }
+}
+
+/// `rtm::scalar_mul_add(s0, s1, s2)`: `s0 * s1 + s2`, fused on NEON (`std::fma`).
+#[inline]
+pub fn mul_add(s0: f32, s1: f32, s2: f32) -> f32 {
+    #[cfg(acl_neon)]
+    {
+        fused_mul_add(s0, s1, s2)
+    }
+    #[cfg(not(acl_neon))]
+    {
+        s0 * s1 + s2
+    }
+}
+
+/// One lane of `rtm::vector_mul_add(v0, v1, v2)`: `v0 * v1 + v2`, fused on ARM64 (`vfmaq_f32`).
+#[inline]
+pub fn vector_lane_mul_add(v0: f32, v1: f32, v2: f32) -> f32 {
+    #[cfg(acl_fused_mul_add)]
+    {
+        fused_mul_add(v0, v1, v2)
+    }
+    #[cfg(not(acl_fused_mul_add))]
+    {
+        v0 * v1 + v2
+    }
+}
+
 /// Rounds to the nearest integer, halfway cases away from zero, as `f32::round` does.
 #[inline]
 pub fn round(value: f32) -> f32 {

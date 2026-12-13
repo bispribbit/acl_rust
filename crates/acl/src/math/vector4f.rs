@@ -6,14 +6,14 @@
 //!
 //! On `x86_64` the types wrap `__m128`. Other targets use a scalar fallback with the same rounding.
 #![cfg_attr(
-    target_arch = "x86_64",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
     expect(
         clippy::cast_ptr_alignment,
-        reason = "every cast pointer is read with read_unaligned, _mm_loadu_* or _mm_loadl_epi64, which accept any alignment"
+        reason = "every cast pointer is read with read_unaligned, _mm_loadu_*, _mm_loadl_epi64 or vld1q_f32, which accept any alignment"
     )
 )]
 #![cfg_attr(
-    not(target_arch = "x86_64"),
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
     expect(
         clippy::missing_const_for_fn,
         reason = "the scalar fallback could be const, but the x86-64 code it stands in for cannot"
@@ -37,7 +37,13 @@ use core::arch::x86_64::{
 pub struct Vector4f(pub __m128);
 
 /// A 4-wide float vector (`rtm::vector4f`).
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+pub struct Vector4f(pub core::arch::aarch64::float32x4_t);
+
+/// A 4-wide float vector (`rtm::vector4f`).
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[derive(Clone, Copy, Debug)]
 #[repr(C, align(16))]
 pub struct Vector4f(pub [f32; 4]);
@@ -140,9 +146,156 @@ mod imp {
         // SAFETY: SSE2 is part of the x86_64 baseline.
         unsafe { _mm_movemask_ps(mask.0) == 0xF }
     }
+
+    /// `v2 + v0 * v1` with one rounding, lane by lane (`vfmaq_f32`).
+    #[cfg(acl_fused_mul_add)]
+    #[inline(always)]
+    pub fn fused_mul_add(v0: Vector4f, v1: Vector4f, v2: Vector4f) -> Vector4f {
+        let [a0, a1, a2, a3] = to_array(v0);
+        let [b0, b1, b2, b3] = to_array(v1);
+        let [c0, c1, c2, c3] = to_array(v2);
+        let fma = crate::math::scalar::fused_mul_add;
+        set(
+            fma(a0, b0, c0),
+            fma(a1, b1, c1),
+            fma(a2, b2, c2),
+            fma(a3, b3, c3),
+        )
+    }
+
+    /// `v2 - v0 * v1` with one rounding, lane by lane (`vfmsq_f32`).
+    #[cfg(acl_fused_mul_add)]
+    #[inline(always)]
+    pub fn fused_neg_mul_sub(v0: Vector4f, v1: Vector4f, v2: Vector4f) -> Vector4f {
+        let [a0, a1, a2, a3] = to_array(v0);
+        let [b0, b1, b2, b3] = to_array(v1);
+        let [c0, c1, c2, c3] = to_array(v2);
+        let fma = crate::math::scalar::fused_mul_add;
+        set(
+            fma(-a0, b0, c0),
+            fma(-a1, b1, c1),
+            fma(-a2, b2, c2),
+            fma(-a3, b3, c3),
+        )
+    }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+mod imp {
+    use super::Vector4f;
+    use core::arch::aarch64::{
+        vaddq_f32, vandq_u32, vbicq_u32, vbslq_f32, vceqq_f32, vcgeq_f32, vcleq_f32, vcltq_f32,
+        vdivq_f32, vdupq_n_f32, veorq_u32, vld1q_f32, vmaxvq_u32, vminvq_u32, vmulq_f32, vmvnq_u32,
+        vorrq_u32, vreinterpretq_f32_u32, vreinterpretq_u32_f32, vshrq_n_u32, vsqrtq_f32,
+        vst1q_f32, vsubq_f32,
+    };
+
+    #[cfg(acl_fused_mul_add)]
+    use core::arch::aarch64::{vfmaq_f32, vfmsq_f32};
+
+    // SAFETY (every block below): NEON is part of the aarch64 baseline.
+
+    #[inline(always)]
+    pub fn set(x: f32, y: f32, z: f32, w: f32) -> Vector4f {
+        let lanes = [x, y, z, w];
+        Vector4f(unsafe { vld1q_f32(lanes.as_ptr()) })
+    }
+
+    #[inline(always)]
+    pub fn splat(value: f32) -> Vector4f {
+        Vector4f(unsafe { vdupq_n_f32(value) })
+    }
+
+    #[inline(always)]
+    pub fn to_array(v: Vector4f) -> [f32; 4] {
+        let mut out = [0.0_f32; 4];
+        unsafe { vst1q_f32(out.as_mut_ptr(), v.0) };
+        out
+    }
+
+    macro_rules! binary {
+        ($name:ident, $intrinsic:ident) => {
+            #[inline(always)]
+            pub fn $name(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+                Vector4f(unsafe { $intrinsic(lhs.0, rhs.0) })
+            }
+        };
+    }
+
+    macro_rules! bitwise {
+        ($name:ident, $body:expr) => {
+            #[inline(always)]
+            pub fn $name(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+                unsafe {
+                    let lhs = vreinterpretq_u32_f32(lhs.0);
+                    let rhs = vreinterpretq_u32_f32(rhs.0);
+                    Vector4f(vreinterpretq_f32_u32($body(lhs, rhs)))
+                }
+            }
+        };
+    }
+
+    macro_rules! compare {
+        ($name:ident, $body:expr) => {
+            #[inline(always)]
+            pub fn $name(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+                unsafe { Vector4f(vreinterpretq_f32_u32($body(lhs.0, rhs.0))) }
+            }
+        };
+    }
+
+    binary!(add, vaddq_f32);
+    binary!(sub, vsubq_f32);
+    binary!(mul, vmulq_f32);
+    binary!(div, vdivq_f32);
+    bitwise!(and, |lhs, rhs| vandq_u32(lhs, rhs));
+    bitwise!(or, |lhs, rhs| vorrq_u32(lhs, rhs));
+    bitwise!(xor, |lhs, rhs| veorq_u32(lhs, rhs));
+    // `!lhs & rhs`
+    bitwise!(and_not, |lhs, rhs| vbicq_u32(rhs, lhs));
+    compare!(equal, |lhs, rhs| vceqq_f32(lhs, rhs));
+    compare!(not_equal, |lhs, rhs| vmvnq_u32(vceqq_f32(lhs, rhs)));
+    compare!(less_than, |lhs, rhs| vcltq_f32(lhs, rhs));
+    compare!(less_equal, |lhs, rhs| vcleq_f32(lhs, rhs));
+    compare!(greater_equal, |lhs, rhs| vcgeq_f32(lhs, rhs));
+
+    #[inline(always)]
+    pub fn sqrt(v: Vector4f) -> Vector4f {
+        Vector4f(unsafe { vsqrtq_f32(v.0) })
+    }
+
+    #[inline(always)]
+    pub fn select(mask: Vector4f, if_true: Vector4f, if_false: Vector4f) -> Vector4f {
+        Vector4f(unsafe { vbslq_f32(vreinterpretq_u32_f32(mask.0), if_true.0, if_false.0) })
+    }
+
+    // As `_mm_movemask_ps`, only the sign bit of each lane counts.
+    #[inline(always)]
+    pub fn any_true(mask: Vector4f) -> bool {
+        unsafe { vmaxvq_u32(vshrq_n_u32::<31>(vreinterpretq_u32_f32(mask.0))) != 0 }
+    }
+
+    #[inline(always)]
+    pub fn all_true(mask: Vector4f) -> bool {
+        unsafe { vminvq_u32(vshrq_n_u32::<31>(vreinterpretq_u32_f32(mask.0))) != 0 }
+    }
+
+    #[cfg(acl_fused_mul_add)]
+    /// `vfmaq_f32(v2, v0, v1)`: `v2 + v0 * v1` with one rounding.
+    #[inline(always)]
+    pub fn fused_mul_add(v0: Vector4f, v1: Vector4f, v2: Vector4f) -> Vector4f {
+        Vector4f(unsafe { vfmaq_f32(v2.0, v0.0, v1.0) })
+    }
+
+    #[cfg(acl_fused_mul_add)]
+    /// `vfmsq_f32(v2, v0, v1)`: `v2 - v0 * v1` with one rounding.
+    #[inline(always)]
+    pub fn fused_neg_mul_sub(v0: Vector4f, v1: Vector4f, v2: Vector4f) -> Vector4f {
+        Vector4f(unsafe { vfmsq_f32(v2.0, v0.0, v1.0) })
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[expect(
     clippy::float_cmp,
     reason = "lane comparisons are exact, as _mm_cmp*_ps"
@@ -237,6 +390,38 @@ mod imp {
     pub fn all_true(mask: Vector4f) -> bool {
         mask.0.iter().all(|lane| lane.to_bits() & 0x8000_0000 != 0)
     }
+
+    /// `v2 + v0 * v1` with one rounding, lane by lane (`vfmaq_f32`).
+    #[cfg(acl_fused_mul_add)]
+    #[inline(always)]
+    pub fn fused_mul_add(v0: Vector4f, v1: Vector4f, v2: Vector4f) -> Vector4f {
+        let [a0, a1, a2, a3] = to_array(v0);
+        let [b0, b1, b2, b3] = to_array(v1);
+        let [c0, c1, c2, c3] = to_array(v2);
+        let fma = crate::math::scalar::fused_mul_add;
+        set(
+            fma(a0, b0, c0),
+            fma(a1, b1, c1),
+            fma(a2, b2, c2),
+            fma(a3, b3, c3),
+        )
+    }
+
+    /// `v2 - v0 * v1` with one rounding, lane by lane (`vfmsq_f32`).
+    #[cfg(acl_fused_mul_add)]
+    #[inline(always)]
+    pub fn fused_neg_mul_sub(v0: Vector4f, v1: Vector4f, v2: Vector4f) -> Vector4f {
+        let [a0, a1, a2, a3] = to_array(v0);
+        let [b0, b1, b2, b3] = to_array(v1);
+        let [c0, c1, c2, c3] = to_array(v2);
+        let fma = crate::math::scalar::fused_mul_add;
+        set(
+            fma(-a0, b0, c0),
+            fma(-a1, b1, c1),
+            fma(-a2, b2, c2),
+            fma(-a3, b3, c3),
+        )
+    }
 }
 
 impl Vector4f {
@@ -277,7 +462,12 @@ impl Vector4f {
             // SAFETY: the caller guarantees 16 readable bytes.
             Self(unsafe { _mm_loadu_ps(ptr.cast::<f32>()) })
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: the caller guarantees 16 readable bytes.
+            Self(unsafe { core::arch::aarch64::vld1q_f32(ptr.cast::<f32>()) })
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             // SAFETY: the caller guarantees 16 readable bytes.
             Self(unsafe { ptr.cast::<[f32; 4]>().read_unaligned() })
@@ -327,7 +517,12 @@ impl Vector4f {
             // SAFETY: SSE2 is part of the x86_64 baseline.
             unsafe { _mm_cvtss_f32(self.0) }
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is part of the aarch64 baseline.
+            unsafe { core::arch::aarch64::vgetq_lane_f32::<0>(self.0) }
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             self.0[0]
         }
@@ -354,32 +549,64 @@ impl Vector4f {
         imp::mul(self, Self::splat(rhs))
     }
 
-    /// `vector_mul_add(v0, v1, v2)` = `(v0 * v1) + v2`, two roundings.
+    /// `vector_mul_add(v0, v1, v2)` = `(v0 * v1) + v2`: two roundings, or one in the ARM64 flavor
+    /// (`vfmaq_f32`).
     #[inline(always)]
     #[must_use]
     pub fn mul_add(self, v1: Self, v2: Self) -> Self {
-        imp::add(imp::mul(self, v1), v2)
+        #[cfg(acl_fused_mul_add)]
+        {
+            imp::fused_mul_add(self, v1, v2)
+        }
+        #[cfg(not(acl_fused_mul_add))]
+        {
+            imp::add(imp::mul(self, v1), v2)
+        }
     }
 
-    /// `vector_mul_add(v0, s1, v2)` = `(v0 * s1) + v2`, two roundings.
+    /// `vector_mul_add(v0, s1, v2)` = `(v0 * s1) + v2`, as [`Self::mul_add`].
     #[inline(always)]
     #[must_use]
     pub fn mul_add_scalar(self, s1: f32, v2: Self) -> Self {
-        imp::add(imp::mul(self, Self::splat(s1)), v2)
+        self.mul_add(Self::splat(s1), v2)
     }
 
-    /// `vector_neg_mul_sub(v0, v1, v2)` = `v2 - (v0 * v1)`, two roundings.
+    /// `vector_neg_mul_sub(v0, v1, v2)` = `v2 - (v0 * v1)`: two roundings, or one in the ARM64
+    /// flavor (`vfmsq_f32`).
     #[inline(always)]
     #[must_use]
     pub fn neg_mul_sub(self, v1: Self, v2: Self) -> Self {
-        imp::sub(v2, imp::mul(self, v1))
+        #[cfg(acl_fused_mul_add)]
+        {
+            imp::fused_neg_mul_sub(self, v1, v2)
+        }
+        #[cfg(not(acl_fused_mul_add))]
+        {
+            imp::sub(v2, imp::mul(self, v1))
+        }
     }
 
-    /// `vector_neg_mul_sub(v0, s1, v2)` = `v2 - (v0 * s1)`, two roundings.
+    /// `vector_neg_mul_sub(v0, s1, v2)` = `v2 - (v0 * s1)`, as [`Self::neg_mul_sub`].
     #[inline(always)]
     #[must_use]
     pub fn neg_mul_sub_scalar(self, s1: f32, v2: Self) -> Self {
-        imp::sub(v2, imp::mul(self, Self::splat(s1)))
+        self.neg_mul_sub(Self::splat(s1), v2)
+    }
+
+    /// `rtm::vector_dot` of the NEON flavors: `(x + y) + (z + w)` on ARM64 (`vaddvq_f32`),
+    /// `(x + z) + (y + w)` on 32-bit ARM (`vadd_f32` then `vpadd_f32`), as the SSE code.
+    #[cfg(acl_neon)]
+    #[inline(always)]
+    pub fn dot(self, rhs: Self) -> f32 {
+        let [x, y, z, w] = imp::mul(self, rhs).to_array();
+        #[cfg(acl_simd = "neon64")]
+        {
+            (x + y) + (z + w)
+        }
+        #[cfg(not(acl_simd = "neon64"))]
+        {
+            (x + z) + (y + w)
+        }
     }
 
     /// `vector_lerp(start, end, alpha)` = `(end * alpha) + (start - (start * alpha))`.
@@ -494,7 +721,7 @@ impl Vector4f {
         #[cfg(not(target_arch = "x86_64"))]
         {
             let lane = |v: Self, index: i32| {
-                let [lane0, lane1, lane2, lane3] = v.0;
+                let [lane0, lane1, lane2, lane3] = v.to_array();
                 match index & 3 {
                     0 => lane0,
                     1 => lane1,
@@ -502,12 +729,12 @@ impl Vector4f {
                     _ => lane3,
                 }
             };
-            Self([
+            Self::new(
                 lane(a, IMM),
                 lane(a, IMM >> 2),
                 lane(b, IMM >> 4),
                 lane(b, IMM >> 6),
-            ])
+            )
         }
     }
 
@@ -588,15 +815,15 @@ pub fn transpose_4x4(r0: Vector4f, r1: Vector4f, r2: Vector4f, r3: Vector4f) -> 
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let [a0, a1, a2, a3] = r0.0;
-        let [b0, b1, b2, b3] = r1.0;
-        let [c0, c1, c2, c3] = r2.0;
-        let [d0, d1, d2, d3] = r3.0;
+        let [a0, a1, a2, a3] = r0.to_array();
+        let [b0, b1, b2, b3] = r1.to_array();
+        let [c0, c1, c2, c3] = r2.to_array();
+        let [d0, d1, d2, d3] = r3.to_array();
         [
-            Vector4f([a0, b0, c0, d0]),
-            Vector4f([a1, b1, c1, d1]),
-            Vector4f([a2, b2, c2, d2]),
-            Vector4f([a3, b3, c3, d3]),
+            Vector4f::new(a0, b0, c0, d0),
+            Vector4f::new(a1, b1, c1, d1),
+            Vector4f::new(a2, b2, c2, d2),
+            Vector4f::new(a3, b3, c3, d3),
         ]
     }
 }

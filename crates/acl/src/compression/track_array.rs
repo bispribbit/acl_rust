@@ -358,7 +358,6 @@ impl TrackArray {
     }
 }
 
-/// `scalar_lerp`/`vector_lerp`: `end * alpha + (start - start * alpha)`.
 /// The value of a rounding policy in a table in `SampleRoundingPolicy` order.
 const fn per_policy(values: [f32; 5], policy: SampleRoundingPolicy) -> f32 {
     let [none, floor, ceil, nearest, per_track] = values;
@@ -371,9 +370,10 @@ const fn per_policy(values: [f32; 5], policy: SampleRoundingPolicy) -> f32 {
     }
 }
 
+/// `rtm::scalar_lerp`: `end * alpha + (start - start * alpha)`, the multiply-add fused on NEON.
 #[inline]
 fn scalar_lerp(start: f32, end: f32, alpha: f32) -> f32 {
-    end * alpha + (start - start * alpha)
+    crate::math::scalar::mul_add(end, alpha, start - start * alpha)
 }
 
 /// The rotation and translation of a transform sample at the interpolation point.

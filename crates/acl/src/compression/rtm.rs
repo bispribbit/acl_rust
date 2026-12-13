@@ -14,34 +14,73 @@
 use crate::math::scalar;
 use crate::math::transform::{Vqsf, Vqvf};
 use crate::math::{Quatf, Vector4f};
-use core::ops::{Add as _, Div as _, Mul as _, Sub as _};
+use core::ops::{Add as _, Mul as _, Sub as _};
 
-/// `rtm::quat_mul` (SSE2 path).
+/// `rtm::quat_mul`.
 pub fn quat_mul(lhs: Quatf, rhs: Quatf) -> Quatf {
     let [lx, ly, lz, lw] = lhs.to_array();
     let [rx, ry, rz, rw] = rhs.to_array();
-    // result0 = r.w * l + (r.x * l.wzyx ^ (0, -0, 0, -0))
-    // result1 = (r.y * l.zwxy ^ (0, 0, -0, -0)) + (r.z * l.yxwz ^ (-0, 0, 0, -0))
-    let x = (rw * lx + rx * lw) + (ry * lz + -(rz * ly));
-    let y = (rw * ly + -(rx * lz)) + (ry * lw + rz * lx);
-    let z = (rw * lz + rx * ly) + (-(ry * lx) + rz * lw);
-    let w = (rw * lw + -(rx * lx)) + (-(ry * ly) + -(rz * lz));
-    Quatf::new(x, y, z, w)
+    // ARM64: `l * r.w`, then three `vfmaq_lane_f32` with shuffled and negated lanes of `l`.
+    #[cfg(acl_simd = "neon64")]
+    {
+        let result = lhs.0.mul(Vector4f::splat(rw));
+        let result = Vector4f::new(lw, -lz, ly, -lx).mul_add(Vector4f::splat(rx), result);
+        let result = Vector4f::new(lz, lw, -lx, -ly).mul_add(Vector4f::splat(ry), result);
+        Quatf(Vector4f::new(-ly, lx, lw, -lz).mul_add(Vector4f::splat(rz), result))
+    }
+    // 32-bit ARM: the scalar code, left to right.
+    #[cfg(acl_simd = "neon")]
+    {
+        let x = ((rw * lx + rx * lw) + ry * lz) - rz * ly;
+        let y = ((rw * ly - rx * lz) + ry * lw) + rz * lx;
+        let z = ((rw * lz + rx * ly) - ry * lx) + rz * lw;
+        let w = ((rw * lw - rx * lx) - ry * ly) - rz * lz;
+        Quatf::new(x, y, z, w)
+    }
+    #[cfg(not(acl_neon))]
+    {
+        // result0 = r.w * l + (r.x * l.wzyx ^ (0, -0, 0, -0))
+        // result1 = (r.y * l.zwxy ^ (0, 0, -0, -0)) + (r.z * l.yxwz ^ (-0, 0, 0, -0))
+        let x = (rw * lx + rx * lw) + (ry * lz + -(rz * ly));
+        let y = (rw * ly + -(rx * lz)) + (ry * lw + rz * lx);
+        let z = (rw * lz + rx * ly) + (-(ry * lx) + rz * lw);
+        let w = (rw * lw + -(rx * lx)) + (-(ry * ly) + -(rz * lz));
+        Quatf::new(x, y, z, w)
+    }
 }
 
-/// `rtm::quat_mul_vector3` (SSE2 path).
+/// `rtm::quat_mul_vector3`.
 pub fn quat_mul_vector3(vector: Vector4f, rotation: Quatf) -> Vector4f {
-    let [vx, vy, vz, _] = vector.to_array();
-    let [x, y, z, w] = rotation.to_array();
-    let t0 = (vx * w + vy * -z) + vz * y;
-    let t1 = (vx * z + vy * w) + vz * -x;
-    let t2 = (vx * -y + vy * x) + vz * w;
-    let t3 = (vx * x + vy * y) + vz * z;
-    let r0 = (w * t0 + x * t3) + (y * t2 + -z * t1);
-    let r1 = (w * t1 + -x * t2) + (y * t3 + z * t0);
-    let r2 = (w * t2 + x * t1) + (-y * t0 + z * t3);
-    let r3 = (w * t3 + -x * t0) + (-y * t1 + -z * t2);
-    Vector4f::new(r0, r1, r2, r3)
+    // NEON: the two quaternion products in scalar code, left to right, with `-rotation` for the
+    // conjugate. The w lane is z.
+    #[cfg(acl_neon)]
+    {
+        let [vx, vy, vz, _] = vector.to_array();
+        let [rx, ry, rz, rw] = rotation.to_array();
+        let (nx, ny, nz) = (-rx, -ry, -rz);
+        let tx = (vx * rw + vy * nz) - vz * ny;
+        let ty = (-(vx * nz) + vy * rw) + vz * nx;
+        let tz = (vx * ny - vy * nx) + vz * rw;
+        let tw = (-(vx * nx) - vy * ny) - vz * nz;
+        let x = ((rw * tx + rx * tw) + ry * tz) - rz * ty;
+        let y = ((rw * ty - rx * tz) + ry * tw) + rz * tx;
+        let z = ((rw * tz + rx * ty) - ry * tx) + rz * tw;
+        Vector4f::new(x, y, z, z)
+    }
+    #[cfg(not(acl_neon))]
+    {
+        let [vx, vy, vz, _] = vector.to_array();
+        let [x, y, z, w] = rotation.to_array();
+        let t0 = (vx * w + vy * -z) + vz * y;
+        let t1 = (vx * z + vy * w) + vz * -x;
+        let t2 = (vx * -y + vy * x) + vz * w;
+        let t3 = (vx * x + vy * y) + vz * z;
+        let r0 = (w * t0 + x * t3) + (y * t2 + -z * t1);
+        let r1 = (w * t1 + -x * t2) + (y * t3 + z * t0);
+        let r2 = (w * t2 + x * t1) + (-y * t0 + z * t3);
+        let r3 = (w * t3 + -x * t0) + (-y * t1 + -z * t2);
+        Vector4f::new(r0, r1, r2, r3)
+    }
 }
 
 /// `rtm::vector_dot3` (SSE2 path): `(x * x + y * y) + z * z`.
@@ -78,9 +117,17 @@ pub fn vector_cast(input: Vector4f) -> Vector4d {
     input.to_array().map(f64::from)
 }
 
-/// `rtm::quat_dot` (SSE2 path): `(x * x + z * z) + (y * y + w * w)`.
+/// `rtm::quat_dot`: `(x * x + z * z) + (y * y + w * w)` with SSE2 and on ARM64, left to right on
+/// 32-bit ARM.
 pub fn quat_dot_d(lhs: Quatd, rhs: Quatd) -> f64 {
-    (lhs[0] * rhs[0] + lhs[2] * rhs[2]) + (lhs[1] * rhs[1] + lhs[3] * rhs[3])
+    #[cfg(acl_simd = "neon")]
+    {
+        ((lhs[0] * rhs[0] + lhs[1] * rhs[1]) + lhs[2] * rhs[2]) + lhs[3] * rhs[3]
+    }
+    #[cfg(not(acl_simd = "neon"))]
+    {
+        (lhs[0] * rhs[0] + lhs[2] * rhs[2]) + (lhs[1] * rhs[1] + lhs[3] * rhs[3])
+    }
 }
 
 /// `rtm::quat_normalize`: `input * (1.0 / sqrt(dot))`.
@@ -94,15 +141,37 @@ pub fn quat_conjugate_d(input: Quatd) -> Quatd {
     [-input[0], -input[1], -input[2], input[3]]
 }
 
-/// `rtm::quat_mul` (SSE2 path).
+/// `rtm::quat_mul`.
 pub fn quat_mul_d(lhs: Quatd, rhs: Quatd) -> Quatd {
     let [lx, ly, lz, lw] = lhs;
     let [rx, ry, rz, rw] = rhs;
-    let x = (rw * lx + rx * lw) + (ry * lz + -(rz * ly));
-    let y = (rw * ly + -(rx * lz)) + (ry * lw + rz * lx);
-    let z = (rw * lz + rx * ly) + (-(ry * lx) + rz * lw);
-    let w = (rw * lw + -(rx * lx)) + (-(ry * ly) + -(rz * lz));
-    [x, y, z, w]
+    // ARM64: `l * r.w`, then three `vfmaq_laneq_f64` with shuffled and negated lanes of `l`.
+    #[cfg(acl_simd = "neon64")]
+    {
+        let fma = scalar::fused_mul_add_f64;
+        let x = fma(-ly, rz, fma(lz, ry, fma(lw, rx, lx * rw)));
+        let y = fma(lx, rz, fma(lw, ry, fma(-lz, rx, ly * rw)));
+        let z = fma(lw, rz, fma(-lx, ry, fma(ly, rx, lz * rw)));
+        let w = fma(-lz, rz, fma(-ly, ry, fma(-lx, rx, lw * rw)));
+        [x, y, z, w]
+    }
+    // 32-bit ARM: the scalar code, left to right.
+    #[cfg(acl_simd = "neon")]
+    {
+        let x = ((rw * lx + rx * lw) + ry * lz) - rz * ly;
+        let y = ((rw * ly - rx * lz) + ry * lw) + rz * lx;
+        let z = ((rw * lz + rx * ly) - ry * lx) + rz * lw;
+        let w = ((rw * lw - rx * lx) - ry * ly) - rz * lz;
+        [x, y, z, w]
+    }
+    #[cfg(not(acl_neon))]
+    {
+        let x = (rw * lx + rx * lw) + (ry * lz + -(rz * ly));
+        let y = (rw * ly + -(rx * lz)) + (ry * lw + rz * lx);
+        let z = (rw * lz + rx * ly) + (-(ry * lx) + rz * lw);
+        let w = (rw * lw + -(rx * lx)) + (-(ry * ly) + -(rz * lz));
+        [x, y, z, w]
+    }
 }
 
 /// `rtm::vector_dot3` (SSE2 path): `(x * x + y * y) + z * z`.
@@ -605,7 +674,15 @@ impl Matrix3x4 {
 pub fn vector_normalize3_or(input: Vector4f, fallback: Vector4f) -> Vector4f {
     let len_sq = vector_dot3(input, input);
     if len_sq >= 1.0e-8 {
-        input.div(Vector4f::splat(scalar::sqrt(len_sq)))
+        // `RTM_IMPL_VECTOR4F_NORMALIZE`: a division with SSE, a multiply by the reciprocal with NEON
+        #[cfg(acl_neon)]
+        {
+            input.mul_scalar(1.0 / scalar::sqrt(len_sq))
+        }
+        #[cfg(not(acl_neon))]
+        {
+            core::ops::Div::div(input, Vector4f::splat(scalar::sqrt(len_sq)))
+        }
     } else {
         fallback
     }

@@ -282,10 +282,10 @@ const unsafe fn unpack_sample_interpolator(packed_data: *const u8, bit_offset: u
     (packed_u32 >> (bit_shift - (bit_offset % 8))) & interpolator_mask
 }
 
-/// `rtm::scalar_lerp`: `end * alpha + (start - start * alpha)`.
+/// `rtm::scalar_lerp`: `end * alpha + (start - start * alpha)`, the multiply-add fused on NEON.
 #[inline(always)]
 fn scalar_lerp(start: f32, end: f32, alpha: f32) -> f32 {
-    end * alpha + (start - start * alpha)
+    crate::math::scalar::mul_add(end, alpha, start - start * alpha)
 }
 
 /// A scalar sample type: the unpack functions and the writer call of one track type.
@@ -341,7 +341,7 @@ impl ScalarSample for f32 {
                 range.add(extent_offset).read_unaligned(),
             )
         };
-        self * range_extent + range_min
+        crate::math::scalar::mul_add(self, range_extent, range_min)
     }
 
     #[inline(always)]

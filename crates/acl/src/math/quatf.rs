@@ -7,11 +7,15 @@
 )]
 
 use crate::math::scalar;
+#[cfg(all(not(acl_neon), target_arch = "x86_64"))]
+use core::arch::x86_64::{
+    __m128, _mm_add_ps, _mm_and_ps, _mm_div_ps, _mm_mul_ps, _mm_set_ps1, _mm_shuffle_ps,
+    _mm_sqrt_ss, _mm_sub_ps, _mm_xor_ps,
+};
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{
-    __m128, _mm_add_ps, _mm_and_ps, _mm_and_si128, _mm_castsi128_ps, _mm_cmpeq_epi32,
-    _mm_cvtsi32_si128, _mm_div_ps, _mm_mul_ps, _mm_set_ps1, _mm_set1_epi32, _mm_setzero_si128,
-    _mm_shuffle_ps, _mm_sqrt_ss, _mm_sub_ps, _mm_unpacklo_epi8, _mm_unpacklo_epi16, _mm_xor_ps,
+    _mm_and_si128, _mm_castsi128_ps, _mm_cmpeq_epi32, _mm_cvtsi32_si128, _mm_set1_epi32,
+    _mm_setzero_si128, _mm_unpacklo_epi8, _mm_unpacklo_epi16,
 };
 use core::ops::{Div as _, Mul as _};
 
@@ -62,11 +66,17 @@ impl Quatf {
         Self(self.0.xor(Vector4f::new(-0.0, -0.0, -0.0, 0.0)))
     }
 
-    /// `rtm::quat_normalize` (SSE2 path): `input / sqrt(dot(input, input))`.
+    /// `rtm::quat_normalize`: `input / sqrt(dot(input, input))` with SSE, and
+    /// `input * (1.0 / sqrt(dot(input, input)))` with NEON.
     #[inline(always)]
     #[must_use]
     pub fn normalize(self) -> Self {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(acl_neon)]
+        {
+            let inv_len = 1.0 / scalar::sqrt(self.0.dot(self.0));
+            Self(self.0.mul_scalar(inv_len))
+        }
+        #[cfg(all(not(acl_neon), target_arch = "x86_64"))]
         {
             // SAFETY: SSE2 is part of the x86_64 baseline.
             unsafe {
@@ -75,7 +85,7 @@ impl Quatf {
                 Self(Vector4f(_mm_div_ps(input, len)))
             }
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(all(not(acl_neon), not(target_arch = "x86_64")))]
         {
             let [x, y, z, w] = self.to_array();
             let x2 = x * x;
@@ -91,7 +101,7 @@ impl Quatf {
     #[inline(always)]
     pub fn lerp(start: Self, end: Self, alpha: f32) -> Self {
         let interpolated = lerp_no_normalization(start, end, alpha);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(not(acl_neon), target_arch = "x86_64"))]
         {
             // SAFETY: SSE2 is part of the x86_64 baseline.
             unsafe {
@@ -99,7 +109,7 @@ impl Quatf {
                 Self(Vector4f(_mm_div_ps(interpolated.0.0, len)))
             }
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(any(acl_neon, not(target_arch = "x86_64")))]
         {
             interpolated.normalize()
         }
@@ -108,7 +118,7 @@ impl Quatf {
 
 /// `sqrt(x*x + y*y + z*z + w*w)` in all lanes, with the RTM SSE2 order of additions:
 /// `(x2 + z2) + (y2 + w2)`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(acl_neon), target_arch = "x86_64"))]
 #[inline(always)]
 unsafe fn horizontal_length(input: __m128) -> __m128 {
     // SAFETY: SSE2 is part of the x86_64 baseline.
@@ -128,7 +138,7 @@ unsafe fn horizontal_length(input: __m128) -> __m128 {
 /// With SSE4.1 the dot product comes from `_mm_dp_ps`, as in the C++ code; only its sign is used.
 #[inline(always)]
 pub fn lerp_no_normalization(start: Quatf, end: Quatf, alpha: f32) -> Quatf {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(not(acl_neon), target_arch = "x86_64"))]
     {
         // SAFETY: SSE2 is part of the x86_64 baseline; `_mm_dp_ps` needs the `sse4.1` target
         // feature that the cfg checks.
@@ -155,7 +165,19 @@ pub fn lerp_no_normalization(start: Quatf, end: Quatf, alpha: f32) -> Quatf {
             Quatf(Vector4f(interpolated))
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    // 32-bit ARM: the sign of the dot product flips `end`, then `vmlaq_n_f32(vmlsq_n_f32(..))`.
+    #[cfg(acl_simd = "neon")]
+    {
+        let s = start.0;
+        let bias = Vector4f::splat(s.dot(end.0)).and(Vector4f::splat(-0.0));
+        Quatf(
+            end.0
+                .xor(bias)
+                .mul_add_scalar(alpha, s.neg_mul_sub_scalar(alpha, s)),
+        )
+    }
+    // ARM64 and the others: `vector_dot`, a bias of 1 or -1 and multiply-adds.
+    #[cfg(not(any(acl_simd = "neon", all(not(acl_neon), target_arch = "x86_64"))))]
     {
         let s = start.0;
         let e = end.0;
@@ -236,8 +258,22 @@ pub fn quat_normalize_x4(
 /// `acl_impl::vector_dot_stable`: `((x0*x1 + y0*y1) + z0*z1) + w0*w1`, left to right.
 #[inline(always)]
 pub fn vector_dot_stable(input0: Vector4f, input1: Vector4f) -> f32 {
-    let [x, y, z, w] = input0.mul(input1).to_array();
-    ((x + y) + z) + w
+    // NEON: `w0 * w1 + (z0 * z1 + (y0 * y1 + x0 * x1))` with `scalar_mul_add`, fused.
+    #[cfg(acl_neon)]
+    {
+        let [x0, y0, z0, w0] = input0.to_array();
+        let [x1, y1, z1, w1] = input1.to_array();
+        scalar::mul_add(
+            w0,
+            w1,
+            scalar::mul_add(z0, z1, scalar::mul_add(y0, y1, x0 * x1)),
+        )
+    }
+    #[cfg(not(acl_neon))]
+    {
+        let [x, y, z, w] = input0.mul(input1).to_array();
+        ((x + y) + z) + w
+    }
 }
 
 /// `acl_impl::quat_from_positive_w_stable`

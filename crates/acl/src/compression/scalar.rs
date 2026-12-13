@@ -319,7 +319,8 @@ impl<'a> Context<'a> {
                             (0..num_components).any(|i| {
                                 let decayed =
                                     round_symmetric(sample.value[i] * max_value) * inv_max_value;
-                                let decayed = decayed * extent[i] + min[i];
+                                let decayed =
+                                    scalar::vector_lane_mul_add(decayed, extent[i], min[i]);
                                 let delta = (raw[i] - decayed).abs();
                                 // `!(delta <= precision)` is also true for NaN
                                 !(delta <= precision)

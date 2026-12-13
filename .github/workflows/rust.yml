@@ -4,7 +4,8 @@ on:
   pull_request:
     branches: [ "main" ]
   push:
-    branches: [ "main" ]
+    # ci/* branches run CI before a change lands on main
+    branches: [ "main", "ci/**" ]
 
 env:
   CARGO_TERM_COLOR: always
@@ -54,7 +55,16 @@ jobs:
         RUSTFLAGS: -C target-cpu=x86-64
       run: cargo test -p acl --no-default-features --all-targets
 
-  # `acl` on the other targets that C++ ACL supports. They use the scalar fallback of `Vector4f`.
+    # The NEON algorithms (ARM64 and 32-bit ARM) on x86-64, see crates/acl/build.rs
+    - name: Cargo Clippy (acl, NEON flavors)
+      run: |
+        for flavor in neon64 neon; do
+          ACL_SIMD_FLAVOR=$flavor cargo clippy -p acl --all-targets -- -D warnings
+          ACL_SIMD_FLAVOR=$flavor cargo clippy -p acl --no-default-features --all-targets -- -D warnings
+        done
+
+  # `acl` on the other targets that C++ ACL supports. ARM64 has its NEON `Vector4f`, the others
+  # use the scalar fallback.
   cross-targets:
     runs-on: ubuntu-latest
     strategy:
@@ -81,8 +91,10 @@ jobs:
     - name: Cargo Clippy (no_std)
       run: cargo clippy -p acl --lib --no-default-features --target ${{ matrix.target }} -- -D warnings
 
-  # Runs the tests and the regression suite on each architecture. The compressed output must be
-  # bit-exact on all of them.
+  # Runs the tests and the regression suite on each architecture. The output follows the SIMD
+  # flavor (see crates/acl/build.rs): x86_64 and i686 must match each other, aarch64 must match
+  # the ARM64 algorithms run on x86_64 (`ACL_SIMD_FLAVOR=neon64`), and cpp-parity compares each
+  # architecture with C++.
   regression:
     strategy:
       fail-fast: false
@@ -97,7 +109,13 @@ jobs:
           - name: i686
             os: ubuntu-latest
             target: i686-unknown-linux-gnu
+          - name: x86_64-neon64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            flavor: neon64
     runs-on: ${{ matrix.os }}
+    env:
+      ACL_SIMD_FLAVOR: ${{ matrix.flavor }}
     steps:
     - uses: actions/checkout@v4
     - uses: dtolnay/rust-toolchain@master
@@ -106,7 +124,7 @@ jobs:
         targets: ${{ matrix.target }}
     - uses: Swatinem/rust-cache@v2
       with:
-        key: ${{ matrix.target }}
+        key: ${{ matrix.name }}
     - name: Install the 32-bit C toolchain
       if: matrix.name == 'i686'
       run: sudo apt-get update && sudo apt-get install -y gcc-multilib
@@ -137,8 +155,86 @@ jobs:
       with:
         pattern: hashes-*
         merge-multiple: true
-    - name: Compare the outputs of every architecture
+    - name: Compare the outputs of each SIMD flavor
       run: |
         wc -l hashes_*.txt
-        diff hashes_x86_64.txt hashes_aarch64.txt
         diff hashes_x86_64.txt hashes_i686.txt
+        diff hashes_x86_64-neon64.txt hashes_aarch64.txt
+
+  # Builds C++ ACL v2.2.0 on each architecture and requires the same compressed output and the
+  # same decompressed samples as Rust. C++ is built with -ffp-contract=off so that the compiler
+  # does not fuse multiply-adds that the source does not ask for; RTM's explicit NEON fused
+  # multiply-adds on ARM64 stay.
+  cpp-parity:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The decompression of C++ ACL depends on the compiler: on x86-64, g++ 14 gives other
+          # poses than clang++ and MSVC (which agree with each other), and on ARM64 RTM enables
+          # vrndns and other intrinsics only with clang++. Rust matches the compilers that agree:
+          # clang++ and MSVC on x86-64, g++ on ARM64. The other compiler is compared, not required.
+          - name: x86_64
+            os: ubuntu-latest
+            cpu: x64
+            ref_cxx: clang++
+            alt_cxx: g++-14
+          - name: aarch64
+            os: ubuntu-24.04-arm
+            cpu: arm64
+            ref_cxx: g++-14
+            alt_cxx: clang++
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: 1.100.1
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: parity-${{ matrix.name }}
+    - name: Get C++ ACL v2.2.0 and its regression data
+      run: |
+        git clone --depth 1 --recurse-submodules --shallow-submodules --branch v2.2.0 https://github.com/nfrechette/acl.git "$RUNNER_TEMP/acl"
+        curl -sSfL -o "$RUNNER_TEMP/data.zip" https://github.com/nfrechette/acl-test-data/releases/download/v5/acl_regression_tests_v5.zip
+        unzip -q "$RUNNER_TEMP/data.zip" -d "$RUNNER_TEMP/data"
+    - name: Build C++ ACL
+      env:
+        CXX: g++-14
+        CC: gcc-14
+      run: |
+        cmake -S "$RUNNER_TEMP/acl" -B "$RUNNER_TEMP/acl_build" -DCMAKE_BUILD_TYPE=Release -DCPU_INSTRUCTION_SET=${{ matrix.cpu }} -DCMAKE_CXX_FLAGS=-ffp-contract=off
+        cmake --build "$RUNNER_TEMP/acl_build" --target acl_compressor -j "$(nproc)"
+        CXX=${{ matrix.ref_cxx }} cmake -S cpp_reference -B "$RUNNER_TEMP/cpp_reference" -DCMAKE_BUILD_TYPE=Release -DACL_DIR="$RUNNER_TEMP/acl" -DCMAKE_CXX_FLAGS=-ffp-contract=off
+        cmake --build "$RUNNER_TEMP/cpp_reference" -j "$(nproc)"
+        CXX=${{ matrix.alt_cxx }} cmake -S cpp_reference -B "$RUNNER_TEMP/cpp_reference_alt" -DCMAKE_BUILD_TYPE=Release -DACL_DIR="$RUNNER_TEMP/acl" -DCMAKE_CXX_FLAGS=-ffp-contract=off
+        cmake --build "$RUNNER_TEMP/cpp_reference_alt" -j "$(nproc)"
+    - name: Build Rust
+      run: |
+        cargo build --release -p acl_tools --bin acl_compressor
+        cargo build --release -p acl_bench
+    - name: Compare with C++
+      env:
+        PARITY_WORK: ${{ runner.temp }}/parity
+      run: |
+        clips=$(dirname "$(find "$RUNNER_TEMP/data" -name '*.acl' | head -1)")
+        bash .github/scripts/cpp_parity.sh "$PWD/target/release/acl_compressor" \
+          "$(find "$RUNNER_TEMP/acl_build" -type f -name acl_compressor -perm -u+x | head -1)" \
+          "$PWD/target/release/acl_bench" "$RUNNER_TEMP/cpp_reference/acl_cpp_reference" \
+          "$clips" "$RUNNER_TEMP/acl/test_data/configs"
+    - name: Compare the decompression with C++ built with ${{ matrix.alt_cxx }} (not required)
+      if: always()
+      env:
+        PARITY_WORK: ${{ runner.temp }}/parity
+      run: |
+        "$RUNNER_TEMP/cpp_reference_alt/acl_cpp_reference" dump --all "$PARITY_WORK/clips" > "$PARITY_WORK/dump_alt.txt"
+        echo "${{ matrix.alt_cxx }} vs Rust: $(diff "$PARITY_WORK/dump_alt.txt" "$PARITY_WORK/dump_rust.txt" | grep -c "^>") lines differ"
+    - name: Upload the C++ outputs
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: cpp-outputs-${{ matrix.name }}
+        path: |
+          ${{ runner.temp }}/parity/cpp
+          ${{ runner.temp }}/parity/dump_cpp.txt
+          ${{ runner.temp }}/parity/compression.txt

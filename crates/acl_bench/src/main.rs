@@ -247,9 +247,10 @@ fn dump<S: DecompressionSettings>(clips: &[PathBuf]) -> anyhow::Result<()> {
             track_type.num_scalar_components() as usize
         };
 
-        let mut pose_hash = Fnv1a64::new();
+        // One pose hash per rounding policy, to tell which policy differs
+        let mut pose_hashes = POLICIES.map(|_| Fnv1a64::new());
         let mut writer = DumpWriter(PoseWriter::new(tracks.num_tracks()));
-        for policy in POLICIES {
+        for (policy, pose_hash) in POLICIES.into_iter().zip(&mut pose_hashes) {
             for &time in &times {
                 context.seek(time, policy);
                 context.decompress_tracks(&mut writer);
@@ -273,7 +274,11 @@ fn dump<S: DecompressionSettings>(clips: &[PathBuf]) -> anyhow::Result<()> {
             }
         }
 
-        println!("{name} {:016x} {:016x}", pose_hash.0, track_hash.0);
+        let [none, floor, ceil, nearest] = pose_hashes.map(|hash| hash.0);
+        println!(
+            "{name} {none:016x} {floor:016x} {ceil:016x} {nearest:016x} {:016x}",
+            track_hash.0
+        );
     }
     Ok(())
 }
@@ -324,7 +329,9 @@ fn median(mut values: Vec<f64>) -> f64 {
     }
 }
 
-/// Serialized `rdtsc`, as `cpp_reference` reads it.
+/// Serialized `rdtsc` (x86-64) or virtual counter (ARM64), as `cpp_reference` reads it. Other
+/// targets count nanoseconds.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn read_tsc() -> u64 {
     use core::arch::x86_64::{_mm_lfence, _rdtsc};
@@ -335,6 +342,23 @@ fn read_tsc() -> u64 {
         _mm_lfence();
         tsc
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn read_tsc() -> u64 {
+    let ticks: u64;
+    // SAFETY: reading the virtual counter is allowed at EL0 on every ARM64 OS that Rust supports.
+    unsafe {
+        core::arch::asm!("isb", "mrs {}, cntvct_el0", "isb", out(reg) ticks, options(nostack))
+    };
+    ticks
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn read_tsc() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
 }
 
 fn calibrate_ns_per_tick() -> f64 {
