@@ -67,7 +67,10 @@ pub(crate) fn vqv_mul_no_scale(lhs: &Vqvf, rhs: &Vqvf) -> Vqvf {
 
 /// `rtm::vqv_normalize`
 pub(crate) fn vqv_normalize(input: &Vqvf) -> Vqvf {
-    Vqvf { rotation: input.rotation.normalize(), ..*input }
+    Vqvf {
+        rotation: input.rotation.normalize(),
+        ..*input
+    }
 }
 
 /// `rtm::vqv_mul_point3_no_scale`
@@ -146,12 +149,17 @@ pub(crate) fn rigid_error_terms_precise(
     lossy_rotation: Quatd,
     lossy_translation: Vector4d,
 ) -> RigidErrorTerms {
-    let delta_translation: Vector4d = core::array::from_fn(|i| lossy_translation[i] - raw_translation[i]);
+    let delta_translation: Vector4d =
+        core::array::from_fn(|i| lossy_translation[i] - raw_translation[i]);
     let delta_translation_len_sq = vector_dot3_d(delta_translation, delta_translation);
     let raw_lossy_quat_dot = quat_dot_d(raw_rotation, lossy_rotation);
     let has_rotation_delta = raw_lossy_quat_dot.abs() < f64::from_bits(0x3fef_ffff_ffff_fff0);
     if !has_rotation_delta {
-        return RigidErrorTerms { along_axis_sq: delta_translation_len_sq, inner_side: 0.0, rotation_chord: 0.0 };
+        return RigidErrorTerms {
+            along_axis_sq: delta_translation_len_sq,
+            inner_side: 0.0,
+            rotation_chord: 0.0,
+        };
     }
     let delta_rotation = quat_mul_d(quat_conjugate_d(raw_rotation), lossy_rotation);
     let rotation_axis = vector_normalize3_d(delta_rotation);
@@ -159,7 +167,11 @@ pub(crate) fn rigid_error_terms_precise(
     let along_axis = vector_dot3_d(delta_translation, rotation_axis);
     let along_axis_sq = along_axis * along_axis;
     let inner_side = max_d(delta_translation_len_sq - along_axis_sq, 0.0).sqrt();
-    RigidErrorTerms { along_axis_sq, inner_side, rotation_chord: half_sin_angle * 2.0 }
+    RigidErrorTerms {
+        along_axis_sq,
+        inner_side,
+        rotation_chord: half_sin_angle * 2.0,
+    }
 }
 
 /// `rtm::scalar_max` (SSE2 `maxsd`): `lhs > rhs ? lhs : rhs`.
@@ -280,7 +292,11 @@ impl Matrix3x3 {
             let tmp = axis.dup_y().mul_add(rhs.y_axis, tmp);
             axis.dup_z().mul_add(rhs.z_axis, tmp)
         };
-        Self { x_axis: row(lhs.x_axis), y_axis: row(lhs.y_axis), z_axis: row(lhs.z_axis) }
+        Self {
+            x_axis: row(lhs.x_axis),
+            y_axis: row(lhs.y_axis),
+            z_axis: row(lhs.z_axis),
+        }
     }
 
     /// `rtm::matrix_transpose` (SSE2 shuffles, w lanes included).
@@ -368,19 +384,28 @@ impl Vqmf {
         let m20 = self.x_axis_m20.w();
         let m21 = self.y_axis_m21.w();
         let m22 = self.translation_m22.w();
-        Matrix3x3 { x_axis: self.x_axis_m20, y_axis: self.y_axis_m21, z_axis: Vector4f::new(m20, m21, m22, m22) }
+        Matrix3x3 {
+            x_axis: self.x_axis_m20,
+            y_axis: self.y_axis_m21,
+            z_axis: Vector4f::new(m20, m21, m22, m22),
+        }
     }
 
     /// `rtm::vqm_get_scale_shear`
     pub fn scale_shear(&self) -> Matrix3x3 {
-        if self.has_identity_scale_shear() { Matrix3x3::identity() } else { self.scale_shear_no_flag() }
+        if self.has_identity_scale_shear() {
+            Matrix3x3::identity()
+        } else {
+            self.scale_shear_no_flag()
+        }
     }
 
     /// `rtm::vqm_mul`
     pub fn mul(lhs: &Self, rhs: &Self) -> Self {
         let rotation = quat_mul(lhs.rotation, rhs.rotation);
         if rhs.has_identity_scale_shear() {
-            let translation = quat_mul_vector3(lhs.translation_m22, rhs.rotation).add(rhs.translation_m22);
+            let translation =
+                quat_mul_vector3(lhs.translation_m22, rhs.rotation).add(rhs.translation_m22);
             return Self {
                 rotation,
                 translation_m22: with_w(translation, lhs.translation_m22.w()),
@@ -390,8 +415,11 @@ impl Vqmf {
         }
         let lhs_scale_shear = lhs.scale_shear();
         let rhs_scale_shear = rhs.scale_shear_no_flag();
-        let translation =
-            quat_mul_vector3(rhs_scale_shear.mul_vector3(lhs.translation_m22), rhs.rotation).add(rhs.translation_m22);
+        let translation = quat_mul_vector3(
+            rhs_scale_shear.mul_vector3(lhs.translation_m22),
+            rhs.rotation,
+        )
+        .add(rhs.translation_m22);
         let lhs_rotation = Matrix3x3::from_quat(lhs.rotation);
         let lhs_rotated = Matrix3x3::mul(&lhs_scale_shear, &lhs_rotation);
         let rhs_rotated = Matrix3x3::mul(&rhs_scale_shear, &lhs_rotation.transpose());
@@ -401,7 +429,10 @@ impl Vqmf {
 
     /// `rtm::vqm_normalize`
     pub fn normalize(&self) -> Self {
-        Self { rotation: self.rotation.normalize(), ..*self }
+        Self {
+            rotation: self.rotation.normalize(),
+            ..*self
+        }
     }
 }
 
@@ -446,7 +477,11 @@ pub(crate) fn quat_mul_vector3_x4(points: Points4, rotation: Quatf) -> Points4 {
 
 fn add_translation(points: Points4, translation: Vector4f) -> Points4 {
     let [x, y, z] = points;
-    [x.add(translation.dup_x()), y.add(translation.dup_y()), z.add(translation.dup_z())]
+    [
+        x.add(translation.dup_x()),
+        y.add(translation.dup_y()),
+        z.add(translation.dup_z()),
+    ]
 }
 
 /// `acl_impl::vqv_mul_point3_no_scale_x4`
@@ -457,15 +492,26 @@ pub(crate) fn vqv_mul_point3_no_scale_x4(points: Points4, vqv: &Vqvf) -> Points4
 /// `acl_impl::vqv_mul_point3_x4`
 pub(crate) fn vqv_mul_point3_x4(points: Points4, vqv: &Vqvf) -> Points4 {
     let [x, y, z] = points;
-    let scaled = [x.mul(vqv.scale.dup_x()), y.mul(vqv.scale.dup_y()), z.mul(vqv.scale.dup_z())];
+    let scaled = [
+        x.mul(vqv.scale.dup_x()),
+        y.mul(vqv.scale.dup_y()),
+        z.mul(vqv.scale.dup_z()),
+    ];
     add_translation(quat_mul_vector3_x4(scaled, vqv.rotation), vqv.translation)
 }
 
 /// `acl_impl::vqs_mul_point3_x4`: the uniform scale is in the w lane of the translation.
-pub(crate) fn vqs_mul_point3_x4(points: Points4, rotation: Quatf, translation_scale: Vector4f) -> Points4 {
+pub(crate) fn vqs_mul_point3_x4(
+    points: Points4,
+    rotation: Quatf,
+    translation_scale: Vector4f,
+) -> Points4 {
     let scale = translation_scale.dup_w();
     let [x, y, z] = points;
-    add_translation(quat_mul_vector3_x4([x.mul(scale), y.mul(scale), z.mul(scale)], rotation), translation_scale)
+    add_translation(
+        quat_mul_vector3_x4([x.mul(scale), y.mul(scale), z.mul(scale)], rotation),
+        translation_scale,
+    )
 }
 
 /// `acl_impl::vqm_mul_point3_x4`
@@ -486,7 +532,10 @@ pub(crate) fn vqm_mul_point3_x4(points: Points4, vqm: &Vqmf) -> Points4 {
         let z = pz.mul_add(m.z_axis.dup_z(), z);
         [x, y, z]
     };
-    add_translation(quat_mul_vector3_x4(scaled, vqm.rotation), vqm.translation_m22)
+    add_translation(
+        quat_mul_vector3_x4(scaled, vqm.rotation),
+        vqm.translation_m22,
+    )
 }
 
 /// `acl_impl::vector_distance_squared3_x4`
@@ -585,7 +634,11 @@ impl Matrix3x4 {
 /// `rtm::vector_normalize3(input, fallback)` with the default threshold.
 pub(crate) fn vector_normalize3_or(input: Vector4f, fallback: Vector4f) -> Vector4f {
     let len_sq = vector_dot3(input, input);
-    if len_sq >= 1.0e-8 { input.div(Vector4f::splat(len_sq.sqrt())) } else { fallback }
+    if len_sq >= 1.0e-8 {
+        input.div(Vector4f::splat(len_sq.sqrt()))
+    } else {
+        fallback
+    }
 }
 
 fn vector_all_near_zero3(input: Vector4f) -> bool {
@@ -595,7 +648,10 @@ fn vector_all_near_zero3(input: Vector4f) -> bool {
 
 /// `rtm_impl::quat_from_matrix`
 pub(crate) fn quat_from_matrix(x_axis: Vector4f, y_axis: Vector4f, z_axis: Vector4f) -> Quatf {
-    if vector_all_near_zero3(x_axis) || vector_all_near_zero3(y_axis) || vector_all_near_zero3(z_axis) {
+    if vector_all_near_zero3(x_axis)
+        || vector_all_near_zero3(y_axis)
+        || vector_all_near_zero3(z_axis)
+    {
         return Quatf::identity();
     }
     let m = [x_axis.to_array(), y_axis.to_array(), z_axis.to_array()];
@@ -643,11 +699,16 @@ pub(crate) fn vqv_mul(lhs: &Vqvf, rhs: &Vqvf) -> Vqvf {
         result.y_axis = result.y_axis.xor(sign_bits.dup_y());
         result.z_axis = result.z_axis.xor(sign_bits.dup_z());
         let rotation = quat_from_matrix(result.x_axis, result.y_axis, result.z_axis);
-        return Vqvf { rotation, translation: result.w_axis, scale };
+        return Vqvf {
+            rotation,
+            translation: result.w_axis,
+            scale,
+        };
     }
     Vqvf {
         rotation: quat_mul(lhs.rotation, rhs.rotation),
-        translation: quat_mul_vector3(lhs.translation.mul(rhs.scale), rhs.rotation).add(rhs.translation),
+        translation: quat_mul_vector3(lhs.translation.mul(rhs.scale), rhs.rotation)
+            .add(rhs.translation),
         scale,
     }
 }
@@ -656,9 +717,13 @@ pub(crate) fn vqv_mul(lhs: &Vqvf, rhs: &Vqvf) -> Vqvf {
 pub(crate) fn vqs_mul(lhs: &Vqsf, rhs: &Vqsf) -> Vqsf {
     let rhs_scale = rhs.translation_scale.dup_w();
     let rotation = quat_mul(lhs.rotation, rhs.rotation);
-    let translation = quat_mul_vector3(lhs.translation_scale.mul(rhs_scale), rhs.rotation).add(rhs.translation_scale);
+    let translation = quat_mul_vector3(lhs.translation_scale.mul(rhs_scale), rhs.rotation)
+        .add(rhs.translation_scale);
     let scale_w = lhs.translation_scale.mul(rhs.translation_scale);
-    Vqsf { rotation, translation_scale: with_w(translation, scale_w.w()) }
+    Vqsf {
+        rotation,
+        translation_scale: with_w(translation, scale_w.w()),
+    }
 }
 
 /// `acl_impl::matrix_mul_point3_x4`

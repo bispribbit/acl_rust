@@ -425,7 +425,11 @@ impl Track {
         let index = sample_index as usize;
         match &self.samples {
             TrackSamples::Vqv(v) => v[index],
-            TrackSamples::Vq(v) => Vqvf { rotation: v[index].rotation, translation: v[index].translation, scale: vq_scale },
+            TrackSamples::Vq(v) => Vqvf {
+                rotation: v[index].rotation,
+                translation: v[index].translation,
+                scale: vq_scale,
+            },
             TrackSamples::Vqs(v) => Vqvf {
                 rotation: v[index].rotation,
                 translation: v[index].translation_scale,

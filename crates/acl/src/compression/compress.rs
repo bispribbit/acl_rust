@@ -1,5 +1,7 @@
 //! `compress_track_list`: port of `acl/compression/compress.h` and `impl/compress.impl.h`.
 
+use super::compress_transform::compress_transform_track_list;
+use super::metric::TransformBase;
 use super::scalar::compress_scalar_track_list;
 use super::settings::CompressionSettings;
 use super::track_array::TrackArray;
@@ -43,7 +45,7 @@ pub fn compress_track_list(
         .is_valid()
         .map_err(CompressError::InvalidTrackList)?;
     if !track_list.is_empty() && track_list.track_type().is_transform() {
-        return Err(CompressError::Unsupported);
+        return compress_transform_track_list(track_list, settings, TransformBase::default());
     }
     compress_scalar_track_list(track_list, settings)
 }

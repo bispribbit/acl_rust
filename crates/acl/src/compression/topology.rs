@@ -59,16 +59,24 @@ impl ClipTopology {
             .tracks()
             .iter()
             .map(|track| {
-                let parent = track.transform_desc().map_or(INVALID_TRACK_INDEX, |desc| desc.parent_index);
-                TransformTopology { parent_index: space.error_parent_index(parent), ..Default::default() }
+                let parent = track
+                    .transform_desc()
+                    .map_or(INVALID_TRACK_INDEX, |desc| desc.parent_index);
+                TransformTopology {
+                    parent_index: space.error_parent_index(parent),
+                    ..Default::default()
+                }
             })
             .collect();
-        let parent = |transforms: &[TransformTopology], index: u32| transforms[index as usize].parent_index;
+        let parent =
+            |transforms: &[TransformTopology], index: u32| transforms[index as usize].parent_index;
 
         for transform_index in 0..num_transforms {
             let parent_index = transforms[transform_index].parent_index;
             if parent_index != INVALID_TRACK_INDEX {
-                transforms[parent_index as usize].children.push(transform_index as u32);
+                transforms[parent_index as usize]
+                    .children
+                    .push(transform_index as u32);
             }
         }
 
@@ -78,7 +86,9 @@ impl ClipTopology {
             }
             let mut cursor = transforms[transform_index].parent_index;
             while cursor != INVALID_TRACK_INDEX {
-                transforms[cursor as usize].leaves.push(transform_index as u32);
+                transforms[cursor as usize]
+                    .leaves
+                    .push(transform_index as u32);
                 cursor = parent(&transforms, cursor);
             }
         }
@@ -98,7 +108,9 @@ impl ClipTopology {
         for &transform_index in &sorted {
             let mut cursor = parent(&transforms, transform_index);
             while cursor != INVALID_TRACK_INDEX {
-                transforms[cursor as usize].descendants.push(transform_index);
+                transforms[cursor as usize]
+                    .descendants
+                    .push(transform_index);
                 cursor = parent(&transforms, cursor);
             }
         }

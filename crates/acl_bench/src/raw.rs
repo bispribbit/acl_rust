@@ -286,6 +286,9 @@ pub fn compress(mode: &str, out_dir: &str, files: &[PathBuf]) -> anyhow::Result<
     } else {
         CompressionSettings::default_settings()
     };
+    if mode == "nostrip" {
+        settings.keyframe_stripping.strip_trivial = false;
+    }
     if mode == "metadata" {
         let metadata = &mut settings.metadata;
         metadata.include_track_list_name = true;

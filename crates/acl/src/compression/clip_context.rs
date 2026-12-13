@@ -9,7 +9,10 @@ use super::settings::{AdditiveClipFormat, TransformSpace};
 use super::topology::ClipTopology;
 use super::track_array::TrackArray;
 use crate::core::interpolation::find_linear_interpolation_samples_with_sample_rate;
-use crate::core::types::{INVALID_TRACK_INDEX, RotationFormat, SampleLoopingPolicy, SampleRoundingPolicy, TrackType, VectorFormat};
+use crate::core::types::{
+    INVALID_TRACK_INDEX, RotationFormat, SampleLoopingPolicy, SampleRoundingPolicy, TrackType,
+    VectorFormat,
+};
 use crate::math::quatf::{quat_from_positive_w_stable, quat_normalize_stable};
 use crate::math::transform::{Vqvf, quat_is_finite, quat_is_normalized, vector_is_finite3};
 use crate::math::{Quatf, Vector4f};
@@ -40,7 +43,13 @@ pub(crate) struct TrackStream {
 const STREAM_PADDING: usize = 15;
 
 impl TrackStream {
-    pub fn new(num_samples: u32, sample_size: u32, sample_rate: f32, format: StreamFormat, bit_rate: u8) -> Self {
+    pub fn new(
+        num_samples: u32,
+        sample_size: u32,
+        sample_rate: f32,
+        format: StreamFormat,
+        bit_rate: u8,
+    ) -> Self {
         Self {
             samples: vec![0; sample_size as usize * num_samples as usize + STREAM_PADDING],
             num_samples_allocated: num_samples,
@@ -54,7 +63,15 @@ impl TrackStream {
 
     /// A stream with no samples, the default value of the C++ streams.
     pub fn empty(format: StreamFormat) -> Self {
-        Self { samples: Vec::new(), num_samples_allocated: 0, num_samples: 0, sample_size: 0, sample_rate: 0.0, format, bit_rate: 0 }
+        Self {
+            samples: Vec::new(),
+            num_samples_allocated: 0,
+            num_samples: 0,
+            sample_size: 0,
+            sample_rate: 0.0,
+            format,
+            bit_rate: 0,
+        }
     }
 
     /// `duplicate`: only the live samples are copied.
@@ -62,7 +79,11 @@ impl TrackStream {
         let size = self.sample_size as usize * self.num_samples as usize;
         let mut samples = vec![0; size + STREAM_PADDING];
         samples[..size].copy_from_slice(&self.samples[..size]);
-        Self { samples, num_samples_allocated: self.num_samples, ..*self }
+        Self {
+            samples,
+            num_samples_allocated: self.num_samples,
+            ..*self
+        }
     }
 
     pub fn rotation_format(&self) -> RotationFormat {
@@ -98,7 +119,8 @@ impl TrackStream {
     pub fn raw_vector(&self, sample_index: u32) -> Vector4f {
         let offset = (sample_index * self.sample_size) as usize;
         let bytes = &self.samples[offset..offset + 16];
-        let lane = |i: usize| f32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+        let lane =
+            |i: usize| f32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
         Vector4f::new(lane(0), lane(4), lane(8), lane(12))
     }
 
@@ -107,7 +129,8 @@ impl TrackStream {
     pub fn set_raw_vector(&mut self, sample_index: u32, value: Vector4f) {
         let offset = (sample_index * self.sample_size) as usize;
         for (lane, v) in value.to_array().into_iter().enumerate() {
-            self.samples[offset + lane * 4..offset + lane * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            self.samples[offset + lane * 4..offset + lane * 4 + 4]
+                .copy_from_slice(&v.to_le_bytes());
         }
     }
 
@@ -150,17 +173,29 @@ pub(crate) struct TrackStreamRange {
 
 impl Default for TrackStreamRange {
     fn default() -> Self {
-        Self { min: Vector4f::zero(), max: Vector4f::zero(), extent: Vector4f::zero() }
+        Self {
+            min: Vector4f::zero(),
+            max: Vector4f::zero(),
+            extent: Vector4f::zero(),
+        }
     }
 }
 
 impl TrackStreamRange {
     pub fn from_min_max(min: Vector4f, max: Vector4f) -> Self {
-        Self { min, max, extent: max.sub(min) }
+        Self {
+            min,
+            max,
+            extent: max.sub(min),
+        }
     }
 
     pub fn from_min_extent(min: Vector4f, extent: Vector4f) -> Self {
-        Self { min, max: min.add(extent), extent }
+        Self {
+            min,
+            max: min.add(extent),
+            extent,
+        }
     }
 
     pub fn center(&self) -> Vector4f {
@@ -168,7 +203,11 @@ impl TrackStreamRange {
     }
 
     pub fn is_constant(&self, threshold: f32) -> bool {
-        let (min, max, extent) = (self.min.to_array(), self.max.to_array(), self.extent.to_array());
+        let (min, max, extent) = (
+            self.min.to_array(),
+            self.max.to_array(),
+            self.extent.to_array(),
+        );
         if threshold == 0.0 {
             (0..4).all(|i| min[i] == max[i])
         } else {
@@ -290,7 +329,12 @@ pub(crate) struct RigidShellMetadata {
 impl RigidShellMetadata {
     /// `load_scale_floor`
     pub fn scale_floor(&self) -> Vector4f {
-        Vector4f::new(self.scale_floor[0], self.scale_floor[1], self.scale_floor[2], 0.0)
+        Vector4f::new(
+            self.scale_floor[0],
+            self.scale_floor[1],
+            self.scale_floor[2],
+            0.0,
+        )
     }
 }
 
@@ -300,7 +344,11 @@ pub(crate) fn clamp_scale_to_floor(scale: Vector4f, scale_floor: Vector4f) -> Ve
     let f = scale_floor.to_array();
     let lane = |i: usize| {
         let signed_floor = if s[i] < 0.0 { -f[i] } else { f[i] };
-        if s[i].abs() < f[i] { signed_floor } else { s[i] }
+        if s[i].abs() < f[i] {
+            signed_floor
+        } else {
+            s[i]
+        }
     };
     Vector4f::new(lane(0), lane(1), lane(2), lane(3))
 }
@@ -352,8 +400,16 @@ impl ClipContext {
 
     /// `get_bone_chain`: the transforms of the leaf chain of `bone_index`, up to `bone_index`.
     pub fn bone_chain(&self, bone_index: u32) -> impl Iterator<Item = u32> + '_ {
-        let chain = self.metadata[bone_index as usize].transform_chain.map_or(&[][..], |leaf| &self.leaf_transform_chains[leaf as usize][..]);
-        chain.iter().copied().take_while(move |&index| index <= bone_index)
+        let chain = self.metadata[bone_index as usize]
+            .transform_chain
+            .map_or(
+                &[][..],
+                |leaf| &self.leaf_transform_chains[leaf as usize][..],
+            );
+        chain
+            .iter()
+            .copied()
+            .take_while(move |&index| index <= bone_index)
     }
 
     /// `initialize_clip_context`: returns the context and whether all the samples are finite.
@@ -377,12 +433,32 @@ impl ClipContext {
         for (transform_index, track) in track_list.tracks().iter().enumerate() {
             let desc = transform_track_desc(track_list, transform_index, vq_scale);
             let parent_index = space.error_parent_index(desc.parent_index);
-            let mut rotations = TrackStream::new(num_samples, 16, sample_rate, StreamFormat::Rotation(RotationFormat::QuatfFull), INVALID_BIT_RATE);
-            let mut translations = TrackStream::new(num_samples, 16, sample_rate, StreamFormat::Vector(VectorFormat::Vector3fFull), INVALID_BIT_RATE);
-            let mut scales = TrackStream::new(num_samples, 16, sample_rate, StreamFormat::Vector(VectorFormat::Vector3fFull), INVALID_BIT_RATE);
+            let mut rotations = TrackStream::new(
+                num_samples,
+                16,
+                sample_rate,
+                StreamFormat::Rotation(RotationFormat::QuatfFull),
+                INVALID_BIT_RATE,
+            );
+            let mut translations = TrackStream::new(
+                num_samples,
+                16,
+                sample_rate,
+                StreamFormat::Vector(VectorFormat::Vector3fFull),
+                INVALID_BIT_RATE,
+            );
+            let mut scales = TrackStream::new(
+                num_samples,
+                16,
+                sample_rate,
+                StreamFormat::Vector(VectorFormat::Vector3fFull),
+                INVALID_BIT_RATE,
+            );
             for sample_index in 0..num_samples {
                 let transform = track.transform_sample(sample_index, vq_scale);
-                let rotation = if rotation_format != RotationFormat::QuatfFull || !quat_is_normalized(transform.rotation, 0.00001) {
+                let rotation = if rotation_format != RotationFormat::QuatfFull
+                    || !quat_is_normalized(transform.rotation, 0.00001)
+                {
                     quat_normalize_stable(transform.rotation)
                 } else {
                     transform.rotation
@@ -478,7 +554,9 @@ impl ClipContext {
             let metadata = &context.metadata;
             context
                 .sorted_transforms_parent_first
-                .sort_by_key(|&index| (metadata[index as usize].parent_index.wrapping_add(1), index));
+                .sort_by_key(|&index| {
+                    (metadata[index as usize].parent_index.wrapping_add(1), index)
+                });
         }
         (context, are_samples_valid)
     }
@@ -548,13 +626,21 @@ impl<'a> SpaceContext<'a> {
         let num_base_samples = base_clip.num_samples;
         let base_duration = base_clip.duration;
         result.base_format = base.format;
-        result.base_adapter = if base.format == AdditiveClipFormat::Custom { base.adapter } else { None };
+        result.base_adapter = if base.format == AdditiveClipFormat::Custom {
+            base.adapter
+        } else {
+            None
+        };
         result.num_transforms = num_transforms;
         result.num_base_samples = num_base_samples;
-        result.base_poses.reserve(num_base_samples as usize * num_transforms as usize);
+        result
+            .base_poses
+            .reserve(num_base_samples as usize * num_transforms as usize);
         for base_sample_index in 0..num_base_samples {
             for transform_index in 0..num_transforms {
-                result.base_poses.push(base_clip.transform_sample(transform_index, base_sample_index));
+                result
+                    .base_poses
+                    .push(base_clip.transform_sample(transform_index, base_sample_index));
             }
         }
         if space != TransformSpace::Local {
@@ -562,7 +648,11 @@ impl<'a> SpaceContext<'a> {
                 .tracks()
                 .iter()
                 .take(num_transforms as usize)
-                .map(|track| track.transform_desc().map_or(INVALID_TRACK_INDEX, |desc| desc.parent_index))
+                .map(|track| {
+                    track
+                        .transform_desc()
+                        .map_or(INVALID_TRACK_INDEX, |desc| desc.parent_index)
+                })
                 .collect();
             let order = sort_transforms_parent_first(&parent_indices);
             for pose in result.base_poses.chunks_mut(num_transforms.max(1) as usize) {
@@ -572,7 +662,8 @@ impl<'a> SpaceContext<'a> {
         result.base_sample_indices = (0..clip_num_samples)
             .map(|clip_sample_index| {
                 let sample_time = (clip_sample_index as f32 / clip_sample_rate).min(clip_duration);
-                let base_sample_time = base_sample_time(sample_time, clip_duration, num_base_samples, base_duration);
+                let base_sample_time =
+                    base_sample_time(sample_time, clip_duration, num_base_samples, base_duration);
                 uniform_sample_key(num_base_samples, base_clip.sample_rate, base_sample_time)
             })
             .collect();
@@ -594,22 +685,39 @@ impl<'a> SpaceContext<'a> {
     }
 
     /// `apply_base`
-    pub fn apply_base(&self, clip_sample_index: u32, transform_index: u32, transform: &Vqvf) -> Vqvf {
+    pub fn apply_base(
+        &self,
+        clip_sample_index: u32,
+        transform_index: u32,
+        transform: &Vqvf,
+    ) -> Vqvf {
         let base_transform = &self.base_pose(clip_sample_index)[transform_index as usize];
         self.combine_with_base(transform_index, base_transform, transform)
     }
 
     /// `combine_with_base`
-    pub fn combine_with_base(&self, transform_index: u32, base_transform: &Vqvf, transform: &Vqvf) -> Vqvf {
+    pub fn combine_with_base(
+        &self,
+        transform_index: u32,
+        base_transform: &Vqvf,
+        transform: &Vqvf,
+    ) -> Vqvf {
         match self.base_adapter {
-            Some(adapter) if self.base_format == AdditiveClipFormat::Custom => adapter.apply_base(transform_index, base_transform, transform),
+            Some(adapter) if self.base_format == AdditiveClipFormat::Custom => {
+                adapter.apply_base(transform_index, base_transform, transform)
+            }
             _ => apply_additive_to_base(self.base_format, base_transform, transform),
         }
     }
 }
 
 /// `get_base_sample_time`
-fn base_sample_time(clip_sample_time: f32, clip_duration: f32, num_base_samples: u32, base_duration: f32) -> f32 {
+fn base_sample_time(
+    clip_sample_time: f32,
+    clip_duration: f32,
+    num_base_samples: u32,
+    base_duration: f32,
+) -> f32 {
     if num_base_samples <= 1 || clip_duration <= 0.0 {
         return 0.0;
     }
@@ -626,7 +734,11 @@ pub(crate) fn uniform_sample_key(num_samples: u32, sample_rate: f32, sample_time
         SampleRoundingPolicy::Nearest,
         SampleLoopingPolicy::Clamp,
     );
-    if samples.interpolation_alpha == 0.0 { samples.sample_index0 } else { samples.sample_index1 }
+    if samples.interpolation_alpha == 0.0 {
+        samples.sample_index0
+    } else {
+        samples.sample_index1
+    }
 }
 
 /// `sort_transforms_parent_first` of `transform_space_context.h`.
@@ -641,7 +753,10 @@ fn sort_transforms_parent_first(parent_indices: &[u32]) -> Vec<u32> {
                 continue;
             }
             let parent_index = parent_indices[transform_index];
-            if parent_index == INVALID_TRACK_INDEX || parent_index as usize >= num_transforms || is_sorted[parent_index as usize] {
+            if parent_index == INVALID_TRACK_INDEX
+                || parent_index as usize >= num_transforms
+                || is_sorted[parent_index as usize]
+            {
                 order.push(transform_index as u32);
                 is_sorted[transform_index] = true;
             }
@@ -661,12 +776,19 @@ fn sort_transforms_parent_first(parent_indices: &[u32]) -> Vec<u32> {
 pub(crate) fn mul_in_space(space: TransformSpace, transform: &Vqvf, parent_object: &Vqvf) -> Vqvf {
     if space == TransformSpace::MeshRotation {
         let mut local = *transform;
-        local.rotation = quat_mul(transform.rotation, parent_object.rotation.conjugate()).normalize();
+        local.rotation =
+            quat_mul(transform.rotation, parent_object.rotation.conjugate()).normalize();
         let product = super::rtm::vqv_mul(&local, parent_object);
-        return Vqvf { rotation: transform.rotation, ..product };
+        return Vqvf {
+            rotation: transform.rotation,
+            ..product
+        };
     }
     let product = super::rtm::vqv_mul(transform, parent_object);
-    Vqvf { rotation: product.rotation.normalize(), ..product }
+    Vqvf {
+        rotation: product.rotation.normalize(),
+        ..product
+    }
 }
 
 /// `local_to_space`: converts a local pose in place.
@@ -683,7 +805,10 @@ fn local_to_space(space: TransformSpace, pose: &mut [Vqvf], parent_indices: &[u3
         match space {
             TransformSpace::Mesh => {
                 let product = super::rtm::vqv_mul(transform, &parent);
-                *transform = Vqvf { rotation: product.rotation.normalize(), ..product };
+                *transform = Vqvf {
+                    rotation: product.rotation.normalize(),
+                    ..product
+                };
             }
             TransformSpace::MeshRotation => {
                 transform.rotation = quat_mul(transform.rotation, parent.rotation).normalize();
@@ -697,7 +822,10 @@ fn local_to_space(space: TransformSpace, pose: &mut [Vqvf], parent_indices: &[u3
 const MIN_SCALE_FLOOR_THRESHOLD: f32 = 1.0e-4;
 
 /// `compute_clip_shell_distances` with the clip context adapter.
-pub(crate) fn compute_clip_shell_distances(raw_clip: &ClipContext, space_context: &SpaceContext) -> Vec<RigidShellMetadata> {
+pub(crate) fn compute_clip_shell_distances(
+    raw_clip: &ClipContext,
+    space_context: &SpaceContext,
+) -> Vec<RigidShellMetadata> {
     let num_transforms = raw_clip.num_bones as usize;
     let num_samples = raw_clip.num_samples;
     if num_transforms == 0 || num_samples == 0 {
@@ -723,26 +851,42 @@ pub(crate) fn compute_clip_shell_distances(raw_clip: &ClipContext, space_context
 
     for sample_index in 0..num_samples {
         for transform_index in 0..num_transforms {
-            let mut local_transform = raw_clip.transform_sample(transform_index as u32, sample_index);
+            let mut local_transform =
+                raw_clip.transform_sample(transform_index as u32, sample_index);
             if has_additive_base {
-                local_transform = space_context.apply_base(sample_index, transform_index as u32, &local_transform);
+                local_transform = space_context.apply_base(
+                    sample_index,
+                    transform_index as u32,
+                    &local_transform,
+                );
             }
             let abs_scale = local_transform.scale.abs();
             let translation_length = vector_length3(local_transform.translation);
-            max_translation_lengths[transform_index] = scalar_max(translation_length, max_translation_lengths[transform_index]);
-            min_abs_scales[transform_index] = vector_min(abs_scale, min_abs_scales[transform_index]);
-            max_abs_scales[transform_index] = vector_max(abs_scale, max_abs_scales[transform_index]);
+            max_translation_lengths[transform_index] =
+                scalar_max(translation_length, max_translation_lengths[transform_index]);
+            min_abs_scales[transform_index] =
+                vector_min(abs_scale, min_abs_scales[transform_index]);
+            max_abs_scales[transform_index] =
+                vector_max(abs_scale, max_abs_scales[transform_index]);
         }
     }
 
     for transform_index in 0..num_transforms {
         let min_abs = min_abs_scales[transform_index].to_array();
         let max_abs = max_abs_scales[transform_index].to_array();
-        let floor = |max: f32| if max <= MIN_SCALE_FLOOR_THRESHOLD { 1.0 } else { scalar_min(max * 0.5, 1.0) };
+        let floor = |max: f32| {
+            if max <= MIN_SCALE_FLOOR_THRESHOLD {
+                1.0
+            } else {
+                scalar_min(max * 0.5, 1.0)
+            }
+        };
         let scale_floor = [floor(max_abs[0]), floor(max_abs[1]), floor(max_abs[2])];
         let shell = &mut shell_metadata[transform_index];
         shell.scale_floor = scale_floor;
-        shell.needs_scale_clamp = min_abs[0] < scale_floor[0] || min_abs[1] < scale_floor[1] || min_abs[2] < scale_floor[2];
+        shell.needs_scale_clamp = min_abs[0] < scale_floor[0]
+            || min_abs[1] < scale_floor[1]
+            || min_abs[2] < scale_floor[2];
     }
 
     for transform_index in topology.leaves_first() {
@@ -757,11 +901,16 @@ pub(crate) fn compute_clip_shell_distances(raw_clip: &ClipContext, space_context
         let effective_max_x = scalar_max(max_abs[0], transform_shell.scale_floor[0]);
         let effective_max_y = scalar_max(max_abs[1], transform_shell.scale_floor[1]);
         let effective_max_z = scalar_max(max_abs[2], transform_shell.scale_floor[2]);
-        let max_scale = scalar_max(scalar_max(effective_max_x, effective_max_y), effective_max_z);
-        let shell_distance = max_translation_lengths[transform_index] + (max_scale * transform_shell.local_shell_distance);
+        let max_scale = scalar_max(
+            scalar_max(effective_max_x, effective_max_y),
+            effective_max_z,
+        );
+        let shell_distance = max_translation_lengths[transform_index]
+            + (max_scale * transform_shell.local_shell_distance);
         let min_precision = scalar_min(transform_shell.precision, parent_shell.precision);
         let scaled_shell_distance = shell_distance * (min_precision / transform_shell.precision);
-        let scaled_parent_shell_distance = parent_shell.local_shell_distance * (min_precision / parent_shell.precision);
+        let scaled_parent_shell_distance =
+            parent_shell.local_shell_distance * (min_precision / parent_shell.precision);
         if scaled_shell_distance > scaled_parent_shell_distance {
             parent_shell.local_shell_distance = scaled_shell_distance;
             parent_shell.dominant_transform_index = transform_shell.dominant_transform_index;

@@ -623,6 +623,8 @@ namespace
 	{
 		acl::ansi_allocator allocator;
 		acl::compression_settings settings = std::strcmp(mode, "raw") == 0 ? acl::get_raw_compression_settings() : acl::get_default_compression_settings();
+		if (std::strcmp(mode, "nostrip") == 0)
+			settings.keyframe_stripping.strip_trivial = false;
 		if (std::strcmp(mode, "metadata") == 0)
 		{
 			settings.metadata.include_track_list_name = true;

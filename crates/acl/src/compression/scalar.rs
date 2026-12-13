@@ -110,7 +110,7 @@ fn max4(a: V4, b: V4) -> V4 {
 }
 
 /// `vector_round_symmetric` (SSE4 path): rounds half away from zero.
-fn round_symmetric(value: f32) -> f32 {
+pub(crate) fn round_symmetric(value: f32) -> f32 {
     let sign = value.to_bits() & 0x8000_0000;
     let integer_part = value.trunc();
     let abs_fraction = (value - integer_part).abs();

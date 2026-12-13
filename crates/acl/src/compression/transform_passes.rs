@@ -3,16 +3,19 @@
 //! `normalize.transform.h` and `segment.transform.h`.
 
 use super::clip_context::{
-    ClipContext, INVALID_BIT_RATE, SegmentContext, SpaceContext, StreamFormat, TrackStream, TrackStreamRange,
-    TransformRange, TransformStreams, clamp_scale_to_floor, transform_track_desc,
+    ClipContext, INVALID_BIT_RATE, SegmentContext, SpaceContext, StreamFormat, TrackStream,
+    TrackStreamRange, TransformRange, TransformStreams, clamp_scale_to_floor, transform_track_desc,
 };
 use super::metric::{ErrorMetric, Xform};
 use super::rtm::{vector_max, vector_min};
 use super::settings::CompressionSettings;
 use super::track_array::TrackArray;
-use crate::core::types::{INVALID_TRACK_INDEX, RotationFormat, RotationVariant, SampleLoopingPolicy, VectorFormat};
+use crate::core::types::{
+    INVALID_TRACK_INDEX, RotationFormat, RotationVariant, SampleLoopingPolicy, VectorFormat,
+};
 use crate::math::quatf::{
-    decode_dropped_component_from_floats, encode_dropped_component_in_floats, quat_drop_component, quat_get_largest_component,
+    decode_dropped_component_from_floats, encode_dropped_component_in_floats, quat_drop_component,
+    quat_get_largest_component,
 };
 use crate::math::transform::Vqvf;
 use crate::math::{Quatf, Vector4f};
@@ -26,7 +29,10 @@ pub(crate) struct SegmentingSettings {
 
 impl Default for SegmentingSettings {
     fn default() -> Self {
-        Self { ideal_num_samples: 16, max_num_samples: 31 }
+        Self {
+            ideal_num_samples: 16,
+            max_num_samples: 31,
+        }
     }
 }
 
@@ -73,7 +79,11 @@ fn vector_all_equal3(lhs: Vector4f, rhs: Vector4f) -> bool {
 // optimize_looping.transform.h
 
 /// `is_clip_looping` with the clip context adapter.
-fn is_clip_looping(raw_clip: &ClipContext, space_context: &SpaceContext, error_metric: &ErrorMetric) -> bool {
+fn is_clip_looping(
+    raw_clip: &ClipContext,
+    space_context: &SpaceContext,
+    error_metric: &ErrorMetric,
+) -> bool {
     let num_samples = raw_clip.num_samples;
     let num_transforms = raw_clip.num_bones as usize;
     if num_samples <= 1 || num_transforms == 0 {
@@ -83,13 +93,31 @@ fn is_clip_looping(raw_clip: &ClipContext, space_context: &SpaceContext, error_m
     let first_sample_index = 0;
     let last_sample_index = num_samples - 1;
     let dirty: Vec<u32> = (0..num_transforms as u32).collect();
-    let parents: Vec<u32> = raw_clip.metadata.iter().map(|meta| meta.parent_index).collect();
-    let mut first: Vec<Vqvf> = (0..num_transforms as u32).map(|i| raw_clip.transform_sample(i, first_sample_index)).collect();
-    let mut last: Vec<Vqvf> = (0..num_transforms as u32).map(|i| raw_clip.transform_sample(i, last_sample_index)).collect();
+    let parents: Vec<u32> = raw_clip
+        .metadata
+        .iter()
+        .map(|meta| meta.parent_index)
+        .collect();
+    let mut first: Vec<Vqvf> = (0..num_transforms as u32)
+        .map(|i| raw_clip.transform_sample(i, first_sample_index))
+        .collect();
+    let mut last: Vec<Vqvf> = (0..num_transforms as u32)
+        .map(|i| raw_clip.transform_sample(i, last_sample_index))
+        .collect();
     if space_context.has_base() {
-        error_metric.apply_additive_to_base(has_scale, &dirty, space_context.base_pose_at_base_sample(0), &mut first);
+        error_metric.apply_additive_to_base(
+            has_scale,
+            &dirty,
+            space_context.base_pose_at_base_sample(0),
+            &mut first,
+        );
         let last_base = space_context.num_base_samples() - 1;
-        error_metric.apply_additive_to_base(has_scale, &dirty, space_context.base_pose_at_base_sample(last_base), &mut last);
+        error_metric.apply_additive_to_base(
+            has_scale,
+            &dirty,
+            space_context.base_pose_at_base_sample(last_base),
+            &mut last,
+        );
     }
 
     let mut local = vec![Xform::default(); num_transforms];
@@ -103,7 +131,12 @@ fn is_clip_looping(raw_clip: &ClipContext, space_context: &SpaceContext, error_m
         (0..num_transforms).all(|i| {
             let meta = &raw_clip.metadata[i];
             let precision_sq = meta.precision * meta.precision;
-            let error_sq = error_metric.error_squared(has_scale, meta.shell_distance, &object_first[i], &object_last[i]);
+            let error_sq = error_metric.error_squared(
+                has_scale,
+                meta.shell_distance,
+                &object_first[i],
+                &object_last[i],
+            );
             error_sq <= precision_sq || error_sq.is_nan()
         })
     };
@@ -123,7 +156,9 @@ fn is_clip_looping(raw_clip: &ClipContext, space_context: &SpaceContext, error_m
             let signed_floor = signed_scale_floor(first_scale, floor);
             let clamped_first = clamp_scale_to_signed_floor(first_scale, floor, signed_floor);
             let clamped_last = clamp_scale_to_signed_floor(last_scale, floor, signed_floor);
-            if !vector_all_equal3(clamped_first, first_scale) || !vector_all_equal3(clamped_last, last_scale) {
+            if !vector_all_equal3(clamped_first, first_scale)
+                || !vector_all_equal3(clamped_last, last_scale)
+            {
                 first[transform_index].scale = clamped_first;
                 last[transform_index].scale = clamped_last;
                 any_clamped = true;
@@ -137,7 +172,7 @@ fn is_clip_looping(raw_clip: &ClipContext, space_context: &SpaceContext, error_m
 }
 
 /// `get_signed_scale_floor`
-fn signed_scale_floor(raw_scale: Vector4f, scale_floor: Vector4f) -> Vector4f {
+pub(crate) fn signed_scale_floor(raw_scale: Vector4f, scale_floor: Vector4f) -> Vector4f {
     let (s, f) = (raw_scale.to_array(), scale_floor.to_array());
     Vector4f::new(
         if s[0] < 0.0 { -f[0] } else { f[0] },
@@ -148,8 +183,16 @@ fn signed_scale_floor(raw_scale: Vector4f, scale_floor: Vector4f) -> Vector4f {
 }
 
 /// `clamp_scale_to_floor(scale, scale_floor, signed_scale_floor)`
-fn clamp_scale_to_signed_floor(scale: Vector4f, scale_floor: Vector4f, signed_floor: Vector4f) -> Vector4f {
-    let (s, f, sf) = (scale.to_array(), scale_floor.to_array(), signed_floor.to_array());
+pub(crate) fn clamp_scale_to_signed_floor(
+    scale: Vector4f,
+    scale_floor: Vector4f,
+    signed_floor: Vector4f,
+) -> Vector4f {
+    let (s, f, sf) = (
+        scale.to_array(),
+        scale_floor.to_array(),
+        signed_floor.to_array(),
+    );
     let lane = |i: usize| if s[i].abs() < f[i] { sf[i] } else { s[i] };
     Vector4f::new(lane(0), lane(1), lane(2), lane(3))
 }
@@ -198,10 +241,20 @@ pub(crate) fn convert_rotation_streams(context: &mut ClipContext, rotation_forma
         for bone_stream in &mut segment.bone_streams {
             let num_samples = bone_stream.rotations.num_samples;
             let sample_rate = bone_stream.rotations.sample_rate;
-            let mut converted = TrackStream::new(num_samples, 16, sample_rate, StreamFormat::Rotation(high_precision_format), INVALID_BIT_RATE);
+            let mut converted = TrackStream::new(
+                num_samples,
+                16,
+                sample_rate,
+                StreamFormat::Rotation(high_precision_format),
+                INVALID_BIT_RATE,
+            );
             for sample_index in 0..num_samples {
-                let mut rotation = Quatf::from_vector(bone_stream.rotations.raw_vector(sample_index));
-                if matches!(high_precision_format, RotationFormat::QuatfDropWFull | RotationFormat::QuatfDropLargestFull) {
+                let mut rotation =
+                    Quatf::from_vector(bone_stream.rotations.raw_vector(sample_index));
+                if matches!(
+                    high_precision_format,
+                    RotationFormat::QuatfDropWFull | RotationFormat::QuatfDropLargestFull
+                ) {
                     rotation = quat_ensure_positive_w(rotation);
                 }
                 converted.set_raw_vector(sample_index, rotation.to_vector());
@@ -260,7 +313,11 @@ fn extract_bone_ranges(segment: &SegmentContext, has_scale: bool) -> Vec<Transfo
         .map(|bone_stream| TransformRange {
             rotation: calculate_rotation_track_range(&bone_stream.rotations),
             translation: calculate_track_range(&bone_stream.translations, false),
-            scale: if has_scale { calculate_track_range(&bone_stream.scales, false) } else { TrackStreamRange::default() },
+            scale: if has_scale {
+                calculate_track_range(&bone_stream.scales, false)
+            } else {
+                TrackStreamRange::default()
+            },
         })
         .collect()
 }
@@ -299,7 +356,12 @@ pub(crate) fn extract_segment_bone_ranges(context: &mut ClipContext) {
         let padded_range_min0 = quantized_min0.mul(inv_max_range_value);
         let padded_range_min1 = quantized_min1.mul(inv_max_range_value);
         let (p0, rm) = (padded_range_min0.to_array(), range_min.to_array());
-        let is_min0_lower = [p0[0] <= rm[0], p0[1] <= rm[1], p0[2] <= rm[2], p0[3] <= rm[3]];
+        let is_min0_lower = [
+            p0[0] <= rm[0],
+            p0[1] <= rm[1],
+            p0[2] <= rm[2],
+            p0[3] <= rm[3],
+        ];
         let padded_range_min = select(is_min0_lower, padded_range_min0, padded_range_min1);
 
         let range_extent = range.max.sub(padded_range_min);
@@ -309,14 +371,26 @@ pub(crate) fn extract_segment_bone_ranges(context: &mut ClipContext) {
         let padded_range_extent0 = quantized_extent0.mul(inv_max_range_value);
         let padded_range_extent1 = quantized_extent1.mul(inv_max_range_value);
         let (e0, re) = (padded_range_extent0.to_array(), range_extent.to_array());
-        let is_extent0_higher = [e0[0] >= re[0], e0[1] >= re[1], e0[2] >= re[2], e0[3] >= re[3]];
-        let padded_range_extent = select(is_extent0_higher, padded_range_extent0, padded_range_extent1);
+        let is_extent0_higher = [
+            e0[0] >= re[0],
+            e0[1] >= re[1],
+            e0[2] >= re[2],
+            e0[3] >= re[3],
+        ];
+        let padded_range_extent = select(
+            is_extent0_higher,
+            padded_range_extent0,
+            padded_range_extent1,
+        );
         TrackStreamRange::from_min_extent(padded_range_min, padded_range_extent)
     };
 
     let has_scale = context.has_scale;
-    let (rotations_normalized, translations_normalized, scales_normalized) =
-        (context.are_rotations_normalized, context.are_translations_normalized, context.are_scales_normalized);
+    let (rotations_normalized, translations_normalized, scales_normalized) = (
+        context.are_rotations_normalized,
+        context.are_translations_normalized,
+        context.are_scales_normalized,
+    );
     for segment in &mut context.segments {
         let mut ranges = extract_bone_ranges(segment, has_scale);
         for (bone_stream, bone_range) in segment.bone_streams.iter().zip(ranges.iter_mut()) {
@@ -348,11 +422,19 @@ fn normalize_stream(stream: &mut TrackStream, range: &TrackStreamRange) {
                 if normalized < 1.0 { normalized } else { 1.0 }
             }
         };
-        stream.set_raw_vector(sample_index, Vector4f::new(lane(0), lane(1), lane(2), lane(3)));
+        stream.set_raw_vector(
+            sample_index,
+            Vector4f::new(lane(0), lane(1), lane(2), lane(3)),
+        );
     }
 }
 
-fn normalize_streams(bone_streams: &mut [TransformStreams], ranges: &[TransformRange], range_reduction: RangeReduction, has_scale: bool) {
+fn normalize_streams(
+    bone_streams: &mut [TransformStreams],
+    ranges: &[TransformRange],
+    range_reduction: RangeReduction,
+    has_scale: bool,
+) {
     for (bone_stream, range) in bone_streams.iter_mut().zip(ranges) {
         if range_reduction.rotations && !bone_stream.is_rotation_constant {
             normalize_stream(&mut bone_stream.rotations, &range.rotation);
@@ -376,7 +458,12 @@ fn normalize_streams(bone_streams: &mut [TransformStreams], ranges: &[TransformR
 pub(crate) fn normalize_clip_streams(context: &mut ClipContext, range_reduction: RangeReduction) {
     let has_scale = context.has_scale;
     let ranges = std::mem::take(&mut context.ranges);
-    normalize_streams(&mut context.segments[0].bone_streams, &ranges, range_reduction, has_scale);
+    normalize_streams(
+        &mut context.segments[0].bone_streams,
+        &ranges,
+        range_reduction,
+        has_scale,
+    );
     context.ranges = ranges;
     context.are_rotations_normalized |= range_reduction.rotations;
     context.are_translations_normalized |= range_reduction.translations;
@@ -384,12 +471,20 @@ pub(crate) fn normalize_clip_streams(context: &mut ClipContext, range_reduction:
 }
 
 /// `normalize_segment_streams`
-pub(crate) fn normalize_segment_streams(context: &mut ClipContext, range_reduction: RangeReduction) {
+pub(crate) fn normalize_segment_streams(
+    context: &mut ClipContext,
+    range_reduction: RangeReduction,
+) {
     let has_scale = context.has_scale;
     let has_uniform_scale = context.has_uniform_scale;
     for segment in &mut context.segments {
         let ranges = std::mem::take(&mut segment.ranges);
-        normalize_streams(&mut segment.bone_streams, &ranges, range_reduction, has_scale);
+        normalize_streams(
+            &mut segment.bone_streams,
+            &ranges,
+            range_reduction,
+            has_scale,
+        );
         segment.ranges = ranges;
         segment.are_rotations_normalized |= range_reduction.rotations;
         segment.are_translations_normalized |= range_reduction.translations;
@@ -409,12 +504,15 @@ pub(crate) fn normalize_segment_streams(context: &mut ClipContext, range_reducti
                 range_data_size += SEGMENT_RANGE_REDUCTION_NUM_BYTES_PER_COMPONENT * 6;
             }
             if range_reduction.scales && !bone_stream.is_scale_constant {
-                range_data_size += SEGMENT_RANGE_REDUCTION_NUM_BYTES_PER_COMPONENT * if has_uniform_scale { 2 } else { 6 };
+                range_data_size += SEGMENT_RANGE_REDUCTION_NUM_BYTES_PER_COMPONENT
+                    * if has_uniform_scale { 2 } else { 6 };
             }
         }
         let partial_group_size_rotation = range_data_rotation_num % 4;
         if partial_group_size_rotation != 0 {
-            range_data_size += (4 - partial_group_size_rotation) * SEGMENT_RANGE_REDUCTION_NUM_BYTES_PER_COMPONENT * 6;
+            range_data_size += (4 - partial_group_size_rotation)
+                * SEGMENT_RANGE_REDUCTION_NUM_BYTES_PER_COMPONENT
+                * 6;
         }
         segment.range_data_size = range_data_size;
     }
@@ -429,25 +527,51 @@ pub(crate) fn range_reduction_rotation_size(rotation_format: RotationFormat) -> 
 }
 
 /// `get_clip_range_data_size`
-pub(crate) fn clip_range_data_size(clip: &ClipContext, range_reduction: RangeReduction, rotation_format: RotationFormat) -> u32 {
-    let rotation_size = if range_reduction.rotations { range_reduction_rotation_size(rotation_format) } else { 0 };
-    let translation_size = if range_reduction.translations { 4 * 6 } else { 0 };
+pub(crate) fn clip_range_data_size(
+    clip: &ClipContext,
+    range_reduction: RangeReduction,
+    rotation_format: RotationFormat,
+) -> u32 {
+    let rotation_size = if range_reduction.rotations {
+        range_reduction_rotation_size(rotation_format)
+    } else {
+        0
+    };
+    let translation_size = if range_reduction.translations {
+        4 * 6
+    } else {
+        0
+    };
     let scale_range_size = if clip.has_uniform_scale { 4 * 2 } else { 4 * 6 };
-    let scale_size = if range_reduction.scales { scale_range_size } else { 0 };
+    let scale_size = if range_reduction.scales {
+        scale_range_size
+    } else {
+        0
+    };
     clip.segments[0]
         .bone_streams
         .iter()
         .map(|bone_stream| {
-            (if bone_stream.is_rotation_constant { 0 } else { rotation_size })
-                + (if bone_stream.is_translation_constant { 0 } else { translation_size })
-                + (if bone_stream.is_scale_constant { 0 } else { scale_size })
+            (if bone_stream.is_rotation_constant {
+                0
+            } else {
+                rotation_size
+            }) + (if bone_stream.is_translation_constant {
+                0
+            } else {
+                translation_size
+            }) + (if bone_stream.is_scale_constant {
+                0
+            } else {
+                scale_size
+            })
         })
         .sum()
 }
 
 // compact.transform.h
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SubTrack {
     Rotation,
     Translation,
@@ -470,13 +594,22 @@ struct ConstantTestContext<'a> {
 }
 
 impl<'a> ConstantTestContext<'a> {
-    fn new(clip: &ClipContext, space_context: &'a SpaceContext<'a>, error_metric: &'a ErrorMetric<'a>) -> Self {
+    fn new(
+        clip: &ClipContext,
+        space_context: &'a SpaceContext<'a>,
+        error_metric: &'a ErrorMetric<'a>,
+    ) -> Self {
         let num_transforms = clip.num_bones as usize;
         Self {
             space_context,
             error_metric,
             prepared_transform_index: INVALID_TRACK_INDEX,
-            parent_indices: clip.topology.transforms.iter().map(|t| t.parent_index).collect(),
+            parent_indices: clip
+                .topology
+                .transforms
+                .iter()
+                .map(|t| t.parent_index)
+                .collect(),
             chain_indices: Vec::with_capacity(num_transforms),
             local_pose: vec![Vqvf::identity(); num_transforms],
             local_pose_converted: vec![Xform::default(); num_transforms],
@@ -485,7 +618,13 @@ impl<'a> ConstantTestContext<'a> {
         }
     }
 
-    fn are_samples_constant(&mut self, clip: &ClipContext, reference: Vector4f, transform_index: u32, sub_track: SubTrack) -> bool {
+    fn are_samples_constant(
+        &mut self,
+        clip: &ClipContext,
+        reference: Vector4f,
+        transform_index: u32,
+        sub_track: SubTrack,
+    ) -> bool {
         self.prepare(clip, transform_index);
         let shell = clip.clip_shell_metadata[transform_index as usize];
         let parent_index = self.parent_indices[transform_index as usize];
@@ -495,7 +634,8 @@ impl<'a> ConstantTestContext<'a> {
         let ti = transform_index as usize;
         for sample_index in 0..clip.num_samples {
             if parent_index != INVALID_TRACK_INDEX {
-                self.object_pose[parent_index as usize] = self.parent_object_transforms[sample_index as usize];
+                self.object_pose[parent_index as usize] =
+                    self.parent_object_transforms[sample_index as usize];
             }
             let raw_transform = clip.transform_sample(transform_index, sample_index);
             self.local_pose[ti] = raw_transform;
@@ -510,7 +650,12 @@ impl<'a> ConstantTestContext<'a> {
             }
             self.local_pose[ti] = lossy_transform;
             self.update_object_pose(clip, &dirty, sample_index, clamp_self_scale);
-            let error_sq = self.error_metric.error_squared(true, shell.local_shell_distance, &raw_object_transform, &self.object_pose[ti]);
+            let error_sq = self.error_metric.error_squared(
+                true,
+                shell.local_shell_distance,
+                &raw_object_transform,
+                &self.object_pose[ti],
+            );
             if error_sq > precision_sq {
                 return false;
             }
@@ -537,17 +682,30 @@ impl<'a> ConstantTestContext<'a> {
         chain.reverse();
         for sample_index in 0..clip.num_samples {
             for &chain_transform_index in &chain {
-                self.local_pose[chain_transform_index as usize] = clip.transform_sample(chain_transform_index, sample_index);
+                self.local_pose[chain_transform_index as usize] =
+                    clip.transform_sample(chain_transform_index, sample_index);
             }
             self.update_object_pose(clip, &chain, sample_index, true);
-            self.parent_object_transforms[sample_index as usize] = self.object_pose[parent_index as usize];
+            self.parent_object_transforms[sample_index as usize] =
+                self.object_pose[parent_index as usize];
         }
         self.chain_indices = chain;
     }
 
-    fn update_object_pose(&mut self, clip: &ClipContext, dirty: &[u32], sample_index: u32, clamp_scales: bool) {
+    fn update_object_pose(
+        &mut self,
+        clip: &ClipContext,
+        dirty: &[u32],
+        sample_index: u32,
+        clamp_scales: bool,
+    ) {
         if self.space_context.has_base() {
-            self.error_metric.apply_additive_to_base(true, dirty, self.space_context.base_pose(sample_index), &mut self.local_pose);
+            self.error_metric.apply_additive_to_base(
+                true,
+                dirty,
+                self.space_context.base_pose(sample_index),
+                &mut self.local_pose,
+            );
         }
         if clamp_scales {
             for &dirty_index in dirty {
@@ -558,15 +716,31 @@ impl<'a> ConstantTestContext<'a> {
                 }
             }
         }
-        self.error_metric.convert_transforms(true, dirty, &self.local_pose, &mut self.local_pose_converted);
-        self.error_metric
-            .local_to_object_space(true, dirty, &self.parent_indices, &self.local_pose_converted, &mut self.object_pose);
+        self.error_metric.convert_transforms(
+            true,
+            dirty,
+            &self.local_pose,
+            &mut self.local_pose_converted,
+        );
+        self.error_metric.local_to_object_space(
+            true,
+            dirty,
+            &self.parent_indices,
+            &self.local_pose_converted,
+            &mut self.object_pose,
+        );
     }
 }
 
 /// Replaces a stream with a constant stream of one sample.
 fn make_constant(stream: &mut TrackStream, value: Vector4f) {
-    let mut constant = TrackStream::new(1, stream.sample_size, stream.sample_rate, stream.format, INVALID_BIT_RATE);
+    let mut constant = TrackStream::new(
+        1,
+        stream.sample_size,
+        stream.sample_rate,
+        stream.format,
+        INVALID_BIT_RATE,
+    );
     constant.set_raw_vector(0, value);
     *stream = constant;
 }
@@ -595,20 +769,39 @@ pub(crate) fn compact_constant_streams(
         } else if settings.rotation_format == RotationFormat::QuatfFull {
             context.ranges[ti].rotation.is_constant(0.0)
         } else {
-            let reference = context.segments[0].bone_streams[ti].rotations.rotation(0).to_vector();
-            test_context.are_samples_constant(context, reference, transform_index, SubTrack::Rotation)
+            let reference = context.segments[0].bone_streams[ti]
+                .rotations
+                .rotation(0)
+                .to_vector();
+            test_context.are_samples_constant(
+                context,
+                reference,
+                transform_index,
+                SubTrack::Rotation,
+            )
         };
         if is_constant {
             let default_rotation = desc.default_value.rotation.to_vector();
-            let mut rotation =
-                if num_samples != 0 { context.segments[0].bone_streams[ti].rotations.raw_vector(0) } else { default_rotation };
+            let mut rotation = if num_samples != 0 {
+                context.segments[0].bone_streams[ti].rotations.raw_vector(0)
+            } else {
+                default_rotation
+            };
             // are_rotations_default
             let is_default = if num_samples == 0 {
                 true
             } else if settings.rotation_format == RotationFormat::QuatfFull {
-                vector_all_equal(context.segments[0].bone_streams[ti].rotations.raw_vector(0), default_rotation)
+                vector_all_equal(
+                    context.segments[0].bone_streams[ti].rotations.raw_vector(0),
+                    default_rotation,
+                )
             } else {
-                test_context.are_samples_constant(context, default_rotation, transform_index, SubTrack::Rotation)
+                test_context.are_samples_constant(
+                    context,
+                    default_rotation,
+                    transform_index,
+                    SubTrack::Rotation,
+                )
             };
             if is_default {
                 rotation = default_rotation;
@@ -617,7 +810,8 @@ pub(crate) fn compact_constant_streams(
             bone_stream.is_rotation_constant = true;
             bone_stream.is_rotation_default = is_default;
             make_constant(&mut bone_stream.rotations, rotation);
-            context.ranges[ti].rotation = TrackStreamRange::from_min_extent(rotation, Vector4f::zero());
+            context.ranges[ti].rotation =
+                TrackStreamRange::from_min_extent(rotation, Vector4f::zero());
         }
 
         // are_translations_constant
@@ -626,19 +820,41 @@ pub(crate) fn compact_constant_streams(
         } else if settings.translation_format == VectorFormat::Vector3fFull {
             context.ranges[ti].translation.is_constant(0.0)
         } else {
-            let reference = context.segments[0].bone_streams[ti].translations.raw_vector(0);
-            test_context.are_samples_constant(context, reference, transform_index, SubTrack::Translation)
+            let reference = context.segments[0].bone_streams[ti]
+                .translations
+                .raw_vector(0);
+            test_context.are_samples_constant(
+                context,
+                reference,
+                transform_index,
+                SubTrack::Translation,
+            )
         };
         if is_constant {
             let default_translation = desc.default_value.translation;
-            let mut translation =
-                if num_samples != 0 { context.segments[0].bone_streams[ti].translations.raw_vector(0) } else { default_translation };
+            let mut translation = if num_samples != 0 {
+                context.segments[0].bone_streams[ti]
+                    .translations
+                    .raw_vector(0)
+            } else {
+                default_translation
+            };
             let is_default = if num_samples == 0 {
                 true
             } else if settings.translation_format == VectorFormat::Vector3fFull {
-                vector_all_equal(context.segments[0].bone_streams[ti].translations.raw_vector(0), default_translation)
+                vector_all_equal(
+                    context.segments[0].bone_streams[ti]
+                        .translations
+                        .raw_vector(0),
+                    default_translation,
+                )
             } else {
-                test_context.are_samples_constant(context, default_translation, transform_index, SubTrack::Translation)
+                test_context.are_samples_constant(
+                    context,
+                    default_translation,
+                    transform_index,
+                    SubTrack::Translation,
+                )
             };
             if is_default {
                 translation = default_translation;
@@ -647,7 +863,8 @@ pub(crate) fn compact_constant_streams(
             bone_stream.is_translation_constant = true;
             bone_stream.is_translation_default = is_default;
             make_constant(&mut bone_stream.translations, translation);
-            context.ranges[ti].translation = TrackStreamRange::from_min_extent(vector_set_w(translation, 0.0), Vector4f::zero());
+            context.ranges[ti].translation =
+                TrackStreamRange::from_min_extent(vector_set_w(translation, 0.0), Vector4f::zero());
         }
 
         // are_scales_constant
@@ -662,14 +879,25 @@ pub(crate) fn compact_constant_streams(
         };
         if is_constant {
             let default_scale = desc.default_value.scale;
-            let mut scale =
-                if has_scale && num_samples != 0 { context.segments[0].bone_streams[ti].scales.raw_vector(0) } else { default_scale };
+            let mut scale = if has_scale && num_samples != 0 {
+                context.segments[0].bone_streams[ti].scales.raw_vector(0)
+            } else {
+                default_scale
+            };
             let is_default = if num_samples == 0 || !has_scale {
                 true
             } else if settings.scale_format == VectorFormat::Vector3fFull {
-                vector_all_equal(context.segments[0].bone_streams[ti].scales.raw_vector(0), default_scale)
+                vector_all_equal(
+                    context.segments[0].bone_streams[ti].scales.raw_vector(0),
+                    default_scale,
+                )
             } else {
-                test_context.are_samples_constant(context, default_scale, transform_index, SubTrack::Scale)
+                test_context.are_samples_constant(
+                    context,
+                    default_scale,
+                    transform_index,
+                    SubTrack::Scale,
+                )
             };
             if is_default {
                 scale = default_scale;
@@ -678,7 +906,8 @@ pub(crate) fn compact_constant_streams(
             bone_stream.is_scale_constant = true;
             bone_stream.is_scale_default = is_default;
             make_constant(&mut bone_stream.scales, scale);
-            context.ranges[ti].scale = TrackStreamRange::from_min_extent(vector_set_w(scale, 0.0), Vector4f::zero());
+            context.ranges[ti].scale =
+                TrackStreamRange::from_min_extent(vector_set_w(scale, 0.0), Vector4f::zero());
             num_default_bone_scales += u32::from(is_default);
         }
     }
@@ -688,13 +917,17 @@ pub(crate) fn compact_constant_streams(
 // drop_component.transform.h and segment.transform.h
 
 /// `split_samples_per_segment`: the number of samples of each segment, `None` without segmenting.
-pub(crate) fn split_samples_per_segment(num_samples: u32, settings: &SegmentingSettings) -> Option<Vec<u32>> {
+pub(crate) fn split_samples_per_segment(
+    num_samples: u32,
+    settings: &SegmentingSettings,
+) -> Option<Vec<u32>> {
     if num_samples <= settings.max_num_samples {
         return None;
     }
     let num_estimated_segments = num_samples.div_ceil(settings.ideal_num_samples);
     let max_num_samples = num_estimated_segments * settings.ideal_num_samples;
-    let mut num_samples_per_segment = vec![settings.ideal_num_samples; num_estimated_segments as usize];
+    let mut num_samples_per_segment =
+        vec![settings.ideal_num_samples; num_estimated_segments as usize];
     let last_segment_index = (num_estimated_segments - 1) as usize;
     let mut num_segments = num_estimated_segments;
     let num_last_segment_samples = settings.ideal_num_samples - (max_num_samples - num_samples);
@@ -718,7 +951,11 @@ pub(crate) fn split_samples_per_segment(num_samples: u32, settings: &SegmentingS
 }
 
 /// `find_dropped_rotation_component`
-fn find_dropped_rotation_component(rotations: &TrackStream, first_sample_index: u32, num_samples: u32) -> u32 {
+fn find_dropped_rotation_component(
+    rotations: &TrackStream,
+    first_sample_index: u32,
+    num_samples: u32,
+) -> u32 {
     let mut smallest_values = [2.0_f32; 4];
     for sample_index in first_sample_index..first_sample_index + num_samples {
         let rotation = rotations.raw_vector(sample_index).to_array();
@@ -765,24 +1002,34 @@ pub(crate) fn select_dropped_rotation_components(
             for sample_index in 0..rotations.num_samples {
                 let rotation = Quatf::from_vector(rotations.raw_vector(sample_index));
                 let dropped_component = quat_get_largest_component(rotation);
-                let packed = encode_dropped_component_in_floats(quat_drop_component(rotation, dropped_component), dropped_component);
+                let packed = encode_dropped_component_in_floats(
+                    quat_drop_component(rotation, dropped_component),
+                    dropped_component,
+                );
                 rotations.set_raw_vector(sample_index, packed);
             }
             continue;
         }
         let mut first_sample_index = 0;
         for segment_index in 0..num_segments {
-            let num_segment_samples = num_samples_per_segment.as_ref().map_or(num_samples, |v| v[segment_index]);
-            let dropped_component = find_dropped_rotation_component(rotations, first_sample_index, num_segment_samples);
+            let num_segment_samples = num_samples_per_segment
+                .as_ref()
+                .map_or(num_samples, |v| v[segment_index]);
+            let dropped_component =
+                find_dropped_rotation_component(rotations, first_sample_index, num_segment_samples);
             for sample_index in first_sample_index..first_sample_index + num_segment_samples {
                 let rotation = Quatf::from_vector(rotations.raw_vector(sample_index));
-                rotations.set_raw_vector(sample_index, quat_drop_component(rotation, dropped_component));
+                rotations.set_raw_vector(
+                    sample_index,
+                    quat_drop_component(rotation, dropped_component),
+                );
             }
             if segment_index == 0 {
                 bone_stream.rotation_dropped_component = dropped_component as u8;
             }
             if !context.rotation_dropped_components.is_empty() {
-                context.rotation_dropped_components[segment_index * num_transforms + transform_index] = dropped_component as u8;
+                context.rotation_dropped_components
+                    [segment_index * num_transforms + transform_index] = dropped_component as u8;
             }
             first_sample_index += num_segment_samples;
         }
@@ -792,20 +1039,33 @@ pub(crate) fn select_dropped_rotation_components(
 }
 
 /// Copies the samples of a segment out of a clip stream.
-fn segment_stream(clip_stream: &TrackStream, is_constant: bool, clip_sample_index: u32, num_samples_in_segment: u32) -> TrackStream {
+fn segment_stream(
+    clip_stream: &TrackStream,
+    is_constant: bool,
+    clip_sample_index: u32,
+    num_samples_in_segment: u32,
+) -> TrackStream {
     if is_constant {
         return clip_stream.duplicate();
     }
     let sample_size = clip_stream.sample_size;
-    let mut stream = TrackStream::new(num_samples_in_segment, sample_size, clip_stream.sample_rate, clip_stream.format, clip_stream.bit_rate);
+    let mut stream = TrackStream::new(
+        num_samples_in_segment,
+        sample_size,
+        clip_stream.sample_rate,
+        clip_stream.format,
+        clip_stream.bit_rate,
+    );
     let size = (num_samples_in_segment * sample_size) as usize;
-    stream.raw_sample_bytes_mut(0)[..size].copy_from_slice(&clip_stream.raw_sample_bytes(clip_sample_index)[..size]);
+    stream.raw_sample_bytes_mut(0)[..size]
+        .copy_from_slice(&clip_stream.raw_sample_bytes(clip_sample_index)[..size]);
     stream
 }
 
 /// `segment_streams`
 pub(crate) fn segment_streams(clip: &mut ClipContext, settings: &SegmentingSettings) {
-    let Some(num_samples_per_segment) = split_samples_per_segment(clip.num_samples, settings) else {
+    let Some(num_samples_per_segment) = split_samples_per_segment(clip.num_samples, settings)
+    else {
         return;
     };
     let clip_segment = std::mem::take(&mut clip.segments);
@@ -815,10 +1075,24 @@ pub(crate) fn segment_streams(clip: &mut ClipContext, settings: &SegmentingSetti
     for (segment_index, &num_samples_in_segment) in num_samples_per_segment.iter().enumerate() {
         let mut bone_streams = Vec::with_capacity(num_bones);
         for (bone_index, clip_bone_stream) in clip_segment.bone_streams.iter().enumerate() {
-            let rotations = segment_stream(&clip_bone_stream.rotations, clip_bone_stream.is_rotation_constant, clip_sample_index, num_samples_in_segment);
-            let translations =
-                segment_stream(&clip_bone_stream.translations, clip_bone_stream.is_translation_constant, clip_sample_index, num_samples_in_segment);
-            let scales = segment_stream(&clip_bone_stream.scales, clip_bone_stream.is_scale_constant, clip_sample_index, num_samples_in_segment);
+            let rotations = segment_stream(
+                &clip_bone_stream.rotations,
+                clip_bone_stream.is_rotation_constant,
+                clip_sample_index,
+                num_samples_in_segment,
+            );
+            let translations = segment_stream(
+                &clip_bone_stream.translations,
+                clip_bone_stream.is_translation_constant,
+                clip_sample_index,
+                num_samples_in_segment,
+            );
+            let scales = segment_stream(
+                &clip_bone_stream.scales,
+                clip_bone_stream.is_scale_constant,
+                clip_sample_index,
+                num_samples_in_segment,
+            );
             let rotation_dropped_component = if clip.rotation_dropped_components.is_empty() {
                 clip_bone_stream.rotation_dropped_component
             } else {

@@ -51,15 +51,27 @@ impl TransformBase<'_> {
 
 /// `get_additive_default_scale`
 pub(crate) fn additive_default_scale(format: AdditiveClipFormat) -> f32 {
-    if format == AdditiveClipFormat::Additive1 { 0.0 } else { 1.0 }
+    if format == AdditiveClipFormat::Additive1 {
+        0.0
+    } else {
+        1.0
+    }
 }
 
 fn vqv_set(rotation: Quatf, translation: Vector4f, scale: Vector4f) -> Vqvf {
-    Vqvf { rotation, translation, scale }
+    Vqvf {
+        rotation,
+        translation,
+        scale,
+    }
 }
 
 /// `acl::apply_additive_to_base`
-pub(crate) fn apply_additive_to_base(format: AdditiveClipFormat, base: &Vqvf, additive: &Vqvf) -> Vqvf {
+pub(crate) fn apply_additive_to_base(
+    format: AdditiveClipFormat,
+    base: &Vqvf,
+    additive: &Vqvf,
+) -> Vqvf {
     match format {
         AdditiveClipFormat::Relative => vqv_mul(additive, base),
         AdditiveClipFormat::Additive0 => vqv_set(
@@ -77,7 +89,11 @@ pub(crate) fn apply_additive_to_base(format: AdditiveClipFormat, base: &Vqvf, ad
 }
 
 /// `acl::apply_additive_to_base_no_scale`
-pub(crate) fn apply_additive_to_base_no_scale(format: AdditiveClipFormat, base: &Vqvf, additive: &Vqvf) -> Vqvf {
+pub(crate) fn apply_additive_to_base_no_scale(
+    format: AdditiveClipFormat,
+    base: &Vqvf,
+    additive: &Vqvf,
+) -> Vqvf {
     match format {
         AdditiveClipFormat::Relative => vqv_mul_no_scale(additive, base),
         AdditiveClipFormat::Additive0 => vqv_set(
@@ -106,19 +122,41 @@ impl Default for Xform {
 
 impl Xform {
     fn from_vqv(t: &Vqvf) -> Self {
-        Self([t.rotation.to_vector(), t.translation, t.scale, Vector4f::zero()])
+        Self([
+            t.rotation.to_vector(),
+            t.translation,
+            t.scale,
+            Vector4f::zero(),
+        ])
     }
-    fn vqv(&self) -> Vqvf {
-        Vqvf { rotation: Quatf::from_vector(self.0[0]), translation: self.0[1], scale: self.0[2] }
+    pub(crate) fn vqv(&self) -> Vqvf {
+        Vqvf {
+            rotation: Quatf::from_vector(self.0[0]),
+            translation: self.0[1],
+            scale: self.0[2],
+        }
     }
     fn from_vqs(t: &Vqsf) -> Self {
-        Self([t.rotation.to_vector(), t.translation_scale, Vector4f::zero(), Vector4f::zero()])
+        Self([
+            t.rotation.to_vector(),
+            t.translation_scale,
+            Vector4f::zero(),
+            Vector4f::zero(),
+        ])
     }
-    fn vqs(&self) -> Vqsf {
-        Vqsf { rotation: Quatf::from_vector(self.0[0]), translation_scale: self.0[1] }
+    pub(crate) fn vqs(&self) -> Vqsf {
+        Vqsf {
+            rotation: Quatf::from_vector(self.0[0]),
+            translation_scale: self.0[1],
+        }
     }
     fn from_vqm(t: &Vqmf) -> Self {
-        Self([t.rotation.to_vector(), t.translation_m22, t.x_axis_m20, t.y_axis_m21])
+        Self([
+            t.rotation.to_vector(),
+            t.translation_m22,
+            t.x_axis_m20,
+            t.y_axis_m21,
+        ])
     }
     fn vqm(&self) -> Vqmf {
         Vqmf {
@@ -132,9 +170,14 @@ impl Xform {
         Self([t.x_axis, t.y_axis, t.z_axis, t.w_axis])
     }
     fn matrix(&self) -> Matrix3x4 {
-        Matrix3x4 { x_axis: self.0[0], y_axis: self.0[1], z_axis: self.0[2], w_axis: self.0[3] }
+        Matrix3x4 {
+            x_axis: self.0[0],
+            y_axis: self.0[1],
+            z_axis: self.0[2],
+            w_axis: self.0[3],
+        }
     }
-    fn rotation(&self) -> Quatf {
+    pub(crate) fn rotation(&self) -> Quatf {
         Quatf::from_vector(self.0[0])
     }
 }
@@ -194,15 +237,24 @@ impl Adapter {
         match self {
             Self::Vq => {
                 let r = vqv_mul_no_scale(&lhs.vqv(), &rhs.vqv());
-                Xform::from_vqv(&Vqvf { rotation: r.rotation.normalize(), ..r })
+                Xform::from_vqv(&Vqvf {
+                    rotation: r.rotation.normalize(),
+                    ..r
+                })
             }
             Self::Vqs => {
                 let r = vqs_mul(&lhs.vqs(), &rhs.vqs());
-                Xform::from_vqs(&Vqsf { rotation: r.rotation.normalize(), ..r })
+                Xform::from_vqs(&Vqsf {
+                    rotation: r.rotation.normalize(),
+                    ..r
+                })
             }
             Self::Vqv => {
                 let r = vqv_mul(&lhs.vqv(), &rhs.vqv());
-                Xform::from_vqv(&Vqvf { rotation: r.rotation.normalize(), ..r })
+                Xform::from_vqv(&Vqvf {
+                    rotation: r.rotation.normalize(),
+                    ..r
+                })
             }
             Self::Vqm => Xform::from_vqm(&Vqmf::mul(&lhs.vqm(), &rhs.vqm()).normalize()),
             Self::Matrix => Xform::from_matrix(&Matrix3x4::mul(&lhs.matrix(), &rhs.matrix())),
@@ -210,12 +262,14 @@ impl Adapter {
     }
 
     /// `mul_mesh_rotation_impl`: the rotation of `transform` is in object space.
-    fn mul_mesh_rotation(self, transform: &Xform, parent_object: &Xform) -> Xform {
+    pub(crate) fn mul_mesh_rotation(self, transform: &Xform, parent_object: &Xform) -> Xform {
         if self == Self::Matrix {
             return self.mul(transform, parent_object);
         }
         let mut local = *transform;
-        local.0[0] = quat_mul(transform.rotation(), parent_object.rotation().conjugate()).normalize().to_vector();
+        local.0[0] = quat_mul(transform.rotation(), parent_object.rotation().conjugate())
+            .normalize()
+            .to_vector();
         let mut result = self.mul(&local, parent_object);
         result.0[0] = transform.0[0];
         result
@@ -247,7 +301,13 @@ impl Selection {
             Metric::Precise => {
                 let radius = f64::from(shell_distance);
                 let error_sq = if self.adapter == Adapter::Vqs {
-                    vqs_error_squared_precise(raw.rotation(), raw.0[1], lossy.rotation(), lossy.0[1], radius)
+                    vqs_error_squared_precise(
+                        raw.rotation(),
+                        raw.0[1],
+                        lossy.rotation(),
+                        lossy.0[1],
+                        radius,
+                    )
                 } else {
                     vq_error_squared_precise(&raw.vqv(), &lossy.vqv(), radius)
                 };
@@ -282,7 +342,9 @@ fn select(
     }
     if let (Some(metric), Some(adapter)) = (metric, Adapter::from_type(runtime_type)) {
         if !metric.is_supported(adapter) {
-            return Err(CompressError::InvalidSettings("The transform metric does not support the transform runtime type"));
+            return Err(CompressError::InvalidSettings(
+                "The transform metric does not support the transform runtime type",
+            ));
         }
     }
     let default_metric = |adapter: Adapter| match adapter {
@@ -290,7 +352,10 @@ fn select(
         _ => Metric::Shell,
     };
     if !has_scale && metric.is_none_or(|m| m.is_supported(Adapter::Vq)) {
-        return Ok(Selection { adapter: Adapter::Vq, metric: metric.unwrap_or(Metric::Precise) });
+        return Ok(Selection {
+            adapter: Adapter::Vq,
+            metric: metric.unwrap_or(Metric::Precise),
+        });
     }
     let can_use_vqsf = source_type == TrackType::Vqsf && !has_non_uniform_base_scale;
     let adapter = match runtime_type {
@@ -310,7 +375,9 @@ fn select(
     };
     let metric = metric.unwrap_or(default_metric(adapter));
     if !metric.is_supported(adapter) {
-        return Err(CompressError::InvalidSettings("The transform metric does not support the transform runtime type"));
+        return Err(CompressError::InvalidSettings(
+            "The transform metric does not support the transform runtime type",
+        ));
     }
     Ok(Selection { adapter, metric })
 }
@@ -333,7 +400,10 @@ fn find_base_scale(base: &TrackArray) -> (bool, bool) {
     let num_samples = base.num_samples_per_track();
     for track in base.tracks() {
         for sample_index in 0..num_samples {
-            let [x, y, z, _] = track.transform_sample(sample_index, identity_scale).scale.to_array();
+            let [x, y, z, _] = track
+                .transform_sample(sample_index, identity_scale)
+                .scale
+                .to_array();
             is_identity[0] &= x == 1.0;
             is_identity[1] &= y == 1.0;
             is_identity[2] &= z == 1.0;
@@ -352,7 +422,10 @@ pub(crate) fn transform_tracks_have_scale(tracks: &TrackArray, default_scale_val
     let mut is_default = [true; 3];
     for track in tracks.tracks() {
         for sample_index in 0..tracks.num_samples_per_track() {
-            let [x, y, z, _] = track.transform_sample(sample_index, default_scale).scale.to_array();
+            let [x, y, z, _] = track
+                .transform_sample(sample_index, default_scale)
+                .scale
+                .to_array();
             is_default[0] &= x == default_scale_value;
             is_default[1] &= y == default_scale_value;
             is_default[2] &= z == default_scale_value;
@@ -370,16 +443,38 @@ impl<'a> ErrorMetric<'a> {
         base: TransformBase<'a>,
     ) -> Result<Self, CompressError> {
         if base.format == AdditiveClipFormat::Custom && base.adapter.is_none() {
-            return Err(CompressError::InvalidSettings("The custom base format requires a base adapter"));
+            return Err(CompressError::InvalidSettings(
+                "The custom base format requires a base adapter",
+            ));
         }
         let (base_has_scale, base_has_non_uniform_scale) = match base.tracks {
-            Some(base_tracks) if base.has_base() && !base_tracks.is_empty() => find_base_scale(base_tracks),
+            Some(base_tracks) if base.has_base() && !base_tracks.is_empty() => {
+                find_base_scale(base_tracks)
+            }
             _ => (false, false),
         };
-        let source_type = if tracks.is_empty() { TrackType::Vqvf } else { tracks.track_type() };
+        let source_type = if tracks.is_empty() {
+            TrackType::Vqvf
+        } else {
+            tracks.track_type()
+        };
         let space = tracks.transform_space();
-        let scale_selection = select(runtime_type, metric, source_type, true, base_has_non_uniform_scale, space)?;
-        let no_scale_selection = select(runtime_type, metric, source_type, false, base_has_non_uniform_scale, space)?;
+        let scale_selection = select(
+            runtime_type,
+            metric,
+            source_type,
+            true,
+            base_has_non_uniform_scale,
+            space,
+        )?;
+        let no_scale_selection = select(
+            runtime_type,
+            metric,
+            source_type,
+            false,
+            base_has_non_uniform_scale,
+            space,
+        )?;
         let mut result = Self {
             scale_selection,
             no_scale_selection,
@@ -397,7 +492,11 @@ impl<'a> ErrorMetric<'a> {
     }
 
     pub fn selection(&self, has_scale: bool) -> Selection {
-        if has_scale && self.use_scale_selection { self.scale_selection } else { self.no_scale_selection }
+        if has_scale && self.use_scale_selection {
+            self.scale_selection
+        } else {
+            self.no_scale_selection
+        }
     }
 
     pub fn needs_conversion(&self, has_scale: bool) -> bool {
@@ -409,7 +508,13 @@ impl<'a> ErrorMetric<'a> {
     }
 
     /// `convert_transforms`: converts the dirty local transforms to the runtime type.
-    pub fn convert_transforms(&self, has_scale: bool, dirty: &[u32], transforms: &[Vqvf], out: &mut [Xform]) {
+    pub fn convert_transforms(
+        &self,
+        has_scale: bool,
+        dirty: &[u32],
+        transforms: &[Vqvf],
+        out: &mut [Xform],
+    ) {
         let adapter = self.selection(has_scale).adapter;
         for &index in dirty {
             out[index as usize] = adapter.convert(&transforms[index as usize]);
@@ -441,7 +546,13 @@ impl<'a> ErrorMetric<'a> {
     }
 
     /// `apply_additive_to_base`: combines the dirty local transforms with their base, in place.
-    pub fn apply_additive_to_base(&self, has_scale: bool, dirty: &[u32], base: &[Vqvf], local: &mut [Vqvf]) {
+    pub fn apply_additive_to_base(
+        &self,
+        has_scale: bool,
+        dirty: &[u32],
+        base: &[Vqvf],
+        local: &mut [Vqvf],
+    ) {
         for &index in dirty {
             let i = index as usize;
             local[i] = match (self.base.adapter, has_scale) {
@@ -450,16 +561,28 @@ impl<'a> ErrorMetric<'a> {
                 }
                 (Some(adapter), false) if self.base.format == AdditiveClipFormat::Custom => {
                     let r = adapter.apply_base(index, &base[i], &local[i]);
-                    Vqvf { scale: Vector4f::splat(1.0), ..r }
+                    Vqvf {
+                        scale: Vector4f::splat(1.0),
+                        ..r
+                    }
                 }
                 (_, true) => apply_additive_to_base(self.base.format, &base[i], &local[i]),
-                (_, false) => apply_additive_to_base_no_scale(self.base.format, &base[i], &local[i]),
+                (_, false) => {
+                    apply_additive_to_base_no_scale(self.base.format, &base[i], &local[i])
+                }
             };
         }
     }
 
     /// `calculate_error_squared`
-    pub fn error_squared(&self, has_scale: bool, shell_distance: f32, raw: &Xform, lossy: &Xform) -> f32 {
-        self.selection(has_scale).error_squared(shell_distance, raw, lossy)
+    pub fn error_squared(
+        &self,
+        has_scale: bool,
+        shell_distance: f32,
+        raw: &Xform,
+        lossy: &Xform,
+    ) -> f32 {
+        self.selection(has_scale)
+            .error_squared(shell_distance, raw, lossy)
     }
 }
