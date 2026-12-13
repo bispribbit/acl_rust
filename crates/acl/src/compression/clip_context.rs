@@ -118,10 +118,11 @@ impl TrackStream {
     #[inline(always)]
     pub fn raw_vector(&self, sample_index: u32) -> Vector4f {
         let offset = (sample_index * self.sample_size) as usize;
-        let bytes = &self.samples[offset..offset + 16];
-        let lane =
-            |i: usize| f32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
-        Vector4f::new(lane(0), lane(4), lane(8), lane(12))
+        let bytes: &[u8; 16] = self.samples[offset..offset + 16]
+            .try_into()
+            .expect("16 bytes");
+        // SAFETY: `bytes` holds 16 readable bytes
+        unsafe { Vector4f::load(bytes.as_ptr()) }
     }
 
     /// `set_raw_sample<rtm::vector4f>`: 16 bytes.
