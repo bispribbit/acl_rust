@@ -1,6 +1,7 @@
 //! `acl_compressor`: port of the regression and compression tool of ACL (`tools/acl_compressor`).
 //!
-//! `acl_compressor -acl=<clip.acl.sjson> [-config=<config.sjson>] [-out=<output.acl>] [-test] [-level=<level>]`
+//! `acl_compressor --acl=<clip.acl.sjson> [--config=<config.sjson>] [--out=<output.acl>] [--test] [--level=<level>]`
+//! (`--help` lists every option; the single-dash spelling of the C++ tool also works)
 //!
 //! It reads a raw clip, applies the options of the config (transform space, additive base, error metric, formats),
 //! pre-processes the tracks, compresses them, writes the compressed tracks and, with `-test`, validates them.
@@ -22,11 +23,12 @@ use acl::compression::{
     pre_process_track_list,
 };
 use acl::core::{AlignedBuffer, CompressedTracks, RotationFormat, TrackType, VectorFormat};
-use acl::io::sjson::Parser;
+use acl::io::sjson::Parser as SjsonParser;
 use acl::io::{ClipReader, SjsonFileType};
 use acl::math::Vector4f;
 use acl::math::transform::{Vqf, Vqsf, Vqvf};
 use anyhow::{Context as _, anyhow, bail};
+use clap::Parser;
 
 #[derive(Default)]
 struct Options {
@@ -48,53 +50,103 @@ struct Options {
     use_vqv_error_metric: bool,
 }
 
-fn parse_options() -> anyhow::Result<Options> {
-    let mut options = Options::default();
-    for arg in std::env::args().skip(1) {
-        if let Some(value) = arg.strip_prefix("-acl=") {
-            options.input_filename = PathBuf::from(value);
-        } else if let Some(value) = arg.strip_prefix("-config=") {
-            options.config_filename = Some(PathBuf::from(value));
-        } else if let Some(value) = arg.strip_prefix("-out=") {
-            if !value.ends_with(".acl") {
-                bail!("Binary output file must be an ACL binary file of the form: [*.acl]");
-            }
-            options.output_bin_filename = Some(PathBuf::from(value));
-        } else if arg == "-test" {
-            options.regression_testing = true;
-        } else if let Some(value) = arg.strip_prefix("-level=") {
-            options.compression_level = Some(
-                CompressionLevel::from_name(value.as_bytes())
-                    .ok_or_else(|| anyhow!("Invalid compression level: {value}"))?,
-            );
-        } else if arg == "-bind_rel" {
-            options.is_bind_pose_relative = true;
-        } else if arg == "-bind_add0" {
-            options.is_bind_pose_additive0 = true;
-        } else if arg == "-bind_add1" {
-            options.is_bind_pose_additive1 = true;
-        } else if arg == "-mesh_space" {
-            options.is_mesh_space = true;
-        } else if arg == "-mesh_rotation_space" {
-            options.is_mesh_rotation_space = true;
-        } else if arg == "-base_custom" {
-            options.use_custom_base_format = true;
-        } else if let Some(value) = arg.strip_prefix("-playback_scale=") {
-            options.playback_scale = Some(value.parse().context("Invalid playback scale")?);
-        } else if arg == "-error_mtx" {
-            options.use_matrix_error_metric = true;
-        } else if arg == "-error_vqv" {
-            options.use_vqv_error_metric = true;
-        } else if arg == "-error_precise" {
-            options.use_precise_error_metric = true;
-        } else {
-            bail!("Unrecognized option {arg}");
+/// Command line of `acl_compressor`. The long options keep the names of the C++ tool, and the C++ spelling with a
+/// single dash (`-acl=clip.acl.sjson`) is accepted too.
+#[derive(Parser, Debug)]
+#[command(
+    name = "acl_compressor",
+    about = "Compresses a raw clip with ACL and validates the result"
+)]
+struct Cli {
+    /// The raw clip to compress: an SJSON clip (`*.acl.sjson`) or compressed tracks (`*.acl`)
+    #[arg(long = "acl", value_name = "FILE")]
+    input: PathBuf,
+    /// A regression config (`*.config.sjson`) that replaces the settings of the clip
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
+    /// Writes the compressed tracks to this file
+    #[arg(long = "out", value_name = "FILE.acl", value_parser = parse_output)]
+    output: Option<PathBuf>,
+    /// Validates the compressed tracks, as the regression tests do
+    #[arg(long)]
+    test: bool,
+    /// The compression level, which replaces the level of the settings
+    #[arg(long, value_parser = parse_level)]
+    level: Option<CompressionLevel>,
+    /// Makes the clip relative to its bind pose (the `relative` base format)
+    #[arg(long = "bind_rel")]
+    bind_rel: bool,
+    /// Makes the clip additive to its bind pose with the `additive0` base format
+    #[arg(long = "bind_add0")]
+    bind_add0: bool,
+    /// Makes the clip additive to its bind pose with the `additive1` base format
+    #[arg(long = "bind_add1")]
+    bind_add1: bool,
+    /// Converts a local space clip into mesh space
+    #[arg(long = "mesh_space")]
+    mesh_space: bool,
+    /// Converts a local space clip into mesh rotation space
+    #[arg(long = "mesh_rotation_space")]
+    mesh_rotation_space: bool,
+    /// Uses the custom base format, with an adapter for the built-in base format of the clip
+    #[arg(long = "base_custom")]
+    base_custom: bool,
+    /// The uniform scale of the clip at playback
+    #[arg(long = "playback_scale")]
+    playback_scale: Option<f32>,
+    /// Uses the `matrix3x4f` runtime type for the error
+    #[arg(long = "error_mtx")]
+    error_mtx: bool,
+    /// Uses the legacy precise error metric (not supported)
+    #[arg(long = "error_precise")]
+    error_precise: bool,
+    /// Uses the `vqvf` runtime type for the error
+    #[arg(long = "error_vqv")]
+    error_vqv: bool,
+}
+
+fn parse_output(value: &str) -> Result<PathBuf, String> {
+    if value.ends_with(".acl") {
+        Ok(PathBuf::from(value))
+    } else {
+        Err("Binary output file must be an ACL binary file of the form: [*.acl]".to_owned())
+    }
+}
+
+fn parse_level(value: &str) -> Result<CompressionLevel, String> {
+    CompressionLevel::from_name(value.as_bytes())
+        .ok_or_else(|| format!("Invalid compression level: {value}"))
+}
+
+/// The C++ tool spells its options with a single dash: `-acl=x` is `--acl=x` for clap.
+fn normalize_arg(arg: std::ffi::OsString) -> std::ffi::OsString {
+    match arg.to_str() {
+        Some(text) if text.len() > 2 && text.starts_with('-') && !text.starts_with("--") => {
+            format!("-{text}").into()
         }
+        _ => arg,
     }
-    if options.input_filename.as_os_str().is_empty() {
-        bail!("An input file is required: -acl=<clip.acl.sjson>");
+}
+
+fn parse_options() -> Options {
+    let cli = Cli::parse_from(std::env::args_os().map(normalize_arg));
+    Options {
+        input_filename: cli.input,
+        config_filename: cli.config,
+        output_bin_filename: cli.output,
+        regression_testing: cli.test,
+        compression_level: cli.level,
+        is_bind_pose_relative: cli.bind_rel,
+        is_bind_pose_additive0: cli.bind_add0,
+        is_bind_pose_additive1: cli.bind_add1,
+        is_mesh_space: cli.mesh_space,
+        is_mesh_rotation_space: cli.mesh_rotation_space,
+        use_custom_base_format: cli.base_custom,
+        playback_scale: cli.playback_scale,
+        use_matrix_error_metric: cli.error_mtx,
+        use_precise_error_metric: cli.error_precise,
+        use_vqv_error_metric: cli.error_vqv,
     }
-    Ok(options)
 }
 
 /// `read_config`
@@ -106,7 +158,7 @@ fn read_config(
     let path = options.config_filename.clone().expect("a config");
     let buffer =
         std::fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))?;
-    let mut parser = Parser::new(&buffer);
+    let mut parser = SjsonParser::new(&buffer);
 
     let version = parser
         .read_f64("version")
@@ -173,7 +225,7 @@ fn read_config(
     }
     let (regression_error_threshold, _) = parser.try_read_f64("regression_error_threshold", 0.0);
 
-    let mut read_bool = |parser: &mut Parser, key: &str, value: &mut bool| {
+    let read_bool = |parser: &mut SjsonParser, key: &str, value: &mut bool| {
         let (read, found) = parser.try_read_bool(key, false);
         if found {
             *value = read;
@@ -690,7 +742,7 @@ fn run(mut options: Options) -> anyhow::Result<()> {
 }
 
 fn main() -> ExitCode {
-    let result = parse_options().and_then(run);
+    let result = run(parse_options());
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

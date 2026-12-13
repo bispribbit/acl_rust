@@ -12,3 +12,4 @@ workspace = true
 [dependencies]
 acl.workspace = true
 anyhow.workspace = true
+clap.workspace = true

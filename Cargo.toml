@@ -16,6 +16,7 @@ acl = { path = "crates/acl" }
 
 # External workspace dependencies
 anyhow = { version = "1.0.103" }
+clap = { version = "4", features = ["derive"] }
 
 # Decompression speed is the product: build release like the C++ reference (/O2, no LTO across crates needed
 # for the library itself, but the benchmark binary benefits from a single codegen unit).
