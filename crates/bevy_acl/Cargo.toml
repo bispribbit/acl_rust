@@ -1,0 +1,34 @@
+[package]
+name = "bevy_acl"
+version = "0.1.0"
+description = "Unofficial Bevy integration of acl, a Rust port of the Animation Compression Library: plays compressed transform tracks on entity Transforms. Not affiliated with the Bevy or ACL projects."
+readme = "README.md"
+keywords = ["bevy", "animation", "compression", "acl", "gamedev"]
+categories = ["game-development", "compression"]
+rust-version = "1.97.1"
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+acl.workspace = true
+bevy = { version = "0.20.1", default-features = false, features = ["std", "bevy_asset", "bevy_log"] }
+
+[dev-dependencies]
+bevy = { version = "0.20.1", default-features = false, features = [
+    "default_app",
+    "std",
+    "multi_threaded",
+    "bevy_winit",
+    "x11",
+    "keyboard",
+    "bevy_window",
+    "bevy_camera",
+    "bevy_render",
+    "bevy_core_pipeline",
+    "bevy_gizmos",
+    "bevy_gizmos_render",
+    "bevy_pbr", # 3D gizmos render through the PBR pipeline
+] }
