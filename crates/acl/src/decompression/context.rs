@@ -29,6 +29,10 @@ use crate::core::types::{
     VectorFormat,
 };
 use crate::math::scalar;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use super::database::DatabaseRuntime;
+use crate::core::compressed_database::DATABASE_RUNTIME_CLIP_HEADER_SIZE;
 
 /// Byte offsets of the `tracks_header` fields from the start of the buffer.
 pub mod tracks_header {
@@ -48,6 +52,7 @@ pub mod transform_header {
     pub const NUM_ANIMATED_SCALE_SUB_TRACKS: usize = 16;
     pub const NUM_CONSTANT_ROTATION_SAMPLES: usize = 20;
     pub const NUM_CONSTANT_TRANSLATION_SAMPLES: usize = 24;
+    pub const DATABASE_HEADER_OFFSET: usize = 32;
     pub const SEGMENT_HEADERS_OFFSET: usize = 36;
     pub const SUB_TRACK_TYPES_OFFSET: usize = 40;
     pub const CONSTANT_TRACK_DATA_OFFSET: usize = 44;
@@ -149,6 +154,10 @@ pub struct PersistentContext {
     pub animated_track_data: [*const u8; 2],
     pub key_frame_bit_offsets: [u32; 2],
     pub interpolation_alpha: f32,
+    /// The runtime data of the bound database context, null without a database (`db` in C++).
+    pub db: *const DatabaseRuntime,
+    /// The hash of the bound database, 0 without a database.
+    pub db_hash: u32,
 }
 
 const _: () = assert!(
@@ -179,6 +188,8 @@ impl Default for PersistentContext {
             animated_track_data: [core::ptr::null(); 2],
             key_frame_bit_offsets: [0; 2],
             interpolation_alpha: 0.0,
+            db: core::ptr::null(),
+            db_hash: 0,
         }
     }
 }
@@ -278,10 +289,88 @@ impl PersistentContext {
     }
 }
 
+/// The runtime segment headers of a clip in its database:
+/// `tracks_db_header->get_clip_header(db->clip_segment_headers)->get_segment_headers()`.
+///
+/// # Safety
+/// The clip must be contained in the database, thus its clip header offset is valid.
+#[inline(always)]
+unsafe fn db_segment_headers(
+    transform_header_ptr: *const u8,
+    db: &DatabaseRuntime,
+) -> *const AtomicU64 {
+    // SAFETY: the caller guarantees the clip is contained in the database: its database header
+    // holds an offset within the runtime headers.
+    unsafe {
+        let database_header_offset = read_u32(
+            transform_header_ptr,
+            transform_header::DATABASE_HEADER_OFFSET,
+        ) as usize;
+        let clip_header_offset = read_u32(transform_header_ptr, database_header_offset) as usize;
+        db.clip_segment_headers
+            .as_ptr()
+            .add((clip_header_offset + DATABASE_RUNTIME_CLIP_HEADER_SIZE as usize) / 8)
+    }
+}
+
+/// The medium and lowest tier metadata of a runtime segment header, loaded atomically:
+/// `(sample offset << 32) | sample indices`.
+///
+/// # Safety
+/// `db_segment_headers` must hold the segment.
+#[inline(always)]
+unsafe fn load_tier_metadata(db_segment_headers: *const AtomicU64, segment_index: u32) -> [u64; 2] {
+    // SAFETY: the caller guarantees the segment header is within the runtime headers.
+    unsafe {
+        let db_segment_header = db_segment_headers.add(segment_index as usize * 2);
+        [
+            (*db_segment_header).load(Ordering::Relaxed),
+            (*db_segment_header.add(1)).load(Ordering::Relaxed),
+        ]
+    }
+}
+
+/// The bulk data of the medium and lowest tiers, null if not streamed in yet.
+#[inline(always)]
+fn load_bulk_data(db: &DatabaseRuntime) -> [*const u8; 2] {
+    [
+        db.bulk_data[0].load(Ordering::Relaxed).cast_const(),
+        db.bulk_data[1].load(Ordering::Relaxed).cast_const(),
+    ]
+}
+
+/// Selects the database tier that holds a keyframe, if any: the medium tier first, then the
+/// lowest tier.
+#[inline(always)]
+const fn select_database_tier(
+    tier_metadata: [u64; 2],
+    segment_key_frame: u32,
+    bulk_data: [*const u8; 2],
+    sample_indices: &mut u32,
+    db_animated_track_data: &mut *const u8,
+) {
+    let sample_index = 1_u64.wrapping_shl(31_u32.wrapping_sub(segment_key_frame));
+    let [
+        medium_importance_tier_metadata,
+        low_importance_tier_metadata,
+    ] = tier_metadata;
+    let [bulk_data_medium, bulk_data_low] = bulk_data;
+    if medium_importance_tier_metadata & sample_index != 0 {
+        *sample_indices = medium_importance_tier_metadata as u32;
+        *db_animated_track_data =
+            bulk_data_medium.wrapping_add((medium_importance_tier_metadata >> 32) as usize);
+    } else if low_importance_tier_metadata & sample_index != 0 {
+        *sample_indices = low_importance_tier_metadata as u32;
+        *db_animated_track_data =
+            bulk_data_low.wrapping_add((low_importance_tier_metadata >> 32) as usize);
+    }
+}
+
 /// `initialize_v0`
 pub fn initialize<S: DecompressionSettings>(
     context: &mut PersistentContext,
     tracks: &CompressedTracks<'_>,
+    database: Option<(&DatabaseRuntime, u32)>,
 ) {
     let rotation_format = get_rotation_format::<S>(tracks.rotation_format());
     let translation_format =
@@ -289,7 +378,9 @@ pub fn initialize<S: DecompressionSettings>(
     let scale_format = get_vector_format::<ScaleAdapter<S>>(tracks.scale_format());
 
     context.tracks = tracks.as_ptr();
+    context.db = database.map_or(core::ptr::null(), |(db, _)| core::ptr::from_ref(db));
     context.tracks_hash = tracks.hash();
+    context.db_hash = database.map_or(0, |(_, db_hash)| db_hash);
     context.version = tracks.version();
     context.sample_time = -1.0;
     context.rotation_format = rotation_format;
@@ -390,17 +481,40 @@ pub fn seek<S: DecompressionSettings>(
             .add(context.transform_header_u32(transform_header::SEGMENT_HEADERS_OFFSET) as usize);
         let num_segments = context.transform_header_u32(transform_header::NUM_SEGMENTS);
 
-        // The database is not supported: only keyframes stripped from the clip are handled
-        let has_stripped_keyframes =
-            context.tracks_header_u32(tracks_header::MISC_PACKED) & (1 << 10) != 0;
+        // Without database support, `has_database` is a constant false and the database code
+        // compiles away
+        let misc_packed = context.tracks_header_u32(tracks_header::MISC_PACKED);
+        let has_database = S::is_database_supported() && misc_packed & (1 << 8) != 0;
+        let db = if S::is_database_supported() {
+            context.db
+        } else {
+            core::ptr::null()
+        };
+        let has_stripped_keyframes = has_database || misc_packed & (1 << 10) != 0;
+
+        let mut db_animated_track_data0: *const u8 = core::ptr::null();
+        let mut db_animated_track_data1: *const u8 = core::ptr::null();
 
         if num_segments == 1 {
             if has_stripped_keyframes {
                 let segment_tier0_header0 = segment_headers;
-                let sample_indices0 =
+                let mut sample_indices0 =
                     read_u32(segment_tier0_header0, segment_header::SAMPLE_INDICES);
 
                 let sample_index = context.interpolation_alpha + clip_key_frame0 as f32;
+
+                // When we load our sample indices and offsets from the database, there can be another thread writing
+                // to those memory locations at the same time (e.g. streaming in/out).
+                // To ensure thread safety, we atomically load the offset and sample indices.
+                let mut tier_metadata0 = [0_u64; 2];
+
+                // Combine all our loaded samples into a single bit set to find which samples we need to interpolate
+                if S::is_database_supported() && !db.is_null() {
+                    let db_segment_headers = db_segment_headers(transform_header, &*db);
+                    tier_metadata0 = load_tier_metadata(db_segment_headers, 0);
+                    sample_indices0 |= tier_metadata0[0] as u32;
+                    sample_indices0 |= tier_metadata0[1] as u32;
+                }
 
                 let candidate_indices0 = sample_indices0
                     & 0xFFFF_FFFF_u32.wrapping_shl(31_u32.wrapping_sub(clip_key_frame0));
@@ -423,7 +537,29 @@ pub fn seek<S: DecompressionSettings>(
                     context.effective_rounding_policy = SampleRoundingPolicy::None;
                 }
 
-                let sample_indices1 = sample_indices0; // Identical
+                // Find where our data lives (clip or database tier X)
+                sample_indices0 = read_u32(segment_tier0_header0, segment_header::SAMPLE_INDICES);
+                let mut sample_indices1 = sample_indices0; // Identical
+
+                if S::is_database_supported() && !db.is_null() {
+                    let bulk_data = load_bulk_data(&*db);
+                    select_database_tier(
+                        tier_metadata0,
+                        clip_key_frame0,
+                        bulk_data,
+                        &mut sample_indices0,
+                        &mut db_animated_track_data0,
+                    );
+                    // Only one segment, our metadata is the same for our second key frame
+                    select_database_tier(
+                        tier_metadata0,
+                        clip_key_frame1,
+                        bulk_data,
+                        &mut sample_indices1,
+                        &mut db_animated_track_data1,
+                    );
+                }
+
                 segment_key_frame0 = count_set_bits(and_not(
                     0xFFFF_FFFF_u32.wrapping_shr(clip_key_frame0),
                     sample_indices0,
@@ -487,12 +623,30 @@ pub fn seek<S: DecompressionSettings>(
                 let segment_tier0_header1 =
                     segment_headers.add(segment_index1 as usize * STRIPPED_SEGMENT_HEADER_SIZE);
 
-                let sample_indices0 =
+                let mut sample_indices0 =
                     read_u32(segment_tier0_header0, segment_header::SAMPLE_INDICES);
-                let sample_indices1 =
+                let mut sample_indices1 =
                     read_u32(segment_tier0_header1, segment_header::SAMPLE_INDICES);
 
                 let sample_index = context.interpolation_alpha + clip_key_frame0 as f32;
+
+                // When we load our sample indices and offsets from the database, there can be another thread writing
+                // to those memory locations at the same time (e.g. streaming in/out).
+                // To ensure thread safety, we atomically load the offset and sample indices.
+                let mut tier_metadata0 = [0_u64; 2];
+                let mut tier_metadata1 = [0_u64; 2];
+
+                // Combine all our loaded samples into a single bit set to find which samples we need to interpolate
+                if S::is_database_supported() && !db.is_null() {
+                    let db_segment_headers = db_segment_headers(transform_header, &*db);
+                    tier_metadata0 = load_tier_metadata(db_segment_headers, segment_index0);
+                    sample_indices0 |= tier_metadata0[0] as u32;
+                    sample_indices0 |= tier_metadata0[1] as u32;
+
+                    tier_metadata1 = load_tier_metadata(db_segment_headers, segment_index1);
+                    sample_indices1 |= tier_metadata1[0] as u32;
+                    sample_indices1 |= tier_metadata1[1] as u32;
+                }
 
                 let candidate_indices0 = sample_indices0
                     & 0xFFFF_FFFF_u32.wrapping_shl(31_u32.wrapping_sub(segment_key_frame0));
@@ -517,6 +671,28 @@ pub fn seek<S: DecompressionSettings>(
                     && scalar::floor(context.interpolation_alpha) != context.interpolation_alpha
                 {
                     context.effective_rounding_policy = SampleRoundingPolicy::None;
+                }
+
+                // Find where our data lives (clip or database tier X)
+                sample_indices0 = read_u32(segment_tier0_header0, segment_header::SAMPLE_INDICES);
+                sample_indices1 = read_u32(segment_tier0_header1, segment_header::SAMPLE_INDICES);
+
+                if S::is_database_supported() && !db.is_null() {
+                    let bulk_data = load_bulk_data(&*db);
+                    select_database_tier(
+                        tier_metadata0,
+                        stripped_key_frame0,
+                        bulk_data,
+                        &mut sample_indices0,
+                        &mut db_animated_track_data0,
+                    );
+                    select_database_tier(
+                        tier_metadata1,
+                        stripped_key_frame1,
+                        bulk_data,
+                        &mut sample_indices1,
+                        &mut db_animated_track_data1,
+                    );
                 }
 
                 segment_key_frame0 = count_set_bits(and_not(
@@ -564,6 +740,16 @@ pub fn seek<S: DecompressionSettings>(
             context.format_per_track_data[1] = format_per_track_data1;
             context.segment_range_data[1] = segment_range_data1;
             context.animated_track_data[1] = animated_track_data1;
+        }
+
+        if has_database {
+            // Update our pointers if the data lives within the database
+            if !db_animated_track_data0.is_null() {
+                context.animated_track_data[0] = db_animated_track_data0;
+            }
+            if !db_animated_track_data1.is_null() {
+                context.animated_track_data[1] = db_animated_track_data1;
+            }
         }
 
         context.key_frame_bit_offsets[0] = segment_key_frame0.wrapping_mul(read_u32(

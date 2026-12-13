@@ -5,6 +5,7 @@ mod clip_context;
 mod compress;
 mod compress_transform;
 pub mod convert;
+pub mod database;
 mod metadata;
 mod metric;
 mod pre_process;
@@ -23,6 +24,10 @@ pub use compress::{
     CompressError, compress_track_list, compress_track_list_with_base, convert_track_list,
 };
 pub use convert::{ConvertError, convert_to_track_array};
+pub use database::{
+    DatabaseBuild, SplitDatabase, build_database, split_database_bulk_data,
+    strip_database_quality_tier,
+};
 pub use metric::{
     TransformBase, TransformBaseAdapter, apply_additive_to_base, convert_to_additive0,
     convert_to_additive1, convert_to_relative,

@@ -1,7 +1,7 @@
 //! Validation and measurement of the Rust decompression against the C++ library.
 //!
 //! - `acl_bench info <clip.acl | dir>...` prints the header of each compressed clip.
-//! - `acl_bench dump [--all] <clip.acl | dir>...` prints a hash of the decompressed output per clip.
+//! - `acl_bench dump [--all | --db] <clip.acl | dir>...` prints a hash of the decompressed output per clip.
 //! - `acl_bench bench [--cold] <clip.acl | dir>...` prints decompression times per clip.
 //!
 //! `cpp_reference/main.cpp` has the same `dump` and `bench` commands with the same output, using
@@ -17,13 +17,22 @@ use core::time::Duration;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use acl::core::{AlignedBuffer, CompressedTracks, SampleLoopingPolicy, SampleRoundingPolicy};
+use acl::compression::{
+    CompressionDatabaseSettings, build_database, split_database_bulk_data,
+    strip_database_quality_tier,
+};
+use acl::core::{
+    AlignedBuffer, CompressedDatabase, CompressedTracks, QualityTier, SampleLoopingPolicy,
+    SampleRoundingPolicy,
+};
+use acl::decompression::database::{DatabaseContext, DebugDatabaseStreamer};
 use acl::decompression::{
-    AllFeaturesDecompressionSettings, DecompressionContext, DecompressionSettings,
-    DefaultTransformDecompressionSettings, PoseWriter, TrackWriter,
+    AllFeaturesDecompressionSettings, AllFeaturesWithDatabaseDecompressionSettings,
+    DecompressionContext, DecompressionSettings, DefaultTransformDecompressionSettings, PoseWriter,
+    TrackWriter,
 };
 use acl::math::{Quatf, Vector4f};
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, anyhow, bail};
 
 type Context<'a> = DecompressionContext<'a, DefaultTransformDecompressionSettings>;
 
@@ -217,13 +226,6 @@ fn dump_sample_times(tracks: &CompressedTracks<'_>) -> Vec<f32> {
 }
 
 fn dump<S: DecompressionSettings>(clips: &[PathBuf]) -> anyhow::Result<()> {
-    const POLICIES: [SampleRoundingPolicy; 4] = [
-        SampleRoundingPolicy::None,
-        SampleRoundingPolicy::Floor,
-        SampleRoundingPolicy::Ceil,
-        SampleRoundingPolicy::Nearest,
-    ];
-
     for path in clips {
         let name = clip_name(path);
         let buffer = load(path)?;
@@ -238,8 +240,28 @@ fn dump<S: DecompressionSettings>(clips: &[PathBuf]) -> anyhow::Result<()> {
             continue;
         }
 
+        let ([none, floor, ceil, nearest], track_hash) = hash_decompression(&mut context, &tracks);
+        println!("{name} {none:016x} {floor:016x} {ceil:016x} {nearest:016x} {track_hash:016x}");
+    }
+    Ok(())
+}
+
+const POLICIES: [SampleRoundingPolicy; 4] = [
+    SampleRoundingPolicy::None,
+    SampleRoundingPolicy::Floor,
+    SampleRoundingPolicy::Ceil,
+    SampleRoundingPolicy::Nearest,
+];
+
+/// The hashes of `dump`: of every pose at every sample time and rounding policy, and of every
+/// track decompressed alone at every sample time.
+fn hash_decompression<S: DecompressionSettings>(
+    context: &mut DecompressionContext<'_, S>,
+    tracks: &CompressedTracks<'_>,
+) -> ([u64; 4], u64) {
+    {
         let num_tracks = tracks.num_tracks() as usize;
-        let times = dump_sample_times(&tracks);
+        let times = dump_sample_times(tracks);
         let track_type = tracks.track_type();
         let num_scalar_components = if track_type.is_transform() {
             0
@@ -274,11 +296,160 @@ fn dump<S: DecompressionSettings>(clips: &[PathBuf]) -> anyhow::Result<()> {
             }
         }
 
-        let [none, floor, ceil, nearest] = pose_hashes.map(|hash| hash.0);
-        println!(
-            "{name} {none:016x} {floor:016x} {ceil:016x} {nearest:016x} {:016x}",
-            track_hash.0
+        (pose_hashes.map(|hash| hash.0), track_hash.0)
+    }
+}
+
+/// The hash of a database buffer, 0 when it is invalid.
+fn database_hash(buffer: &AlignedBuffer) -> u32 {
+    CompressedDatabase::new(buffer.as_bytes(), true).map_or(0, |db| db.hash())
+}
+
+/// [`hash_decompression`] after a seek that forces the next one: the streamed tiers might have
+/// changed since the last seek.
+fn hash_db_decompression(
+    context: &mut DecompressionContext<'_, AllFeaturesWithDatabaseDecompressionSettings>,
+    tracks: &CompressedTracks<'_>,
+) -> ([u64; 4], u64) {
+    context.seek(-1.0, SampleRoundingPolicy::PerTrack);
+    hash_decompression(context, tracks)
+}
+
+/// `dump --db`: builds a database from each clip (compressed with database support) and prints
+/// the hashes of the built clip and database, then the hashes of `dump` with every tier inline,
+/// and streamed with nothing in, the medium tier in, both tiers in, and the lowest tier only. A
+/// second database with 4 KB chunks is built, and its tiers are streamed in one chunk at a time.
+/// The hashes of its split database and of the databases without each tier follow.
+fn dump_db(clips: &[PathBuf]) -> anyhow::Result<()> {
+    type DbContext<'a> = DecompressionContext<'a, AllFeaturesWithDatabaseDecompressionSettings>;
+
+    for path in clips {
+        let name = clip_name(path);
+        let buffer = load(path)?;
+        let Ok(tracks) = CompressedTracks::new(buffer.as_bytes(), true) else {
+            println!("{name} invalid");
+            continue;
+        };
+        if !tracks.track_type().is_transform() || tracks.num_samples_per_track() == 0 {
+            println!("{name} unsupported");
+            continue;
+        }
+        // Every tier holds keyframes
+        let settings = CompressionDatabaseSettings {
+            medium_importance_tier_proportion: 0.3,
+            low_importance_tier_proportion: 0.3,
+            ..CompressionDatabaseSettings::default()
+        };
+        let Ok(build) = build_database(&settings, &[tracks]) else {
+            println!("{name} unsupported");
+            continue;
+        };
+        let (Some(db_tracks), Ok(db)) = (
+            build
+                .tracks
+                .first()
+                .and_then(|buffer| CompressedTracks::new(buffer.as_bytes(), true).ok()),
+            CompressedDatabase::new(build.database.as_bytes(), true),
+        ) else {
+            bail!("{name}: the built database is invalid");
+        };
+        let mut hashes = Vec::new();
+
+        // Every tier inline
+        {
+            let mut db_context = DatabaseContext::new();
+            if !db_context.initialize(db) {
+                bail!("{name}: cannot initialize the database context");
+            }
+            let mut context = DbContext::new();
+            context
+                .initialize_with_database(db_tracks, &db_context)
+                .map_err(|err| anyhow!("{name}: {err}"))?;
+            hashes.push(hash_db_decompression(&mut context, &db_tracks));
+        }
+
+        // Streamed
+        let split = split_database_bulk_data(&db).map_err(|err| anyhow!("{name}: {err}"))?;
+        let split_db = CompressedDatabase::new(split.database.as_bytes(), true)
+            .map_err(|err| anyhow!("{name}: {err}"))?;
+        let medium_streamer = DebugDatabaseStreamer::new(split.bulk_data_medium.as_bytes());
+        let low_streamer = DebugDatabaseStreamer::new(split.bulk_data_low.as_bytes());
+        let mut db_context = DatabaseContext::new();
+        if !db_context.initialize_with_streamers(split_db, &medium_streamer, &low_streamer) {
+            bail!("{name}: cannot initialize the database context");
+        }
+        let mut context = DbContext::new();
+        context
+            .initialize_with_database(db_tracks, &db_context)
+            .map_err(|err| anyhow!("{name}: {err}"))?;
+        hashes.push(hash_db_decompression(&mut context, &db_tracks));
+        _ = db_context.stream_in(QualityTier::MediumImportance, u32::MAX);
+        hashes.push(hash_db_decompression(&mut context, &db_tracks));
+        _ = db_context.stream_in(QualityTier::LowestImportance, u32::MAX);
+        hashes.push(hash_db_decompression(&mut context, &db_tracks));
+        _ = db_context.stream_out(QualityTier::MediumImportance, u32::MAX);
+        hashes.push(hash_db_decompression(&mut context, &db_tracks));
+
+        // Small chunks: the tiers span several chunks, streamed in one chunk at a time
+        let small_settings = CompressionDatabaseSettings {
+            max_chunk_size: 4 * 1024,
+            ..settings
+        };
+        let small =
+            build_database(&small_settings, &[tracks]).map_err(|err| anyhow!("{name}: {err}"))?;
+        let (Some(small_tracks), Ok(small_db)) = (
+            small
+                .tracks
+                .first()
+                .and_then(|buffer| CompressedTracks::new(buffer.as_bytes(), true).ok()),
+            CompressedDatabase::new(small.database.as_bytes(), true),
+        ) else {
+            bail!("{name}: the built database is invalid");
+        };
+        let small_split =
+            split_database_bulk_data(&small_db).map_err(|err| anyhow!("{name}: {err}"))?;
+        let small_split_db = CompressedDatabase::new(small_split.database.as_bytes(), true)
+            .map_err(|err| anyhow!("{name}: {err}"))?;
+        let small_medium_streamer =
+            DebugDatabaseStreamer::new(small_split.bulk_data_medium.as_bytes());
+        let small_low_streamer = DebugDatabaseStreamer::new(small_split.bulk_data_low.as_bytes());
+        let mut small_db_context = DatabaseContext::new();
+        if !small_db_context.initialize_with_streamers(
+            small_split_db,
+            &small_medium_streamer,
+            &small_low_streamer,
+        ) {
+            bail!("{name}: cannot initialize the database context");
+        }
+        let mut small_context = DbContext::new();
+        small_context
+            .initialize_with_database(small_tracks, &small_db_context)
+            .map_err(|err| anyhow!("{name}: {err}"))?;
+        _ = small_db_context.stream_in(QualityTier::MediumImportance, 1);
+        hashes.push(hash_db_decompression(&mut small_context, &small_tracks));
+        _ = small_db_context.stream_in(QualityTier::LowestImportance, 1);
+        hashes.push(hash_db_decompression(&mut small_context, &small_tracks));
+
+        print!(
+            "{name} {:08x} {:08x} {:08x} {} {}",
+            db_tracks.hash(),
+            db.hash(),
+            small_db.hash(),
+            small_db.num_chunks(QualityTier::MediumImportance),
+            small_db.num_chunks(QualityTier::LowestImportance)
         );
+        // The split and stripped databases of the 4 KB chunk database, - for an empty tier
+        print!(" {:08x}", database_hash(&small_split.database));
+        for tier in [QualityTier::MediumImportance, QualityTier::LowestImportance] {
+            match strip_database_quality_tier(&small_db, tier) {
+                Ok(stripped) => print!(" {:08x}", database_hash(&stripped)),
+                Err(_) => print!(" -"),
+            }
+        }
+        for ([none, floor, ceil, nearest], track_hash) in hashes {
+            print!(" {none:016x} {floor:016x} {ceil:016x} {nearest:016x} {track_hash:016x}");
+        }
+        println!();
     }
     Ok(())
 }
@@ -509,7 +680,10 @@ fn main() -> anyhow::Result<()> {
         }
         Some((command, rest)) if command == "dump" => {
             // --all: the settings that support every format and feature, instead of the defaults
-            if rest.first().is_some_and(|arg| arg == "--all") {
+            // --db: builds a database from each clip, see dump_db
+            if rest.first().is_some_and(|arg| arg == "--db") {
+                dump_db(&collect_clips(rest.get(1..).unwrap_or_default())?)
+            } else if rest.first().is_some_and(|arg| arg == "--all") {
                 dump::<AllFeaturesDecompressionSettings>(&collect_clips(
                     rest.get(1..).unwrap_or_default(),
                 )?)

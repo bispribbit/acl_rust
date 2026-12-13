@@ -13,7 +13,7 @@ pub enum BufferTag {
     /// A `compressed_tracks` buffer.
     CompressedTracks = 0xac11_ac11,
     /// A `compressed_database` buffer.
-    CompressedDatabase = 0xac11_da7a,
+    CompressedDatabase = 0xac11_db01,
 }
 
 impl BufferTag {
@@ -21,7 +21,7 @@ impl BufferTag {
         match value {
             0xac10_ac10 => Some(Self::CompressedClip),
             0xac11_ac11 => Some(Self::CompressedTracks),
-            0xac11_da7a => Some(Self::CompressedDatabase),
+            0xac11_db01 => Some(Self::CompressedDatabase),
             _ => None,
         }
     }
@@ -255,3 +255,39 @@ impl SampleRoundingPolicy {
 
 /// `k_invalid_track_index`
 pub const INVALID_TRACK_INDEX: u32 = 0xFFFF_FFFF;
+
+/// What quality tier a keyframe belongs to (`quality_tier`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "the names of the C++ enum: highest_importance, medium_importance, lowest_importance"
+)]
+#[repr(u8)]
+pub enum QualityTier {
+    /// The keyframes that stay in the compressed tracks: they can be used to interpolate without
+    /// the database.
+    HighestImportance = 0,
+    /// The keyframes in the database that contribute the most to the quality.
+    MediumImportance = 1,
+    /// The keyframes in the database that contribute the least to the quality.
+    LowestImportance = 2,
+}
+
+impl QualityTier {
+    /// The index of a database tier (`uint32_t(tier) - 1`): 0 for the medium tier, 1 for the
+    /// lowest tier, `None` for the highest tier, which lives in the compressed tracks.
+    #[inline]
+    pub const fn database_tier_index(self) -> Option<usize> {
+        match self {
+            Self::HighestImportance => None,
+            Self::MediumImportance => Some(0),
+            Self::LowestImportance => Some(1),
+        }
+    }
+}
+
+/// `k_num_quality_tiers`
+pub const NUM_QUALITY_TIERS: usize = 3;
+
+/// `k_num_database_tiers`: the medium and lowest tiers.
+pub const NUM_DATABASE_TIERS: usize = 2;

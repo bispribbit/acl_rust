@@ -2706,3 +2706,85 @@ fn sort_contributing_error(clip: &mut ClipContext) {
     }
     clip.contributing_error = contributing_error;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compression::{Track, TrackArray, TrackDescTransform};
+
+    /// `make_clip` of `test_track_bit_rate_database.cpp`: a chain of transforms.
+    fn make_clip(num_transforms: u32, num_samples: u32) -> TrackArray {
+        let tracks = (0..num_transforms)
+            .map(|transform_index| {
+                let desc = TrackDescTransform {
+                    output_index: transform_index,
+                    parent_index: transform_index
+                        .checked_sub(1)
+                        .unwrap_or(INVALID_TRACK_INDEX),
+                    ..TrackDescTransform::default()
+                };
+                let samples = (0..num_samples)
+                    .map(|sample_index| Vqvf {
+                        translation: Vector4f::new(sample_index as f32, 1.0, 2.0, 0.0),
+                        ..Vqvf::identity()
+                    })
+                    .collect();
+                Track::new_vqvf(desc, samples, 30.0)
+            })
+            .collect();
+        TrackArray::from_tracks(tracks)
+    }
+
+    /// Port of `track_bit_rate_database allocated size` (`test_track_bit_rate_database.cpp`):
+    /// the C++ test measures the allocations, here the buffers have the sizes of
+    /// `get_required_size`.
+    #[test]
+    fn bit_rate_database_sizes() {
+        let settings = CompressionSettings::default();
+
+        // The C++ bitsets use more than one entry for each track with more than 32 samples
+        let num_transforms = 5;
+        for num_samples in [1, 16, 31, 40] {
+            let tracks = make_clip(num_transforms, num_samples);
+            let (mut clip, _) = ClipContext::new(
+                &tracks,
+                settings.rotation_format,
+                1.0,
+                false,
+                TransformSpace::Local,
+            );
+
+            for has_scale in [true, false] {
+                clip.has_scale = has_scale;
+                let database = BitRateDatabase::new(&settings, &clip, num_transforms, num_samples);
+
+                let num_tracks_per_transform = if has_scale { 3 } else { 2 };
+                let num_cached_tracks =
+                    (num_transforms * num_tracks_per_transform * NUM_BIT_RATES_CACHED_PER_TRACK)
+                        as usize;
+                let num_cached_samples = num_cached_tracks * num_samples as usize;
+                assert_eq!(
+                    database.transforms.len(),
+                    num_transforms as usize,
+                    "{num_samples} samples, has scale: {has_scale}"
+                );
+                assert_eq!(
+                    database.valid.len(),
+                    num_cached_samples,
+                    "{num_samples} samples, has scale: {has_scale}"
+                );
+                assert_eq!(
+                    database.data.len(),
+                    num_cached_samples,
+                    "{num_samples} samples, has scale: {has_scale}"
+                );
+            }
+
+            // Without samples, the database is not used and allocates nothing
+            let database = BitRateDatabase::new(&settings, &clip, num_transforms, 0);
+            assert!(database.transforms.is_empty(), "{num_samples} samples");
+            assert!(database.valid.is_empty(), "{num_samples} samples");
+            assert!(database.data.is_empty(), "{num_samples} samples");
+        }
+    }
+}

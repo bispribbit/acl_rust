@@ -77,6 +77,20 @@ pub trait DecompressionSettings {
     fn are_extended_samples_supported() -> bool {
         true
     }
+
+    /// `database_settings_type::version_supported`: the database version to support, or
+    /// [`CompressedTracksVersion::NONE`] when databases are not supported (the default). Code
+    /// that reads from a database compiles away when they are not supported.
+    #[inline(always)]
+    fn database_version_supported() -> CompressedTracksVersion {
+        CompressedTracksVersion::NONE
+    }
+
+    /// `is_database_supported_impl`
+    #[inline(always)]
+    fn is_database_supported() -> bool {
+        Self::database_version_supported() != CompressedTracksVersion::NONE
+    }
 }
 
 /// `acl::decompression_settings`: supports every format and feature.
@@ -84,6 +98,18 @@ pub trait DecompressionSettings {
 pub struct AllFeaturesDecompressionSettings;
 
 impl DecompressionSettings for AllFeaturesDecompressionSettings {}
+
+/// Every format and feature, and databases (`debug_database_settings`): as
+/// `debug_transform_decompression_settings_with_db` of the ACL tools.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AllFeaturesWithDatabaseDecompressionSettings;
+
+impl DecompressionSettings for AllFeaturesWithDatabaseDecompressionSettings {
+    #[inline(always)]
+    fn database_version_supported() -> CompressedTracksVersion {
+        CompressedTracksVersion::ANY
+    }
+}
 
 /// `acl::default_scalar_decompression_settings`: scalar tracks only, without per-track rounding.
 #[derive(Clone, Copy, Debug, Default)]

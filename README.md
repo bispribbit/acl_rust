@@ -11,7 +11,7 @@ The compressed format is the same as in the C++ library, so a clip that the C++ 
 | Compressed format reader (`compressed_tracks`, format versions 7 to 13: ACL 2.0 and later; tested on 12 and 13) | Done |
 | RTM math used by decompression (SSE4.2, no FMA) | Done |
 | Transform decompression (`vqvf`, `vqf`, `vqsf`): seek, `decompress_tracks`, `decompress_track` | Done, bit-exact with C++ |
-| Database (streaming) decompression | Not yet |
+| Database (streaming): `build_database`, `split_database_bulk_data`, `strip_database_quality_tier`, database context and streamers, seek with a database | Done, bit-exact with C++ |
 | Scalar track decompression (`float1f` to `float4f`, `vector4f`, extended samples) | Done, bit-exact with C++ |
 | Compression | Not yet |
 
@@ -44,6 +44,7 @@ The build targets `x86-64-v2` (SSE4.2 and POPCNT, see `.cargo/config.toml`), whi
 
 - `dump` decompresses every clip at every key frame and every midpoint between key frames, with each of the four rounding policies. It also runs `decompress_track` on every track, then prints a hash of the output values.
 - `dump --all` does the same with the settings that support every format and feature, such as full-precision formats, per-track rounding and the `always` rotation normalization policy.
+- `dump --db` builds a database from each clip compressed with database support, then prints the hashes of the built clip and databases (1 MB and 4 KB chunks, split and stripped) and of the decompressed output with every tier inline and with the tiers streamed in and out. On the 53 transform regression clips of each database config, the output is identical.
 
 Results:
 

@@ -27,6 +27,7 @@
 mod animated_cache;
 mod constant_cache;
 pub(crate) mod context;
+pub mod database;
 pub(crate) mod scalar;
 pub mod settings;
 mod steps;
@@ -40,7 +41,8 @@ use constant_cache::ConstantTrackCache;
 use context::{PersistentContext, prefetch, transform_header};
 use scalar::ScalarContext;
 pub use settings::{
-    AllFeaturesDecompressionSettings, DecompressionSettings, DefaultScalarDecompressionSettings,
+    AllFeaturesDecompressionSettings, AllFeaturesWithDatabaseDecompressionSettings,
+    DecompressionSettings, DefaultScalarDecompressionSettings,
     DefaultTransformDecompressionSettings, RotationNormalizationPolicy,
 };
 use settings::{ScaleAdapter, TranslationAdapter};
@@ -48,11 +50,13 @@ use steps::SubTrackTypes;
 pub use track_writer::{DefaultSubTrackMode, PoseWriter, TrackWriter};
 
 use crate::core::bit_manip::{and_not, count_set_bits};
+use crate::core::compressed_database::CompressedDatabase;
 use crate::core::compressed_tracks::{CompressedTracks, NUM_SUB_TRACKS_PER_PACKED_ENTRY};
 use crate::core::types::{
     CompressedTracksVersion, SampleLoopingPolicy, SampleRoundingPolicy, TrackType,
 };
 use crate::math::{Quatf, Vector4f};
+use database::DatabaseContext;
 
 /// Why a decompression context cannot be initialized with a compressed track list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,8 +67,12 @@ pub enum InitializeError {
     UnsupportedVersion,
     /// The settings do not support the rotation, translation, or scale format.
     UnsupportedFormat,
-    /// The clip has samples stored in a database, which is not supported.
+    /// The clip has samples stored in a database, which the settings do not support.
     DatabaseNotSupported,
+    /// The database context is not initialized.
+    DatabaseNotInitialized,
+    /// The database does not contain the clip.
+    NotContainedInDatabase,
     /// The scalar tracks have extended samples and the settings do not support them.
     ExtendedSamplesNotSupported,
 }
@@ -79,7 +87,11 @@ impl fmt::Display for InitializeError {
             Self::UnsupportedFormat => {
                 "the decompression settings do not support a format of the clip"
             }
-            Self::DatabaseNotSupported => "clips with a database are not supported",
+            Self::DatabaseNotSupported => {
+                "the decompression settings do not support clips with a database"
+            }
+            Self::DatabaseNotInitialized => "the database context is not initialized",
+            Self::NotContainedInDatabase => "the database does not contain the clip",
             Self::ExtendedSamplesNotSupported => {
                 "the decompression settings do not support extended samples"
             }
@@ -174,6 +186,31 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
     /// # Errors
     /// When the settings do not support the track type or the compressed format.
     pub fn initialize(&mut self, tracks: CompressedTracks<'a>) -> Result<(), InitializeError> {
+        self.initialize_impl(tracks, None)
+    }
+
+    /// `initialize(tracks, database)`: binds the context to a compressed track list and the
+    /// database that holds its lower tiers. Seek before decompressing.
+    ///
+    /// # Errors
+    /// When the settings do not support the track type, the compressed format or databases,
+    /// when the database context is not initialized, or when it does not contain the clip.
+    pub fn initialize_with_database(
+        &mut self,
+        tracks: CompressedTracks<'a>,
+        database: &'a DatabaseContext<'_>,
+    ) -> Result<(), InitializeError> {
+        if !database.is_initialized() {
+            return Err(InitializeError::DatabaseNotInitialized);
+        }
+        self.initialize_impl(tracks, Some(database))
+    }
+
+    fn initialize_impl(
+        &mut self,
+        tracks: CompressedTracks<'a>,
+        database: Option<&'a DatabaseContext<'_>>,
+    ) -> Result<(), InitializeError> {
         let track_type = tracks.track_type();
         if !S::is_track_type_supported(track_type) {
             return Err(InitializeError::UnsupportedTrackType);
@@ -183,8 +220,13 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
         if version_supported != CompressedTracksVersion::ANY && version != version_supported {
             return Err(InitializeError::UnsupportedVersion);
         }
-        if tracks.has_database() {
+        if (tracks.has_database() || database.is_some()) && !S::is_database_supported() {
             return Err(InitializeError::DatabaseNotSupported);
+        }
+        if let Some(database) = database
+            && !database.contains(&tracks)
+        {
+            return Err(InitializeError::NotContainedInDatabase);
         }
 
         if track_type.is_transform() {
@@ -194,7 +236,8 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
             {
                 return Err(InitializeError::UnsupportedFormat);
             }
-            context::initialize::<S>(&mut self.context, &tracks);
+            let database = database.map(|database| (database.runtime(), database.db_hash()));
+            context::initialize::<S>(&mut self.context, &tracks, database);
         } else if !scalar::initialize::<S>(&mut self.scalar_context, &tracks) {
             return Err(InitializeError::ExtendedSamplesNotSupported);
         }
@@ -210,6 +253,115 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
 
     pub const fn compressed_tracks(&self) -> Option<CompressedTracks<'a>> {
         self.tracks
+    }
+
+    /// `relocated(tracks)`: rebinds the context to a compressed track list that moved in memory,
+    /// without re-initializing it. The context must not be bound to a database.
+    ///
+    /// Returns whether rebinding was successful.
+    #[must_use]
+    pub fn relocated(&mut self, tracks: CompressedTracks<'a>) -> bool {
+        self.relocated_impl(tracks, None)
+    }
+
+    /// `relocated(tracks, database)`: rebinds the context to a compressed track list and a
+    /// database context that moved in memory, without re-initializing it.
+    ///
+    /// Returns whether rebinding was successful.
+    #[must_use]
+    pub fn relocated_with_database(
+        &mut self,
+        tracks: CompressedTracks<'a>,
+        database: &'a DatabaseContext<'_>,
+    ) -> bool {
+        if !self.is_initialized() {
+            return false; // Not initialized, cannot be relocated
+        }
+        if !database.is_initialized() || !database.contains(&tracks) {
+            return false;
+        }
+        self.relocated_impl(tracks, Some(database))
+    }
+
+    /// `relocated_v0` (the scalar `relocated_v0` ignores the database).
+    fn relocated_impl(
+        &mut self,
+        tracks: CompressedTracks<'a>,
+        database: Option<&'a DatabaseContext<'_>>,
+    ) -> bool {
+        let Some(bound_tracks) = self.tracks else {
+            return false; // Not initialized, cannot be relocated
+        };
+        let version_supported = S::version_supported();
+        if version_supported != CompressedTracksVersion::ANY
+            && tracks.version() != version_supported
+        {
+            return false;
+        }
+        if self.uses_scalar_path() {
+            if bound_tracks.hash() != tracks.hash() {
+                return false; // Hash is different, this instance did not relocate, it is different
+            }
+            self.scalar_context.tracks = tracks.as_ptr();
+            // Reset the sample time to force seek() to be called again
+            self.scalar_context.sample_time = -1.0;
+        } else {
+            if self.context.tracks_hash != tracks.hash() {
+                return false; // Hash is different, this instance did not relocate, it is different
+            }
+            let db_hash = database.map_or(0, DatabaseContext::db_hash);
+            if self.context.db_hash != db_hash {
+                return false; // Hash is different, this instance did not relocate, it is different
+            }
+
+            // The instances are identical and might have relocated, update our metadata
+            self.context.tracks = tracks.as_ptr();
+            self.context.db = database.map_or(core::ptr::null(), |database| {
+                core::ptr::from_ref(database.runtime())
+            });
+
+            // Reset the sample time to force seek() to be called again.
+            // The context otherwise contains pointers within the tracks and database instances
+            // that are populated during seek.
+            self.context.sample_time = -1.0;
+        }
+        self.tracks = Some(tracks);
+        true
+    }
+
+    /// `is_bound_to(tracks)`: whether the context is bound to the compressed track list.
+    pub fn is_bound_to(&self, tracks: &CompressedTracks<'_>) -> bool {
+        let Some(bound_tracks) = self.tracks else {
+            return false;
+        };
+        if !core::ptr::eq(bound_tracks.as_ptr(), tracks.as_ptr()) {
+            return false; // Different pointer, no guarantees
+        }
+        // Must be bound to it if the hash is the same
+        bound_tracks.hash() == tracks.hash()
+    }
+
+    /// `is_dirty`: whether the context is not bound to the compressed track list.
+    pub fn is_dirty(&self, tracks: &CompressedTracks<'_>) -> bool {
+        !self.is_bound_to(tracks)
+    }
+
+    /// `is_bound_to(database)`: whether the context is bound to the compressed database.
+    pub fn is_bound_to_database(&self, database: &CompressedDatabase<'_>) -> bool {
+        if !self.is_initialized() || self.uses_scalar_path() {
+            return false; // Not bound to anything when not initialized
+        }
+        let db = self.context.db;
+        if db.is_null() {
+            return false; // Not bound to any database
+        }
+        // SAFETY: the database context outlives the borrow of this context, `'a`.
+        let database_address = unsafe { (*db).database_address };
+        if database_address != database.as_ptr() as usize {
+            return false; // Different pointer, no guarantees
+        }
+        // Must be bound to it if the hash is the same
+        self.context.db_hash == database.hash()
     }
 
     /// The looping policy used when seeking.

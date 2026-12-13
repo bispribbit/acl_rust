@@ -1,6 +1,6 @@
 // C++ reference harness for the Rust port. See README.md in this directory.
 //
-//   acl_cpp_reference dump [--all] <clip.acl | dir>...    prints a hash of the decompressed output per clip
+//   acl_cpp_reference dump [--all | --db] <clip.acl | dir>...    prints a hash of the decompressed output per clip
 //   acl_cpp_reference bench [--cold] <clip.acl | dir>...   prints decompression times per clip
 //
 // The Rust acl_bench tool has the same commands with the same output: keep both in sync.
@@ -12,6 +12,8 @@
 #include <acl/io/clip_reader.h>
 #include <acl/compression/convert.h>
 #include <acl/compression/compress.h>
+#include <acl/decompression/database/database.h>
+#include <acl/decompression/database/impl/debug_database_streamer.h>
 
 #include <rtm/quatf.h>
 #include <rtm/vector4f.h>
@@ -164,36 +166,20 @@ namespace
 		return times;
 	}
 
-	template<class decompression_settings_type>
-	int dump(const std::vector<fs::path>& clips)
+	// The hashes of dump: of every pose at every sample time and rounding policy, and of every track decompressed
+	// alone at every sample time.
+	struct dump_hashes
+	{
+		uint64_t pose[4];	// One per rounding policy: none, floor, ceil, nearest
+		uint64_t track;
+	};
+
+	template<class decompression_context_type>
+	dump_hashes hash_decompression(decompression_context_type& context, const acl::compressed_tracks& tracks)
 	{
 		const acl::sample_rounding_policy policies[] = { acl::sample_rounding_policy::none, acl::sample_rounding_policy::floor,
 			acl::sample_rounding_policy::ceil, acl::sample_rounding_policy::nearest };
-
-		for (const fs::path& path : clips)
 		{
-			clip_buffer clip;
-			if (!load_clip(path, clip))
-			{
-				std::printf("%s invalid\n", path.stem().string().c_str());
-				continue;
-			}
-
-			const acl::compressed_tracks& tracks = *clip.tracks;
-			if (tracks.has_database() || !decompression_settings_type::is_track_type_supported(tracks.get_track_type()))
-			{
-				// The Rust port does not support databases yet, and the settings select the track types
-				std::printf("%s unsupported\n", path.stem().string().c_str());
-				continue;
-			}
-
-			acl::decompression_context<decompression_settings_type> context;
-			if (!context.initialize(tracks))
-			{
-				std::printf("%s unsupported\n", path.stem().string().c_str());
-				continue;
-			}
-
 			const uint32_t num_tracks = tracks.get_num_tracks();
 			const std::vector<float> times = dump_sample_times(tracks);
 			const bool is_transform = acl::acl_impl::is_transform_track_type(tracks.get_track_type());
@@ -234,10 +220,203 @@ namespace
 				}
 			}
 
+			return dump_hashes{ { pose_hashes[0].value, pose_hashes[1].value, pose_hashes[2].value, pose_hashes[3].value }, track_hash.value };
+		}
+	}
+
+	template<class decompression_settings_type>
+	int dump(const std::vector<fs::path>& clips)
+	{
+		for (const fs::path& path : clips)
+		{
+			clip_buffer clip;
+			if (!load_clip(path, clip))
+			{
+				std::printf("%s invalid\n", path.stem().string().c_str());
+				continue;
+			}
+
+			const acl::compressed_tracks& tracks = *clip.tracks;
+			if (tracks.has_database() || !decompression_settings_type::is_track_type_supported(tracks.get_track_type()))
+			{
+				// Clips with a database are bound to it (see dump --db), and the settings select the track types
+				std::printf("%s unsupported\n", path.stem().string().c_str());
+				continue;
+			}
+
+			acl::decompression_context<decompression_settings_type> context;
+			if (!context.initialize(tracks))
+			{
+				std::printf("%s unsupported\n", path.stem().string().c_str());
+				continue;
+			}
+
+			const dump_hashes hashes = hash_decompression(context, tracks);
 			std::printf("%s %016llx %016llx %016llx %016llx %016llx\n", path.stem().string().c_str(),
-				(unsigned long long)pose_hashes[0].value, (unsigned long long)pose_hashes[1].value,
-				(unsigned long long)pose_hashes[2].value, (unsigned long long)pose_hashes[3].value,
-				(unsigned long long)track_hash.value);
+				(unsigned long long)hashes.pose[0], (unsigned long long)hashes.pose[1], (unsigned long long)hashes.pose[2],
+				(unsigned long long)hashes.pose[3], (unsigned long long)hashes.track);
+		}
+		return 0;
+	}
+
+	// The settings of dump --db: every format and feature, and databases
+	struct db_decompression_settings : public acl::decompression_settings
+	{
+		using database_settings_type = acl::debug_database_settings;
+	};
+
+	// The hashes of hash_decompression after a seek that forces the next one: the streamed tiers might have
+	// changed since the last seek.
+	dump_hashes hash_db_decompression(acl::decompression_context<db_decompression_settings>& context, const acl::compressed_tracks& tracks)
+	{
+		context.seek(-1.0F, acl::sample_rounding_policy::per_track);
+		return hash_decompression(context, tracks);
+	}
+
+	// dump --db: builds a database from each clip (compressed with database support) and prints the hashes of the
+	// built clip and database, then the hashes of dump with every tier inline, and streamed with nothing in,
+	// the medium tier in, both tiers in, and the lowest tier only. A second database with 4 KB chunks is built, and its
+	// tiers are streamed in one chunk at a time.
+	// The hashes of its split database and of the databases without each tier follow.
+	int dump_db(const std::vector<fs::path>& clips)
+	{
+		acl::ansi_allocator allocator;
+
+		for (const fs::path& path : clips)
+		{
+			const std::string name = path.stem().string();
+			clip_buffer clip;
+			if (!load_clip(path, clip))
+			{
+				std::printf("%s invalid\n", name.c_str());
+				continue;
+			}
+
+			const acl::compressed_tracks& tracks = *clip.tracks;
+			if (!acl::acl_impl::is_transform_track_type(tracks.get_track_type()) || tracks.get_num_samples_per_track() == 0)
+			{
+				std::printf("%s unsupported\n", name.c_str());
+				continue;
+			}
+
+			// Every tier holds keyframes
+			acl::compression_database_settings settings;
+			settings.medium_importance_tier_proportion = 0.3F;
+			settings.low_importance_tier_proportion = 0.3F;
+
+			const acl::compressed_tracks* input_tracks[1] = { &tracks };
+			acl::compressed_tracks* db_tracks_list[1] = { nullptr };
+			acl::compressed_database* db = nullptr;
+			if (!acl::build_database(allocator, settings, &input_tracks[0], 1, db_tracks_list, db).empty())
+			{
+				std::printf("%s unsupported\n", name.c_str());
+				continue;
+			}
+			const acl::compressed_tracks& db_tracks = *db_tracks_list[0];
+
+			std::vector<dump_hashes> hashes;
+
+			// Every tier inline
+			{
+				acl::database_context<acl::debug_database_settings> db_context;
+				acl::decompression_context<db_decompression_settings> context;
+				if (!db_context.initialize(allocator, *db) || !context.initialize(db_tracks, db_context))
+				{
+					std::fprintf(stderr, "%s: cannot initialize the database context\n", name.c_str());
+					return 1;
+				}
+				hashes.push_back(hash_db_decompression(context, db_tracks));
+			}
+
+			// Streamed
+			acl::compressed_database* split_db = nullptr;
+			uint8_t* bulk_data_medium = nullptr;
+			uint8_t* bulk_data_low = nullptr;
+			if (!acl::split_database_bulk_data(allocator, *db, split_db, bulk_data_medium, bulk_data_low).empty())
+			{
+				std::fprintf(stderr, "%s: cannot split the database\n", name.c_str());
+				return 1;
+			}
+			{
+				acl::debug_database_streamer medium_streamer(allocator, bulk_data_medium, split_db->get_bulk_data_size(acl::quality_tier::medium_importance));
+				acl::debug_database_streamer low_streamer(allocator, bulk_data_low, split_db->get_bulk_data_size(acl::quality_tier::lowest_importance));
+				acl::database_context<acl::debug_database_settings> db_context;
+				acl::decompression_context<db_decompression_settings> context;
+				if (!db_context.initialize(allocator, *split_db, medium_streamer, low_streamer) || !context.initialize(db_tracks, db_context))
+				{
+					std::fprintf(stderr, "%s: cannot initialize the database context\n", name.c_str());
+					return 1;
+				}
+				hashes.push_back(hash_db_decompression(context, db_tracks));
+				(void)db_context.stream_in(acl::quality_tier::medium_importance);
+				hashes.push_back(hash_db_decompression(context, db_tracks));
+				(void)db_context.stream_in(acl::quality_tier::lowest_importance);
+				hashes.push_back(hash_db_decompression(context, db_tracks));
+				(void)db_context.stream_out(acl::quality_tier::medium_importance);
+				hashes.push_back(hash_db_decompression(context, db_tracks));
+			}
+
+			// Small chunks: the tiers span several chunks, streamed in one chunk at a time
+			acl::compression_database_settings small_settings = settings;
+			small_settings.max_chunk_size = 4 * 1024;
+			acl::compressed_tracks* small_tracks_list[1] = { nullptr };
+			acl::compressed_database* small_db = nullptr;
+			acl::compressed_database* small_split_db = nullptr;
+			uint8_t* small_bulk_data_medium = nullptr;
+			uint8_t* small_bulk_data_low = nullptr;
+			if (!acl::build_database(allocator, small_settings, &input_tracks[0], 1, small_tracks_list, small_db).empty()
+				|| !acl::split_database_bulk_data(allocator, *small_db, small_split_db, small_bulk_data_medium, small_bulk_data_low).empty())
+			{
+				std::fprintf(stderr, "%s: cannot build the database\n", name.c_str());
+				return 1;
+			}
+			{
+				const acl::compressed_tracks& small_tracks = *small_tracks_list[0];
+				acl::debug_database_streamer medium_streamer(allocator, small_bulk_data_medium, small_split_db->get_bulk_data_size(acl::quality_tier::medium_importance));
+				acl::debug_database_streamer low_streamer(allocator, small_bulk_data_low, small_split_db->get_bulk_data_size(acl::quality_tier::lowest_importance));
+				acl::database_context<acl::debug_database_settings> db_context;
+				acl::decompression_context<db_decompression_settings> context;
+				if (!db_context.initialize(allocator, *small_split_db, medium_streamer, low_streamer) || !context.initialize(small_tracks, db_context))
+				{
+					std::fprintf(stderr, "%s: cannot initialize the database context\n", name.c_str());
+					return 1;
+				}
+				(void)db_context.stream_in(acl::quality_tier::medium_importance, 1);
+				hashes.push_back(hash_db_decompression(context, small_tracks));
+				(void)db_context.stream_in(acl::quality_tier::lowest_importance, 1);
+				hashes.push_back(hash_db_decompression(context, small_tracks));
+			}
+
+			std::printf("%s %08x %08x %08x %u %u", name.c_str(), db_tracks.get_hash(), db->get_hash(), small_db->get_hash(),
+				small_db->get_num_chunks(acl::quality_tier::medium_importance), small_db->get_num_chunks(acl::quality_tier::lowest_importance));
+			// The split and stripped databases of the 4 KB chunk database, - for an empty tier
+			std::printf(" %08x", small_split_db->get_hash());
+			for (const acl::quality_tier tier : { acl::quality_tier::medium_importance, acl::quality_tier::lowest_importance })
+			{
+				acl::compressed_database* stripped_db = nullptr;
+				if (acl::strip_database_quality_tier(allocator, *small_db, tier, stripped_db).empty())
+				{
+					std::printf(" %08x", stripped_db->get_hash());
+					allocator.deallocate(stripped_db, stripped_db->get_size());
+				}
+				else
+					std::printf(" -");
+			}
+			for (const dump_hashes& hash : hashes)
+				std::printf(" %016llx %016llx %016llx %016llx %016llx", (unsigned long long)hash.pose[0], (unsigned long long)hash.pose[1],
+					(unsigned long long)hash.pose[2], (unsigned long long)hash.pose[3], (unsigned long long)hash.track);
+			std::printf("\n");
+
+			allocator.deallocate(small_bulk_data_medium, small_split_db->get_bulk_data_size(acl::quality_tier::medium_importance));
+			allocator.deallocate(small_bulk_data_low, small_split_db->get_bulk_data_size(acl::quality_tier::lowest_importance));
+			allocator.deallocate(small_split_db, small_split_db->get_size());
+			allocator.deallocate(small_tracks_list[0], small_tracks_list[0]->get_size());
+			allocator.deallocate(small_db, small_db->get_size());
+			allocator.deallocate(bulk_data_medium, split_db->get_bulk_data_size(acl::quality_tier::medium_importance));
+			allocator.deallocate(bulk_data_low, split_db->get_bulk_data_size(acl::quality_tier::lowest_importance));
+			allocator.deallocate(split_db, split_db->get_size());
+			allocator.deallocate(db_tracks_list[0], db_tracks_list[0]->get_size());
+			allocator.deallocate(db, db->get_size());
 		}
 		return 0;
 	}
@@ -685,6 +864,9 @@ int main(int argc, char** argv)
 	if (argc >= 3 && std::strcmp(argv[1], "dump") == 0)
 	{
 		// --all: the settings that support every format and feature, instead of the defaults
+		// --db: builds a database from each clip, see dump_db
+		if (std::strcmp(argv[2], "--db") == 0)
+			return dump_db(collect_clips(argc, argv, 3));
 		if (std::strcmp(argv[2], "--all") == 0)
 			return dump<acl::decompression_settings>(collect_clips(argc, argv, 3));
 		return dump<acl::default_transform_decompression_settings>(collect_clips(argc, argv, 2));

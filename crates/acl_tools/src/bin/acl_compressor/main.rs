@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod validate;
+mod validate_database;
 
 use acl::compression::convert_to_track_array;
 use acl::compression::settings::{rotation_format_from_name, vector_format_from_name};
@@ -750,7 +751,14 @@ fn run(mut options: Options) -> anyhow::Result<()> {
                 let tracks1 = CompressedTracks::new(buffer1.as_bytes(), true)
                     .map_err(|err| anyhow!("Compressed tracks are invalid: {err:?}"))?;
                 anyhow::ensure!(tracks.hash() != tracks1.hash(), "Hashes should not match");
-                _ = database_settings; // TODO: validate_db once the database is ported
+                validate_database::validate_db(
+                    &transform_tracks,
+                    transform_base,
+                    &database_settings,
+                    &settings,
+                    tracks,
+                    tracks1,
+                )?;
             }
         } else {
             validate::validate_accuracy_scalars(
