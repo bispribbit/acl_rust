@@ -2,8 +2,8 @@
 
 use core::fmt;
 
-use acl::core::{AlignedBuffer, CompressedTracks, CompressedTracksError, SampleLoopingPolicy};
-use acl::decompression::{
+use acl_core::{AlignedBuffer, CompressedTracks, CompressedTracksError, SampleLoopingPolicy};
+use acl_decompression::{
     AllFeaturesDecompressionSettings, DecompressionContext, DefaultTransformDecompressionSettings,
     InitializeError,
 };
@@ -136,7 +136,7 @@ impl AclClip {
     /// The parent of a track, or `None` for a root track or when the clip has no parent indices.
     pub fn parent_track_index(&self, track_index: u32) -> Option<u32> {
         let parent = self.tracks().parent_track_index(track_index);
-        (parent != acl::core::INVALID_TRACK_INDEX).then_some(parent)
+        (parent != acl_core::INVALID_TRACK_INDEX).then_some(parent)
     }
 }
 

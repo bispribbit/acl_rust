@@ -17,21 +17,21 @@ use core::time::Duration;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use acl::compression::{
+use acl_compression::{
     CompressionDatabaseSettings, build_database, split_database_bulk_data,
     strip_database_quality_tier,
 };
-use acl::core::{
+use acl_core::math::{Quatf, Vector4f};
+use acl_core::{
     AlignedBuffer, CompressedDatabase, CompressedTracks, QualityTier, SampleLoopingPolicy,
     SampleRoundingPolicy,
 };
-use acl::decompression::database::{DatabaseContext, DebugDatabaseStreamer};
-use acl::decompression::{
+use acl_decompression::database::{DatabaseContext, DebugDatabaseStreamer};
+use acl_decompression::{
     AllFeaturesDecompressionSettings, AllFeaturesWithDatabaseDecompressionSettings,
     DecompressionContext, DecompressionSettings, DefaultTransformDecompressionSettings, PoseWriter,
     TrackWriter,
 };
-use acl::math::{Quatf, Vector4f};
 use anyhow::{Context as _, anyhow, bail};
 
 type Context<'a> = DecompressionContext<'a, DefaultTransformDecompressionSettings>;

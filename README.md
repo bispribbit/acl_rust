@@ -25,15 +25,14 @@ The library is split as the directories of the C++ library, so that a game ships
 | [`acl_core`](crates/acl_core) | Math, compressed formats (`compressed_tracks`, `compressed_database`), shared types | Optional (`no_std` + `alloc`) |
 | [`acl_decompression`](crates/acl_decompression) | Decompression and database streaming: the runtime | Optional (`no_std` + `alloc`) |
 | [`acl_compression`](crates/acl_compression) | Compression, database building, peak memory estimate, SJSON clip reader and writer (`io`) | Required |
-| [`acl`](crates/acl) | Re-exports the three as `acl::core`, `acl::math`, `acl::decompression`, `acl::compression` and `acl::io` | Default features `std` and `compression`; without them, only the `no_std` runtime |
 
-A game depends on `acl_decompression` (or `acl` with `default-features = false`), and its tools on `acl_compression` (or `acl`).
+A game depends on `acl_core` and `acl_decompression` (with `default-features = false` for `no_std`), and its tools also on `acl_compression`.
 
 ## Usage
 
 ```rust
-use acl::core::{AlignedBuffer, CompressedTracks, SampleRoundingPolicy};
-use acl::decompression::{DecompressionContext, DefaultTransformDecompressionSettings, PoseWriter};
+use acl_core::{AlignedBuffer, CompressedTracks, SampleRoundingPolicy};
+use acl_decompression::{DecompressionContext, DefaultTransformDecompressionSettings, PoseWriter};
 
 let buffer = AlignedBuffer::from_bytes(&std::fs::read("clip.acl")?);
 let tracks = CompressedTracks::new(buffer.as_bytes(), false)?;
@@ -50,11 +49,11 @@ As in C++, `TrackWriter` lets you write the output straight into your own pose f
 
 The runtime (`acl_core` and `acl_decompression`) is `no_std` and needs only `alloc`. Its default `std` feature only makes it use the `std` float functions. Without that feature, it uses SSE4.1 instructions on x86-64, or the `libm` crate on other targets. These functions are exactly rounded, so the output is the same with or without `std`.
 
-The build targets `x86-64-v2` (SSE4.2 and POPCNT, see `.cargo/config.toml`), which is the instruction set of ACL's `ACL_ISA_LEVEL=v2`. With `-C target-cpu=x86-64-v3` (AVX2, FMA, BMI1, BMI2 and LZCNT), as ACL's `ACL_ISA_LEVEL=v3`, `acl` unpacks constant rotations with the arithmetic of the C++ AVX code path, which gives other poses than v2. FMA is never used where the C++ source does not ask for it. CI compares this build with C++ built at v3. Build C++ with `-march=x86-64-v2` or `-march=x86-64-v3` to compare: some compilers default to a higher level (GCC on Ubuntu 26.04 defaults to x86-64-v3), and AVX alone changes the output of C++ ACL. At the same level, g++, clang++ and MSVC give the same output.
+The build targets `x86-64-v2` (SSE4.2 and POPCNT, see `.cargo/config.toml`), which is the instruction set of ACL's `ACL_ISA_LEVEL=v2`. With `-C target-cpu=x86-64-v3` (AVX2, FMA, BMI1, BMI2 and LZCNT), as ACL's `ACL_ISA_LEVEL=v3`, the library unpacks constant rotations with the arithmetic of the C++ AVX code path, which gives other poses than v2. FMA is never used where the C++ source does not ask for it. CI compares this build with C++ built at v3. Build C++ with `-march=x86-64-v2` or `-march=x86-64-v3` to compare: some compilers default to a higher level (GCC on Ubuntu 26.04 defaults to x86-64-v3), and AVX alone changes the output of C++ ACL. At the same level, g++, clang++ and MSVC give the same output.
 
 ## Platforms
 
-The C++ library computes in a different order on each SIMD instruction set, so its output differs between platforms. `acl` follows the C++ code path of its target (see `crates/acl_core/build.rs`), and CI compares each one with the C++ library built for it:
+The C++ library computes in a different order on each SIMD instruction set, so its output differs between platforms. The library follows the C++ code path of its target (see `crates/acl_core/build.rs`), and CI compares each one with the C++ library built for it:
 
 | Target | C++ code path | Compared with |
 | --- | --- | --- |
@@ -66,7 +65,7 @@ The C++ library computes in a different order on each SIMD instruction set, so i
 
 The environment variable `ACL_SIMD_FLAVOR` (`sse`, `neon64`, `neon`, `wasm` or `scalar`) runs the code path of another platform, for instance to check the ARM64 output on an x86-64 machine.
 
-On ARM64 the C++ output also depends on the compiler. RTM's `#pragma float_control(precise, on)` turns floating point contraction on under clang, even with `-ffp-contract=off`: clang fuses the multiply and add of each expression in RTM's scalar code (`scalar_neg_mul_sub`, thus `scalar_lerp`, and the ARM64 `quat_mul_vector3`), and GCC does not. Clang builds every Android and Apple program, thus `acl` fuses them as clang does. Build with the environment variable `ACL_FP_CONTRACT=off` to get the output of C++ ACL built with GCC.
+On ARM64 the C++ output also depends on the compiler. RTM's `#pragma float_control(precise, on)` turns floating point contraction on under clang, even with `-ffp-contract=off`: clang fuses the multiply and add of each expression in RTM's scalar code (`scalar_neg_mul_sub`, thus `scalar_lerp`, and the ARM64 `quat_mul_vector3`), and GCC does not. Clang builds every Android and Apple program, thus the library fuses them as clang does. Build with the environment variable `ACL_FP_CONTRACT=off` to get the output of C++ ACL built with GCC.
 
 ## Validation against the C++ library
 

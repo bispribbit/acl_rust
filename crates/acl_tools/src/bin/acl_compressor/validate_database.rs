@@ -7,16 +7,16 @@
     reason = "the validation of the C++ tool compares these values exactly"
 )]
 
-use acl::compression::{
+use acl_compression::{
     CompressionDatabaseSettings, CompressionSettings, TrackArray, TrackSamples, TransformBase,
     build_database, calculate_compression_error, split_database_bulk_data,
     strip_database_quality_tier,
 };
-use acl::core::{AlignedBuffer, CompressedDatabase, CompressedTracks, QualityTier, TrackType};
-use acl::decompression::database::{
+use acl_core::{AlignedBuffer, CompressedDatabase, CompressedTracks, QualityTier, TrackType};
+use acl_decompression::database::{
     DatabaseContext, DatabaseStreamRequestResult, DatabaseStreamer, DebugDatabaseStreamer,
 };
-use acl::decompression::{AllFeaturesWithDatabaseDecompressionSettings, DecompressionContext};
+use acl_decompression::{AllFeaturesWithDatabaseDecompressionSettings, DecompressionContext};
 use anyhow::{anyhow, ensure};
 
 /// `decompression_context<debug_transform_decompression_settings_with_db>`

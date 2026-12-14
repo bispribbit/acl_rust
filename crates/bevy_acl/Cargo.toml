@@ -1,7 +1,7 @@
 [package]
 name = "bevy_acl"
 version = "0.1.0"
-description = "Unofficial Bevy integration of acl, a Rust port of the Animation Compression Library: plays compressed transform tracks on entity Transforms. Not affiliated with the Bevy or ACL projects."
+description = "Unofficial Bevy integration of acl_decompression, a Rust port of the Animation Compression Library: plays compressed transform tracks on entity Transforms. Not affiliated with the Bevy or ACL projects."
 readme = "README.md"
 keywords = ["bevy", "animation", "compression", "acl", "gamedev"]
 categories = ["game-development", "compression"]
@@ -14,11 +14,12 @@ workspace = true
 
 [dependencies]
 # The runtime only: compression is for the example and the tests
-acl = { workspace = true, default-features = false, features = ["std"] }
+acl_core = { workspace = true, features = ["std"] }
+acl_decompression = { workspace = true, features = ["std"] }
 bevy = { version = "0.20.1", default-features = false, features = ["std", "bevy_asset", "bevy_log"] }
 
 [dev-dependencies]
-acl.workspace = true
+acl_compression.workspace = true
 bevy = { version = "0.20.1", default-features = false, features = [
     "default_app",
     "std",

@@ -10,5 +10,7 @@ publish = false
 workspace = true
 
 [dependencies]
-acl.workspace = true
+acl_core = { workspace = true, features = ["std"] }
+acl_decompression = { workspace = true, features = ["std"] }
+acl_compression.workspace = true
 anyhow.workspace = true

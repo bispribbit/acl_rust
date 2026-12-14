@@ -4,19 +4,19 @@
     reason = "the validation of the C++ tool compares these values exactly"
 )]
 
-use acl::compression::{
+use acl_compression::{
     CompressionSettings, TrackArray, TrackSamples, TransformBase, calculate_compression_error,
     convert_to_track_array, convert_track_list,
 };
-use acl::core::time_utils::calculate_num_samples;
-use acl::core::{
+use acl_core::math::transform::Vqvf;
+use acl_core::math::{Quatf, Vector4f};
+use acl_core::time_utils::calculate_num_samples;
+use acl_core::{
     AlignedBuffer, CompressedTracks, INVALID_TRACK_INDEX, SampleRoundingPolicy, TrackType,
 };
-use acl::decompression::{
+use acl_decompression::{
     AllFeaturesDecompressionSettings, DecompressionContext, DefaultSubTrackMode, TrackWriter,
 };
-use acl::math::transform::Vqvf;
-use acl::math::{Quatf, Vector4f};
 use anyhow::{Context as _, anyhow, bail, ensure};
 
 type Context<'a> = DecompressionContext<'a, AllFeaturesDecompressionSettings>;

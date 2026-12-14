@@ -13,13 +13,13 @@
 
 use std::path::{Path, PathBuf};
 
-use acl::compression::{
+use acl_compression::{
     CompressionMetadataSettings, CompressionSettings, Track, TrackArray, TrackDescTransform,
     compress_track_list,
 };
-use acl::core::{INVALID_TRACK_INDEX, SampleLoopingPolicy};
-use acl::math::transform::Vqvf;
-use acl::math::{Quatf, Vector4f};
+use acl_core::math::transform::Vqvf;
+use acl_core::math::{Quatf, Vector4f};
+use acl_core::{INVALID_TRACK_INDEX, SampleLoopingPolicy};
 use bevy::asset::AssetPlugin;
 use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::prelude::*;

@@ -1,11 +1,11 @@
 //! The [`AclPlayer`] component and the systems that play it.
 
-use acl::core::{SampleLoopingPolicy, SampleRoundingPolicy};
-use acl::decompression::{
+use acl_core::math::{Quatf, Vector4f};
+use acl_core::{SampleLoopingPolicy, SampleRoundingPolicy};
+use acl_decompression::{
     AllFeaturesDecompressionSettings, DecompressionContext, DecompressionSettings,
     DefaultTransformDecompressionSettings, TrackWriter,
 };
-use acl::math::{Quatf, Vector4f};
 use bevy::asset::{Assets, Handle};
 use bevy::ecs::change_detection::DetectChangesMut;
 use bevy::ecs::entity::Entity;

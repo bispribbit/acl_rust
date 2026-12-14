@@ -12,9 +12,11 @@ use std::process::ExitCode;
 mod validate;
 mod validate_database;
 
-use acl::compression::convert_to_track_array;
-use acl::compression::settings::{rotation_format_from_name, vector_format_from_name};
-use acl::compression::{
+use acl_compression::convert_to_track_array;
+use acl_compression::io::sjson::Parser as SjsonParser;
+use acl_compression::io::{ClipReader, SjsonFileType};
+use acl_compression::settings::{rotation_format_from_name, vector_format_from_name};
+use acl_compression::{
     AdditiveClipFormat, CompressionDatabaseSettings, CompressionKeyframeStrippingSettings,
     CompressionLevel, CompressionSettings, PreProcessActions, PreProcessPrecisionPolicy,
     PreProcessSettings, ScalarFormat, Track, TrackArray, TrackDescTransform, TrackSamples,
@@ -23,11 +25,9 @@ use acl::compression::{
     convert_pose_to_space, convert_to_additive0, convert_to_additive1, convert_to_relative,
     pre_process_track_list,
 };
-use acl::core::{AlignedBuffer, CompressedTracks, RotationFormat, TrackType, VectorFormat};
-use acl::io::sjson::Parser as SjsonParser;
-use acl::io::{ClipReader, SjsonFileType};
-use acl::math::Vector4f;
-use acl::math::transform::{Vqf, Vqsf, Vqvf};
+use acl_core::math::Vector4f;
+use acl_core::math::transform::{Vqf, Vqsf, Vqvf};
+use acl_core::{AlignedBuffer, CompressedTracks, RotationFormat, TrackType, VectorFormat};
 use anyhow::{Context as _, anyhow, bail};
 use clap::Parser;
 

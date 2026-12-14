@@ -23,7 +23,7 @@ pub use player::{AclPlayer, sample_clip};
 pub use targets::{AclTrackTargets, map_tracks_by_name};
 
 /// Re-exported so the looping policy of [`AclPlayer`] needs no direct `acl` dependency.
-pub use acl::core::SampleLoopingPolicy;
+pub use acl_core::SampleLoopingPolicy;
 
 use bevy::app::{App, Plugin, PostUpdate};
 use bevy::asset::AssetApp;

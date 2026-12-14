@@ -1,6 +1,6 @@
 # bevy_acl
 
-**Unofficial community crate.** `bevy_acl` is not affiliated with or endorsed by the [Bevy](https://bevy.org) project, or by Nicholas Frechette and the [Animation Compression Library](https://github.com/nfrechette/acl) (ACL) project. It integrates `acl`, a third-party Rust port of ACL v2.2.0 that lives in this repository, with the Bevy game engine.
+**Unofficial community crate.** `bevy_acl` is not affiliated with or endorsed by the [Bevy](https://bevy.org) project, or by Nicholas Frechette and the [Animation Compression Library](https://github.com/nfrechette/acl) (ACL) project. It integrates `acl_decompression`, part of a third-party Rust port of ACL v2.2.0 that lives in this repository, with the Bevy game engine.
 
 It plays back ACL-compressed transform tracks (`.acl` files) on the `Transform` of Bevy entities.
 

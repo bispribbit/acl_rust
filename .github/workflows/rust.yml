@@ -35,47 +35,47 @@ jobs:
     - name: Cargo Test
       run: cargo test --all-features --all-targets
 
-    # The runtime (acl_core, acl_decompression, and acl without its default features) is `no_std`:
+    # The runtime (acl_core and acl_decompression) is `no_std`:
     # it needs only `alloc`. Compression needs `std`.
     - name: Cargo Clippy (runtime, no_std)
-      run: cargo clippy -p acl_core -p acl_decompression -p acl --no-default-features --all-targets -- -D warnings
+      run: cargo clippy -p acl_core -p acl_decompression --no-default-features --all-targets -- -D warnings
 
     - name: Cargo Test (runtime, no_std)
-      run: cargo test -p acl_core -p acl_decompression -p acl --no-default-features --all-targets
+      run: cargo test -p acl_core -p acl_decompression --no-default-features --all-targets
 
     # Without SSE4.1 the library uses its scalar code paths, and `libm` when `std` is off
     - name: Cargo Clippy (no SSE4.1)
       env:
         RUSTFLAGS: -C target-cpu=x86-64
       run: |
-        cargo clippy -p acl_core -p acl_decompression -p acl_compression -p acl --all-targets -- -D warnings
-        cargo clippy -p acl_core -p acl_decompression -p acl --no-default-features --all-targets -- -D warnings
+        cargo clippy -p acl_core -p acl_decompression -p acl_compression --all-targets -- -D warnings
+        cargo clippy -p acl_core -p acl_decompression --no-default-features --all-targets -- -D warnings
 
     - name: Cargo Test (no SSE4.1)
       env:
         RUSTFLAGS: -C target-cpu=x86-64
       run: |
-        cargo test -p acl_core -p acl_decompression -p acl_compression -p acl --all-targets
-        cargo test -p acl_core -p acl_decompression -p acl --no-default-features --all-targets
+        cargo test -p acl_core -p acl_decompression -p acl_compression --all-targets
+        cargo test -p acl_core -p acl_decompression --no-default-features --all-targets
 
     # With AVX (x86-64-v3) the library unpacks constant rotations as C++ does with AVX
     - name: Cargo Clippy (x86-64-v3)
       env:
         RUSTFLAGS: -C target-cpu=x86-64-v3
       run: |
-        cargo clippy -p acl_core -p acl_decompression -p acl_compression -p acl --all-targets -- -D warnings
-        cargo clippy -p acl_core -p acl_decompression -p acl --no-default-features --all-targets -- -D warnings
+        cargo clippy -p acl_core -p acl_decompression -p acl_compression --all-targets -- -D warnings
+        cargo clippy -p acl_core -p acl_decompression --no-default-features --all-targets -- -D warnings
 
     # The algorithms of the other SIMD flavors (ARM64, 32-bit ARM, WebAssembly, no intrinsics) on
     # x86-64, see crates/acl_core/build.rs
     - name: Cargo Clippy (other SIMD flavors)
       run: |
         for flavor in neon64 neon wasm scalar; do
-          ACL_SIMD_FLAVOR=$flavor cargo clippy -p acl_core -p acl_decompression -p acl_compression -p acl --all-targets -- -D warnings
-          ACL_SIMD_FLAVOR=$flavor cargo clippy -p acl_core -p acl_decompression -p acl --no-default-features --all-targets -- -D warnings
+          ACL_SIMD_FLAVOR=$flavor cargo clippy -p acl_core -p acl_decompression -p acl_compression --all-targets -- -D warnings
+          ACL_SIMD_FLAVOR=$flavor cargo clippy -p acl_core -p acl_decompression --no-default-features --all-targets -- -D warnings
         done
         # ARM64 without the multiply-adds that clang fuses (the output of C++ ACL built with GCC)
-        ACL_SIMD_FLAVOR=neon64 ACL_FP_CONTRACT=off cargo clippy -p acl_core -p acl_decompression -p acl_compression -p acl --all-targets -- -D warnings
+        ACL_SIMD_FLAVOR=neon64 ACL_FP_CONTRACT=off cargo clippy -p acl_core -p acl_decompression -p acl_compression --all-targets -- -D warnings
 
   # `acl` on the other targets that C++ ACL supports. x86 (with SSE2), ARM64 and WebAssembly with
   # SIMD have their own `Vector4f`, the others use the scalar fallback.
@@ -119,9 +119,9 @@ jobs:
         key: ${{ matrix.target }}-${{ matrix.simd }}
     - name: Cargo Clippy
       if: ${{ !matrix.no_std_only }}
-      run: cargo clippy -p acl_core -p acl_decompression -p acl_compression -p acl --lib --target ${{ matrix.target }} -- -D warnings
+      run: cargo clippy -p acl_core -p acl_decompression -p acl_compression --lib --target ${{ matrix.target }} -- -D warnings
     - name: Cargo Clippy (no_std)
-      run: cargo clippy -p acl_core -p acl_decompression -p acl --lib --no-default-features --target ${{ matrix.target }} -- -D warnings
+      run: cargo clippy -p acl_core -p acl_decompression --lib --no-default-features --target ${{ matrix.target }} -- -D warnings
 
   # Runs the tests and the regression suite on each architecture. The output follows the SIMD
   # flavor (see crates/acl_core/build.rs): x86_64 and i686 must match each other, and aarch64 and
@@ -187,7 +187,7 @@ jobs:
       if: matrix.wasm
       uses: bytecodealliance/actions/wasmtime/setup@v1
     - name: Cargo Test
-      run: cargo test -p acl_core -p acl_decompression -p acl_compression -p acl -p acl_tools --target ${{ matrix.target }}
+      run: cargo test -p acl_core -p acl_decompression -p acl_compression -p acl_tools --target ${{ matrix.target }}
     - name: Get the C++ ACL v2.2.0 regression data
       run: |
         git clone --depth 1 --branch v2.2.0 https://github.com/nfrechette/acl.git "$RUNNER_TEMP/acl"

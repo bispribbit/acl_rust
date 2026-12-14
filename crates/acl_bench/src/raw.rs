@@ -4,10 +4,10 @@
 
 use std::path::{Path, PathBuf};
 
-use acl::compression::{CompressionSettings, TrackArray, TrackSamples};
-use acl::io::clip_reader::ClipReaderErrorKind;
-use acl::io::{ClipReader, SjsonFileType};
-use acl::math::{Quatf, Vector4f};
+use acl_compression::io::clip_reader::ClipReaderErrorKind;
+use acl_compression::io::{ClipReader, SjsonFileType};
+use acl_compression::{CompressionSettings, TrackArray, TrackSamples};
+use acl_core::math::{Quatf, Vector4f};
 use anyhow::Context as _;
 
 use crate::Fnv1a64;
@@ -240,12 +240,12 @@ pub fn convert(clips: &[PathBuf]) -> anyhow::Result<()> {
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
         let bytes =
             std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
-        let buffer = acl::core::AlignedBuffer::from_bytes(&bytes);
-        let Ok(tracks) = acl::core::CompressedTracks::new(buffer.as_bytes(), true) else {
+        let buffer = acl_core::AlignedBuffer::from_bytes(&bytes);
+        let Ok(tracks) = acl_core::CompressedTracks::new(buffer.as_bytes(), true) else {
             println!("{name} invalid");
             continue;
         };
-        match acl::compression::convert_to_track_array(tracks) {
+        match acl_compression::convert_to_track_array(tracks) {
             Ok(list) => {
                 let mut hasher = RawHasher(Fnv1a64::new());
                 hasher.add_track_list(&list);
@@ -258,28 +258,30 @@ pub fn convert(clips: &[PathBuf]) -> anyhow::Result<()> {
 }
 
 /// Loads raw tracks from a compressed clip (.acl) or an sjson clip or track list.
-fn load_raw_tracks(path: &std::path::Path) -> Option<acl::compression::TrackArray> {
+fn load_raw_tracks(path: &std::path::Path) -> Option<acl_compression::TrackArray> {
     let bytes = std::fs::read(path).ok()?;
     if path.extension().is_some_and(|e| e == "acl") {
-        let buffer = acl::core::AlignedBuffer::from_bytes(&bytes);
-        let tracks = acl::core::CompressedTracks::new(buffer.as_bytes(), true).ok()?;
-        return acl::compression::convert_to_track_array(tracks).ok();
+        let buffer = acl_core::AlignedBuffer::from_bytes(&bytes);
+        let tracks = acl_core::CompressedTracks::new(buffer.as_bytes(), true).ok()?;
+        return acl_compression::convert_to_track_array(tracks).ok();
     }
-    let mut reader = acl::io::ClipReader::new(&bytes);
+    let mut reader = acl_compression::io::ClipReader::new(&bytes);
     match reader.file_type() {
-        acl::io::SjsonFileType::RawClip => reader.read_raw_clip().ok().map(|clip| clip.track_list),
-        acl::io::SjsonFileType::RawTrackList => reader
+        acl_compression::io::SjsonFileType::RawClip => {
+            reader.read_raw_clip().ok().map(|clip| clip.track_list)
+        }
+        acl_compression::io::SjsonFileType::RawTrackList => reader
             .read_raw_track_list()
             .ok()
             .map(|list| list.track_list),
-        acl::io::SjsonFileType::Unknown => None,
+        acl_compression::io::SjsonFileType::Unknown => None,
     }
 }
 
 /// `compress <raw|default|metadata> <out dir or -> <inputs>`: compresses raw tracks, prints the
 /// size and hash of the output and writes it to `<out dir>/<name>.bin`.
 pub fn compress(mode: &str, out_dir: &str, files: &[PathBuf]) -> anyhow::Result<()> {
-    use acl::compression::CompressionSettings;
+    use acl_compression::CompressionSettings;
     let mut settings = if mode == "raw" {
         CompressionSettings::default()
     } else {
@@ -305,9 +307,9 @@ pub fn compress(mode: &str, out_dir: &str, files: &[PathBuf]) -> anyhow::Result<
             continue;
         };
         let result = if mode == "raw" {
-            acl::compression::convert_track_list(&tracks)
+            acl_compression::convert_track_list(&tracks)
         } else {
-            acl::compression::compress_track_list(&tracks, &settings)
+            acl_compression::compress_track_list(&tracks, &settings)
         };
         match result {
             Ok(bytes) => {
@@ -365,7 +367,7 @@ pub fn write_raw(out_dir: &str, files: &[PathBuf]) -> anyhow::Result<()> {
             println!("{name} invalid");
             continue;
         };
-        let text = acl::io::write_track_list_to_string(&tracks, settings.as_ref());
+        let text = acl_compression::io::write_track_list_to_string(&tracks, settings.as_ref());
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for byte in text.bytes() {
             hash ^= u64::from(byte);

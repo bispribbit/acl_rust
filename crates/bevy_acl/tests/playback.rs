@@ -11,17 +11,17 @@
 use core::time::Duration;
 use std::path::PathBuf;
 
-use acl::compression::{
+use acl_compression::{
     CompressionMetadataSettings, CompressionSettings, Track, TrackArray, TrackDescTransform,
     compress_track_list,
 };
-use acl::core::{INVALID_TRACK_INDEX, SampleLoopingPolicy, SampleRoundingPolicy};
-use acl::decompression::{
+use acl_core::math::transform::Vqvf;
+use acl_core::math::{Quatf, Vector4f};
+use acl_core::{INVALID_TRACK_INDEX, SampleLoopingPolicy, SampleRoundingPolicy};
+use acl_decompression::{
     AllFeaturesDecompressionSettings, DecompressionContext, DecompressionSettings,
     DefaultTransformDecompressionSettings, PoseWriter,
 };
-use acl::math::transform::Vqvf;
-use acl::math::{Quatf, Vector4f};
 use bevy::MinimalPlugins;
 use bevy::app::App;
 use bevy::asset::{AssetPlugin, AssetServer, Assets, Handle};
