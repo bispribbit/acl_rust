@@ -330,4 +330,6 @@ jobs:
         path: |
           ${{ runner.temp }}/parity/cpp
           ${{ runner.temp }}/parity/dump_cpp.txt
+          ${{ runner.temp }}/parity/dump_alt.txt
+          ${{ runner.temp }}/parity/dump_rust.txt
           ${{ runner.temp }}/parity/compression.txt
