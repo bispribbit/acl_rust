@@ -1295,3 +1295,29 @@ fn strip_keyframes(clip: &mut ClipContext, settings: &CompressionSettings) {
     }
     clip.has_stripped_keyframes = num_keyframes_to_strip != 0;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::packing::unpack_vector3_u24_unsafe;
+
+    /// Port of "`pack_vector3_24`" (`tests/sources/math/test_vector4_packing.cpp`) without the
+    /// signed part: Rust has no `pack_vector3_s24`.
+    #[test]
+    fn pack_vector3_24() {
+        for value in 0..256_u32 {
+            // `unpack_scalar_unsigned(value, 8)`
+            let value_unsigned = (value as f32 * (1.0 / 255.0)).min(1.0);
+            let vec0 = Vector4f::splat(value_unsigned);
+            let mut bytes = [0_u8; 16];
+            bytes[..3].copy_from_slice(&pack_vector3_u24(vec0));
+            // SAFETY: 16 readable bytes.
+            let vec1 = unsafe { unpack_vector3_u24_unsafe(bytes.as_ptr()) };
+            let (lhs, rhs) = (vec0.to_array(), vec1.to_array());
+            assert!(
+                (0..3).all(|lane| (lhs[lane] - rhs[lane]).abs() <= 1.0E-6),
+                "value {value}"
+            );
+        }
+    }
+}

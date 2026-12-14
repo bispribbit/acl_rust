@@ -416,4 +416,21 @@ mod tests {
         assert_eq!(apply_rounding_policy(0.8, Nearest), 1.0);
         assert!(near(apply_rounding_policy(0.8, PerTrack), 0.8));
     }
+
+    /// Port of "`find_constant_interpolation_alpha` large sample indices"
+    /// (`tests/sources/compression/test_extended_samples.cpp`): at 2^22 and 2^23, the next integer
+    /// is within 1-2 ULPs, yet alpha is 0.0 (exact integer).
+    #[test]
+    fn find_constant_interpolation_alpha_large_sample_indices() {
+        for sample_index in [4_194_304_u32, 8_388_608] {
+            let alpha = find_constant_interpolation_alpha(
+                sample_index as f32,
+                1.0,
+                sample_index,
+                0.0,
+                SampleRoundingPolicy::None,
+            );
+            assert!(alpha.abs() <= 0.0, "sample {sample_index}: alpha {alpha}");
+        }
+    }
 }

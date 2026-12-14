@@ -802,3 +802,64 @@ pub(crate) fn tracks_clip_header_offset(tracks: &CompressedTracks<'_>) -> u32 {
         .and_then(|raw| <[u8; 4]>::try_from(raw).ok())
         .map_or(u32::MAX, u32::from_le_bytes)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(bitset: &[AtomicU32]) -> Vec<u32> {
+        bitset
+            .iter()
+            .map(|entry| entry.load(Ordering::Relaxed))
+            .collect()
+    }
+
+    /// Port of "bitset" (`tests/sources/core/test_bitset.cpp`) for the bitset functions of Rust:
+    /// the size, `bitset_set_range` (and `bitset_set` as a range of one bit) and
+    /// `bitset_count_set_bits`. Rust has no `get_num_bits`, `bitset_reset`, `bitset_test` or
+    /// `bitset_and_not`.
+    #[test]
+    fn bitset() {
+        let sizes = [(0, 0), (1, 1), (31, 1), (32, 1), (33, 2), (64, 2), (65, 3)];
+        for (num_bits, size) in sizes {
+            assert_eq!(bitset_size(num_bits), size, "{num_bits} bits");
+            assert_eq!(new_bitset(num_bits).len(), size, "{num_bits} bits");
+        }
+
+        // The C++ test pads the bitset with one entry: the functions must not write it
+        let bitset = new_bitset(64 + 32);
+        let desc_bitset = &bitset[..bitset_size(64)];
+
+        bitset_set_range(desc_bitset, 0, 1, false);
+        assert_eq!(words(&bitset), [0, 0, 0], "set 0 to false");
+
+        bitset_set_range(desc_bitset, 0, 1, true);
+        assert_eq!(words(&bitset), [0x8000_0000, 0, 0], "set 0");
+
+        bitset_set_range(desc_bitset, 31, 1, true);
+        assert_eq!(words(&bitset), [0x8000_0001, 0, 0], "set 31");
+
+        bitset_set_range(desc_bitset, 31, 1, false);
+        assert_eq!(words(&bitset), [0x8000_0000, 0, 0], "clear 31");
+
+        bitset_set_range(desc_bitset, 32, 1, true);
+        assert_eq!(words(&bitset), [0x8000_0000, 0x8000_0000, 0], "set 32");
+
+        bitset_set_range(desc_bitset, 8, 4, true);
+        assert_eq!(
+            words(&bitset),
+            [0x80F0_0000, 0x8000_0000, 0],
+            "set range [8, 12)"
+        );
+
+        bitset_set_range(desc_bitset, 10, 2, false);
+        assert_eq!(
+            words(&bitset),
+            [0x80C0_0000, 0x8000_0000, 0],
+            "clear range [10, 12)"
+        );
+
+        bitset[2].store(0xFFFF_FFFF, Ordering::Relaxed);
+        assert_eq!(bitset_count_set_bits(desc_bitset), 4, "count");
+    }
+}
