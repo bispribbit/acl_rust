@@ -87,11 +87,16 @@ fn vector4_near_equal(a: Vector4f, b: Vector4f) -> bool {
     all_near_equal::<4>(a.to_array(), b.to_array(), 0.0)
 }
 
-/// `get_temporary_filename`: a new file name in the temporary directory.
+/// `get_temporary_filename`: a new file name in the temporary directory of the tests. WASI has no
+/// temporary directory nor process id: the directory comes from Cargo and the runner gives access to it.
 fn temporary_filename(prefix: &str) -> PathBuf {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("{prefix}{}_{id}.acl.sjson", std::process::id()))
+    #[cfg(not(target_os = "wasi"))]
+    let process_id = std::process::id();
+    #[cfg(target_os = "wasi")]
+    let process_id = 0;
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{prefix}{process_id}_{id}.acl.sjson"))
 }
 
 /// Writes the track list to a temporary file, reads the file, removes it, then reads the track
