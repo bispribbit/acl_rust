@@ -8,7 +8,7 @@
 //! With SSE4.1 (part of x86-64-v2) the code uses the same intrinsics as the C++ code. Otherwise a
 //! scalar version produces the same values.
 #![cfg_attr(
-    all(target_arch = "x86_64", target_feature = "sse4.1"),
+    all(acl_x86, target_feature = "sse4.1"),
     expect(
         clippy::cast_ptr_alignment,
         reason = "every cast pointer is read with read_unaligned, _mm_loadu_* or _mm_loadl_epi64, which accept any alignment"
@@ -23,8 +23,8 @@
     reason = "hot path: bounds-checked access costs measurable speed against the C++ library; indices come from the clip layout"
 )]
 
-#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
-use core::arch::x86_64::{
+#[cfg(all(acl_x86, target_feature = "sse4.1"))]
+use crate::math::arch::{
     __m128i, _mm_blend_epi16, _mm_blendv_ps, _mm_castsi128_ps, _mm_cvtepi32_ps, _mm_cvtepu8_epi16,
     _mm_cvtepu8_epi32, _mm_cvtepu16_epi32, _mm_cvtsi32_si128, _mm_load_ps, _mm_loadl_epi64,
     _mm_loadu_si128, _mm_mul_ps, _mm_set_epi64x, _mm_set_ps1, _mm_set1_epi64x, _mm_setr_epi32,
@@ -51,11 +51,11 @@ const fn inv_max_value(num_bits: u32) -> f32 {
 /// `SSEConstants_t` of `unpack_vector3_uXX_unsafe`: shift offsets of x, y, z, the number of bits to
 /// shift right, and the inverse of the largest value. The C++ table has 24 entries; `unpack_vector3_mixed_unsafe`
 /// can read entry 32 whose value it discards. Here the table has 33 entries so that read stays in bounds.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+#[cfg(all(acl_x86, target_feature = "sse4.1"))]
 #[repr(C, align(256))]
 struct PackedConstants([[u8; 8]; 33]);
 
-#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+#[cfg(all(acl_x86, target_feature = "sse4.1"))]
 static PACKED_CONSTANTS: PackedConstants = {
     let mut table = [[0_u8; 8]; 33];
     let mut num_bits = 0_u32;
@@ -102,7 +102,7 @@ static SCALAR_CONSTANTS: [ScalarConstant; 24] = {
 
 /// `k_swizzle_masks_z`, indexed by `num_bits >> 4`. C++ has two entries and reads past them with the 32 bits of
 /// raw floats (index 2), whose lossy lanes are then discarded. The third entry keeps that read in bounds.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+#[cfg(all(acl_x86, target_feature = "sse4.1"))]
 static SWIZZLE_MASKS_Z: [u64; 3] = [
     0x0001_0203_0405_0607,
     0x0405_0607_0809_1011,
@@ -110,11 +110,11 @@ static SWIZZLE_MASKS_Z: [u64; 3] = [
 ];
 
 /// `k_sse_selection_masks`
-#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+#[cfg(all(acl_x86, target_feature = "sse4.1"))]
 #[repr(C, align(16))]
 struct SelectionMasks([[u32; 4]; 2]);
 
-#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+#[cfg(all(acl_x86, target_feature = "sse4.1"))]
 static SSE_SELECTION_MASKS: SelectionMasks = SelectionMasks([[0; 4], [0xFFFF_FFFF; 4]]);
 
 #[inline(always)]
@@ -166,7 +166,7 @@ pub unsafe fn unpack_vector4_128_unsafe(vector_data: *const u8, bit_offset: u32)
 /// `vector_data` must be valid for reads of 16 bytes past `bit_offset / 8`.
 #[inline(always)]
 pub unsafe fn unpack_vector3_96_unsafe(vector_data: *const u8, bit_offset: u32) -> Vector4f {
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+    #[cfg(all(acl_x86, target_feature = "sse4.1"))]
     {
         // SAFETY: the caller guarantees 16 readable bytes; SSSE3 is enabled with SSE4.1.
         unsafe {
@@ -186,7 +186,7 @@ pub unsafe fn unpack_vector3_96_unsafe(vector_data: *const u8, bit_offset: u32) 
             )) // _MM_SHUFFLE(3, 1, 3, 1)
         }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+    #[cfg(not(all(acl_x86, target_feature = "sse4.1")))]
     {
         // SAFETY: the caller guarantees the reads are in bounds.
         unsafe {
@@ -209,12 +209,12 @@ pub unsafe fn unpack_vector3_uxx_unsafe(
     vector_data: *const u8,
     bit_offset: u32,
 ) -> Vector4f {
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+    #[cfg(all(acl_x86, target_feature = "sse4.1"))]
     {
         // SAFETY: the caller guarantees 16 readable bytes.
         unsafe { unpack_vector3_uxx_sse(num_bits, vector_data, bit_offset).0 }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+    #[cfg(not(all(acl_x86, target_feature = "sse4.1")))]
     {
         // SAFETY: the caller guarantees the reads are in bounds.
         unsafe { unpack_vector3_uxx_scalar(num_bits, vector_data, bit_offset) }
@@ -223,7 +223,7 @@ pub unsafe fn unpack_vector3_uxx_unsafe(
 
 /// The lossy unpacking shared by `unpack_vector3_uXX_unsafe` and `unpack_vector3_mixed_unsafe`.
 /// Also returns the byte swapped raw bytes and the base bit offset for the mixed version.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+#[cfg(all(acl_x86, target_feature = "sse4.1"))]
 #[inline(always)]
 unsafe fn unpack_vector3_uxx_sse(
     num_bits: u32,
@@ -279,7 +279,7 @@ unsafe fn unpack_vector3_uxx_sse(
     }
 }
 
-#[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+#[cfg(not(all(acl_x86, target_feature = "sse4.1")))]
 #[inline(always)]
 const unsafe fn read_bits(data: *const u8, bit_offset: u32, num_bits: u32) -> u32 {
     // SAFETY: the caller guarantees the reads are in bounds.
@@ -288,7 +288,7 @@ const unsafe fn read_bits(data: *const u8, bit_offset: u32, num_bits: u32) -> u3
     ((shifted >> (64 - num_bits)) & 0xFFFF_FFFF) as u32
 }
 
-#[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+#[cfg(not(all(acl_x86, target_feature = "sse4.1")))]
 #[inline(always)]
 unsafe fn unpack_vector3_uxx_scalar(
     num_bits: u32,
@@ -316,7 +316,7 @@ pub unsafe fn unpack_vector3_mixed_unsafe(
     vector_data: *const u8,
     bit_offset: u32,
 ) -> Vector4f {
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+    #[cfg(all(acl_x86, target_feature = "sse4.1"))]
     {
         // SAFETY: the caller guarantees 16 readable bytes.
         unsafe {
@@ -339,7 +339,7 @@ pub unsafe fn unpack_vector3_mixed_unsafe(
             Vector4f(_mm_blendv_ps(lossy_value.0, raw_value, is_raw_value))
         }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+    #[cfg(not(all(acl_x86, target_feature = "sse4.1")))]
     {
         // SAFETY: the caller guarantees the reads are in bounds.
         unsafe {
@@ -358,7 +358,7 @@ pub unsafe fn unpack_vector3_mixed_unsafe(
 /// `vector_data` must be valid for reads of 8 bytes.
 #[inline(always)]
 pub unsafe fn unpack_vector3_u48_unsafe(vector_data: *const u8) -> Vector4f {
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+    #[cfg(all(acl_x86, target_feature = "sse4.1"))]
     {
         // SAFETY: the caller guarantees 8 readable bytes.
         unsafe {
@@ -368,7 +368,7 @@ pub unsafe fn unpack_vector3_u48_unsafe(vector_data: *const u8) -> Vector4f {
             Vector4f(_mm_mul_ps(value, _mm_set_ps1(INV_U16_MAX)))
         }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+    #[cfg(not(all(acl_x86, target_feature = "sse4.1")))]
     {
         // SAFETY: the caller guarantees 8 readable bytes.
         let raw = unsafe { vector_data.cast::<[u16; 4]>().read_unaligned() };
@@ -387,7 +387,7 @@ pub unsafe fn unpack_vector3_u48_unsafe(vector_data: *const u8) -> Vector4f {
 /// `vector_data` must be valid for reads of 4 bytes.
 #[inline(always)]
 pub unsafe fn unpack_vector3_u24_unsafe(vector_data: *const u8) -> Vector4f {
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+    #[cfg(all(acl_x86, target_feature = "sse4.1"))]
     {
         // SAFETY: the caller guarantees 4 readable bytes.
         unsafe {
@@ -397,7 +397,7 @@ pub unsafe fn unpack_vector3_u24_unsafe(vector_data: *const u8) -> Vector4f {
             Vector4f(_mm_mul_ps(value, _mm_set_ps1(INV_U8_MAX)))
         }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+    #[cfg(not(all(acl_x86, target_feature = "sse4.1")))]
     {
         // SAFETY: the caller guarantees 4 readable bytes.
         let raw = unsafe { vector_data.cast::<[u8; 4]>().read_unaligned() };

@@ -116,14 +116,15 @@ pub fn vector_is_finite3(v: Vector4f) -> bool {
 }
 
 /// `rtm::quat_length_squared`: `(x*x + z*z) + (y*y + w*w)`, the order of the SSE2 dot product.
-/// `rtm::quat_dot` has no NEON code: with NEON, the scalar code adds left to right.
+/// `rtm::quat_dot` has no NEON code: with NEON and without intrinsics, the scalar code adds left
+/// to right.
 pub fn quat_length_squared(quat: Quatf) -> f32 {
     let [x, y, z, w] = quat.to_array();
-    #[cfg(acl_neon)]
+    #[cfg(not(any(acl_simd = "sse", acl_simd = "wasm")))]
     {
         ((x * x + y * y) + z * z) + w * w
     }
-    #[cfg(not(acl_neon))]
+    #[cfg(any(acl_simd = "sse", acl_simd = "wasm"))]
     {
         (x * x + z * z) + (y * y + w * w)
     }

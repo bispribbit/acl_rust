@@ -6,17 +6,17 @@
 //!
 //! On `x86_64` the types wrap `__m128`. Other targets use a scalar fallback with the same rounding.
 #![cfg_attr(
-    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(acl_x86, target_arch = "aarch64", acl_wasm_simd),
     expect(
         clippy::cast_ptr_alignment,
-        reason = "every cast pointer is read with read_unaligned, _mm_loadu_*, _mm_loadl_epi64 or vld1q_f32, which accept any alignment"
+        reason = "every cast pointer is read with read_unaligned, _mm_loadu_*, _mm_loadl_epi64, vld1q_f32 or v128_load, which accept any alignment"
     )
 )]
 #![cfg_attr(
-    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    not(any(acl_x86, target_arch = "aarch64")),
     expect(
         clippy::missing_const_for_fn,
-        reason = "the scalar fallback could be const, but the x86-64 code it stands in for cannot"
+        reason = "the scalar and WASM backends could be const, but the x86-64 code they stand in for cannot"
     )
 )]
 #![expect(
@@ -24,14 +24,14 @@
     reason = "hot path: mirrors the C++ forced inlining; without it the compiler may not inline across the decompression and bit rate search loops"
 )]
 
-#[cfg(target_arch = "x86_64")]
-use core::arch::x86_64::{
+#[cfg(acl_x86)]
+use crate::math::arch::{
     __m128, _mm_and_ps, _mm_andnot_ps, _mm_cvtss_f32, _mm_loadu_ps, _mm_movehl_ps, _mm_movelh_ps,
     _mm_or_ps, _mm_shuffle_ps, _mm_unpackhi_ps, _mm_unpacklo_ps,
 };
 
 /// A 4-wide float vector (`rtm::vector4f`).
-#[cfg(target_arch = "x86_64")]
+#[cfg(acl_x86)]
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
 pub struct Vector4f(pub __m128);
@@ -43,7 +43,13 @@ pub struct Vector4f(pub __m128);
 pub struct Vector4f(pub core::arch::aarch64::float32x4_t);
 
 /// A 4-wide float vector (`rtm::vector4f`).
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(acl_wasm_simd)]
+#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+pub struct Vector4f(pub core::arch::wasm32::v128);
+
+/// A 4-wide float vector (`rtm::vector4f`).
+#[cfg(not(any(acl_x86, target_arch = "aarch64", acl_wasm_simd)))]
 #[derive(Clone, Copy, Debug)]
 #[repr(C, align(16))]
 pub struct Vector4f(pub [f32; 4]);
@@ -51,10 +57,10 @@ pub struct Vector4f(pub [f32; 4]);
 /// A 4-wide mask (`rtm::mask4f`): each lane is all ones (true) or all zeros (false).
 pub type Mask4f = Vector4f;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(acl_x86)]
 mod imp {
     use super::{_mm_and_ps, _mm_andnot_ps, _mm_or_ps, Vector4f};
-    use core::arch::x86_64::{
+    use crate::math::arch::{
         _mm_add_ps, _mm_cmpeq_ps, _mm_cmpge_ps, _mm_cmple_ps, _mm_cmplt_ps, _mm_cmpneq_ps,
         _mm_div_ps, _mm_movemask_ps, _mm_mul_ps, _mm_set_ps, _mm_set_ps1, _mm_sqrt_ps,
         _mm_storeu_ps, _mm_sub_ps, _mm_xor_ps,
@@ -121,7 +127,7 @@ mod imp {
         #[cfg(target_feature = "sse4.1")]
         {
             // SAFETY: the `sse4.1` target feature is enabled at compile time.
-            Vector4f(unsafe { core::arch::x86_64::_mm_blendv_ps(if_false.0, if_true.0, mask.0) })
+            Vector4f(unsafe { crate::math::arch::_mm_blendv_ps(if_false.0, if_true.0, mask.0) })
         }
         #[cfg(not(target_feature = "sse4.1"))]
         {
@@ -295,7 +301,86 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(acl_wasm_simd)]
+mod imp {
+    use super::Vector4f;
+    use core::arch::wasm32::{
+        f32x4, f32x4_add, f32x4_div, f32x4_eq, f32x4_extract_lane, f32x4_ge, f32x4_le, f32x4_lt,
+        f32x4_mul, f32x4_ne, f32x4_splat, f32x4_sqrt, f32x4_sub, i32x4_all_true, i32x4_shr,
+        u32x4_bitmask, v128_and, v128_andnot, v128_bitselect, v128_or, v128_xor,
+    };
+
+    #[inline(always)]
+    pub fn set(x: f32, y: f32, z: f32, w: f32) -> Vector4f {
+        Vector4f(f32x4(x, y, z, w))
+    }
+
+    #[inline(always)]
+    pub fn splat(value: f32) -> Vector4f {
+        Vector4f(f32x4_splat(value))
+    }
+
+    #[inline(always)]
+    pub fn to_array(v: Vector4f) -> [f32; 4] {
+        [
+            f32x4_extract_lane::<0>(v.0),
+            f32x4_extract_lane::<1>(v.0),
+            f32x4_extract_lane::<2>(v.0),
+            f32x4_extract_lane::<3>(v.0),
+        ]
+    }
+
+    macro_rules! binary {
+        ($name:ident, $intrinsic:ident) => {
+            #[inline(always)]
+            pub fn $name(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+                Vector4f($intrinsic(lhs.0, rhs.0))
+            }
+        };
+    }
+
+    binary!(add, f32x4_add);
+    binary!(sub, f32x4_sub);
+    binary!(mul, f32x4_mul);
+    binary!(div, f32x4_div);
+    binary!(and, v128_and);
+    binary!(or, v128_or);
+    binary!(xor, v128_xor);
+    binary!(equal, f32x4_eq);
+    binary!(not_equal, f32x4_ne);
+    binary!(less_than, f32x4_lt);
+    binary!(less_equal, f32x4_le);
+    binary!(greater_equal, f32x4_ge);
+
+    /// `!lhs & rhs`
+    #[inline(always)]
+    pub fn and_not(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+        Vector4f(v128_andnot(rhs.0, lhs.0))
+    }
+
+    #[inline(always)]
+    pub fn sqrt(v: Vector4f) -> Vector4f {
+        Vector4f(f32x4_sqrt(v.0))
+    }
+
+    #[inline(always)]
+    pub fn select(mask: Vector4f, if_true: Vector4f, if_false: Vector4f) -> Vector4f {
+        Vector4f(v128_bitselect(if_true.0, if_false.0, mask.0))
+    }
+
+    // As `_mm_movemask_ps`, only the sign bit of each lane counts.
+    #[inline(always)]
+    pub fn any_true(mask: Vector4f) -> bool {
+        u32x4_bitmask(mask.0) != 0
+    }
+
+    #[inline(always)]
+    pub fn all_true(mask: Vector4f) -> bool {
+        i32x4_all_true(i32x4_shr(mask.0, 31))
+    }
+}
+
+#[cfg(not(any(acl_x86, target_arch = "aarch64", acl_wasm_simd)))]
 #[expect(
     clippy::float_cmp,
     reason = "lane comparisons are exact, as _mm_cmp*_ps"
@@ -457,7 +542,7 @@ impl Vector4f {
     )]
     #[inline(always)]
     pub unsafe fn load(ptr: *const u8) -> Self {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(acl_x86)]
         {
             // SAFETY: the caller guarantees 16 readable bytes.
             Self(unsafe { _mm_loadu_ps(ptr.cast::<f32>()) })
@@ -467,7 +552,12 @@ impl Vector4f {
             // SAFETY: the caller guarantees 16 readable bytes.
             Self(unsafe { core::arch::aarch64::vld1q_f32(ptr.cast::<f32>()) })
         }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(acl_wasm_simd)]
+        {
+            // SAFETY: the caller guarantees 16 readable bytes; `v128_load` accepts any alignment.
+            Self(unsafe { core::arch::wasm32::v128_load(ptr.cast::<core::arch::wasm32::v128>()) })
+        }
+        #[cfg(not(any(acl_x86, target_arch = "aarch64", acl_wasm_simd)))]
         {
             // SAFETY: the caller guarantees 16 readable bytes.
             Self(unsafe { ptr.cast::<[f32; 4]>().read_unaligned() })
@@ -512,7 +602,7 @@ impl Vector4f {
 
     #[inline(always)]
     pub fn x(self) -> f32 {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(acl_x86)]
         {
             // SAFETY: SSE2 is part of the x86_64 baseline.
             unsafe { _mm_cvtss_f32(self.0) }
@@ -522,7 +612,11 @@ impl Vector4f {
             // SAFETY: NEON is part of the aarch64 baseline.
             unsafe { core::arch::aarch64::vgetq_lane_f32::<0>(self.0) }
         }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(acl_wasm_simd)]
+        {
+            core::arch::wasm32::f32x4_extract_lane::<0>(self.0)
+        }
+        #[cfg(not(any(acl_x86, target_arch = "aarch64", acl_wasm_simd)))]
         {
             self.0[0]
         }
@@ -593,9 +687,10 @@ impl Vector4f {
         self.neg_mul_sub(Self::splat(s1), v2)
     }
 
-    /// `rtm::vector_dot` of the NEON flavors: `(x + y) + (z + w)` on ARM64 (`vaddvq_f32`),
-    /// `(x + z) + (y + w)` on 32-bit ARM (`vadd_f32` then `vpadd_f32`), as the SSE code.
-    #[cfg(acl_neon)]
+    /// `rtm::vector_dot` outside of the SSE flavor: `(x + y) + (z + w)` on ARM64 (`vaddvq_f32`),
+    /// `(x + z) + (y + w)` on 32-bit ARM (`vadd_f32` then `vpadd_f32`) and WASM, as the SSE code, and
+    /// `((x + y) + z) + w` in the scalar code.
+    #[cfg(not(acl_simd = "sse"))]
     #[inline(always)]
     pub fn dot(self, rhs: Self) -> f32 {
         let [x, y, z, w] = imp::mul(self, rhs).to_array();
@@ -603,9 +698,13 @@ impl Vector4f {
         {
             (x + y) + (z + w)
         }
-        #[cfg(not(acl_simd = "neon64"))]
+        #[cfg(any(acl_simd = "neon", acl_simd = "wasm"))]
         {
             (x + z) + (y + w)
+        }
+        #[cfg(acl_simd = "scalar")]
+        {
+            ((x + y) + z) + w
         }
     }
 
@@ -713,12 +812,12 @@ impl Vector4f {
     /// `vector_mix<X, Y, Z, W>(a, b)` where X and Y read `a` and Z and W read `b`, as `_mm_shuffle_ps`.
     #[inline(always)]
     pub fn shuffle<const IMM: i32>(a: Self, b: Self) -> Self {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(acl_x86)]
         {
             // SAFETY: SSE2 is part of the x86_64 baseline.
             Self(unsafe { _mm_shuffle_ps::<IMM>(a.0, b.0) })
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(acl_x86))]
         {
             let lane = |v: Self, index: i32| {
                 let [lane0, lane1, lane2, lane3] = v.to_array();
@@ -766,9 +865,9 @@ impl Vector4f {
     #[inline(always)]
     #[must_use]
     pub fn round_symmetric(self) -> Self {
-        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+        #[cfg(all(acl_x86, target_feature = "sse4.1"))]
         {
-            use core::arch::x86_64::{
+            use crate::math::arch::{
                 _MM_FROUND_NO_EXC, _MM_FROUND_TO_ZERO, _mm_add_ps, _mm_cmpge_ps, _mm_round_ps,
                 _mm_set_ps1, _mm_sub_ps,
             };
@@ -785,7 +884,7 @@ impl Vector4f {
                 Self(_mm_or_ps(result, sign))
             }
         }
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
+        #[cfg(not(all(acl_x86, target_feature = "sse4.1")))]
         {
             let [x, y, z, w] = self.to_array();
             let round = super::scalar::round;
@@ -797,7 +896,7 @@ impl Vector4f {
 /// `RTM_MATRIXF_TRANSPOSE_4X4`: rows to columns.
 #[inline(always)]
 pub fn transpose_4x4(r0: Vector4f, r1: Vector4f, r2: Vector4f, r3: Vector4f) -> [Vector4f; 4] {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(acl_x86)]
     {
         // SAFETY: SSE2 is part of the x86_64 baseline.
         unsafe {
@@ -813,7 +912,7 @@ pub fn transpose_4x4(r0: Vector4f, r1: Vector4f, r2: Vector4f, r3: Vector4f) -> 
             ]
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(acl_x86))]
     {
         let [a0, a1, a2, a3] = r0.to_array();
         let [b0, b1, b2, b3] = r1.to_array();

@@ -139,13 +139,9 @@ mod imp {
     }
 }
 
-#[cfg(all(
-    not(feature = "std"),
-    target_arch = "x86_64",
-    target_feature = "sse4.1"
-))]
+#[cfg(all(not(feature = "std"), acl_x86, target_feature = "sse4.1"))]
 mod imp {
-    use core::arch::x86_64::{
+    use crate::math::arch::{
         _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEG_INF, _MM_FROUND_TO_POS_INF, _MM_FROUND_TO_ZERO,
         _mm_cvtsd_f64, _mm_cvtss_f32, _mm_round_ss, _mm_set_sd, _mm_set_ss, _mm_sqrt_sd,
         _mm_sqrt_ss,
@@ -180,10 +176,7 @@ mod imp {
     }
 }
 
-#[cfg(all(
-    not(feature = "std"),
-    not(all(target_arch = "x86_64", target_feature = "sse4.1"))
-))]
+#[cfg(all(not(feature = "std"), not(all(acl_x86, target_feature = "sse4.1"))))]
 mod imp {
     pub use libm::{
         ceilf as ceil, floorf as floor, sqrt as sqrt_f64, sqrtf as sqrt, truncf as trunc,

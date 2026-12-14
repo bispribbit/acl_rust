@@ -6,17 +6,17 @@
     reason = "hot path: mirrors the C++ forced inlining; without it the compiler may not inline across the decompression and bit rate search loops"
 )]
 
-use crate::math::scalar;
-#[cfg(all(not(acl_neon), target_arch = "x86_64"))]
-use core::arch::x86_64::{
+#[cfg(acl_simd = "sse")]
+use crate::math::arch::{
     __m128, _mm_add_ps, _mm_and_ps, _mm_div_ps, _mm_mul_ps, _mm_set_ps1, _mm_shuffle_ps,
     _mm_sqrt_ss, _mm_sub_ps, _mm_xor_ps,
 };
-#[cfg(target_arch = "x86_64")]
-use core::arch::x86_64::{
+#[cfg(acl_x86)]
+use crate::math::arch::{
     _mm_and_si128, _mm_castsi128_ps, _mm_cmpeq_epi32, _mm_cvtsi32_si128, _mm_set1_epi32,
     _mm_setzero_si128, _mm_unpacklo_epi8, _mm_unpacklo_epi16,
 };
+use crate::math::scalar;
 use core::ops::{Div as _, Mul as _};
 
 use super::vector4f::{Mask4f, Vector4f};
@@ -66,8 +66,9 @@ impl Quatf {
         Self(self.0.xor(Vector4f::new(-0.0, -0.0, -0.0, 0.0)))
     }
 
-    /// `rtm::quat_normalize`: `input / sqrt(dot(input, input))` with SSE, and
-    /// `input * (1.0 / sqrt(dot(input, input)))` with NEON.
+    /// `rtm::quat_normalize`: `input / sqrt(dot(input, input))` with SSE and WASM, and
+    /// `input * (1.0 / sqrt(dot(input, input)))` otherwise, with the `vector_dot` of NEON and the
+    /// `quat_dot` of the scalar code.
     #[inline(always)]
     #[must_use]
     pub fn normalize(self) -> Self {
@@ -76,7 +77,7 @@ impl Quatf {
             let inv_len = 1.0 / scalar::sqrt(self.0.dot(self.0));
             Self(self.0.mul_scalar(inv_len))
         }
-        #[cfg(all(not(acl_neon), target_arch = "x86_64"))]
+        #[cfg(acl_simd = "sse")]
         {
             // SAFETY: SSE2 is part of the x86_64 baseline.
             unsafe {
@@ -85,15 +86,15 @@ impl Quatf {
                 Self(Vector4f(_mm_div_ps(input, len)))
             }
         }
-        #[cfg(all(not(acl_neon), not(target_arch = "x86_64")))]
+        #[cfg(acl_simd = "wasm")]
         {
-            let [x, y, z, w] = self.to_array();
-            let x2 = x * x;
-            let y2 = y * y;
-            let z2 = z * z;
-            let w2 = w * w;
-            let len = scalar::sqrt((x2 + z2) + (y2 + w2));
-            Self::new(x / len, y / len, z / len, w / len)
+            let len = scalar::sqrt(self.0.dot(self.0));
+            Self(self.0.div(Vector4f::splat(len)))
+        }
+        #[cfg(acl_simd = "scalar")]
+        {
+            let inv_len = 1.0 / scalar::sqrt(self.0.dot(self.0));
+            Self(self.0.mul_scalar(inv_len))
         }
     }
 
@@ -101,7 +102,7 @@ impl Quatf {
     #[inline(always)]
     pub fn lerp(start: Self, end: Self, alpha: f32) -> Self {
         let interpolated = lerp_no_normalization(start, end, alpha);
-        #[cfg(all(not(acl_neon), target_arch = "x86_64"))]
+        #[cfg(acl_simd = "sse")]
         {
             // SAFETY: SSE2 is part of the x86_64 baseline.
             unsafe {
@@ -109,7 +110,7 @@ impl Quatf {
                 Self(Vector4f(_mm_div_ps(interpolated.0.0, len)))
             }
         }
-        #[cfg(any(acl_neon, not(target_arch = "x86_64")))]
+        #[cfg(not(acl_simd = "sse"))]
         {
             interpolated.normalize()
         }
@@ -118,7 +119,7 @@ impl Quatf {
 
 /// `sqrt(x*x + y*y + z*z + w*w)` in all lanes, with the RTM SSE2 order of additions:
 /// `(x2 + z2) + (y2 + w2)`.
-#[cfg(all(not(acl_neon), target_arch = "x86_64"))]
+#[cfg(acl_simd = "sse")]
 #[inline(always)]
 unsafe fn horizontal_length(input: __m128) -> __m128 {
     // SAFETY: SSE2 is part of the x86_64 baseline.
@@ -138,7 +139,7 @@ unsafe fn horizontal_length(input: __m128) -> __m128 {
 /// With SSE4.1 the dot product comes from `_mm_dp_ps`, as in the C++ code; only its sign is used.
 #[inline(always)]
 pub fn lerp_no_normalization(start: Quatf, end: Quatf, alpha: f32) -> Quatf {
-    #[cfg(all(not(acl_neon), target_arch = "x86_64"))]
+    #[cfg(acl_simd = "sse")]
     {
         // SAFETY: SSE2 is part of the x86_64 baseline; `_mm_dp_ps` needs the `sse4.1` target
         // feature that the cfg checks.
@@ -146,7 +147,7 @@ pub fn lerp_no_normalization(start: Quatf, end: Quatf, alpha: f32) -> Quatf {
             let start = start.0.0;
             let end = end.0.0;
             #[cfg(target_feature = "sse4.1")]
-            let dot = core::arch::x86_64::_mm_dp_ps::<0xFF>(start, end);
+            let dot = crate::math::arch::_mm_dp_ps::<0xFF>(start, end);
             #[cfg(not(target_feature = "sse4.1"))]
             let dot = {
                 let x2_y2_z2_w2 = _mm_mul_ps(start, end);
@@ -176,14 +177,20 @@ pub fn lerp_no_normalization(start: Quatf, end: Quatf, alpha: f32) -> Quatf {
                 .mul_add_scalar(alpha, s.neg_mul_sub_scalar(alpha, s)),
         )
     }
-    // ARM64 and the others: `vector_dot`, a bias of 1 or -1 and multiply-adds.
-    #[cfg(not(any(acl_simd = "neon", all(not(acl_neon), target_arch = "x86_64"))))]
+    // WASM: the SSE2 code, the sign of the dot product flips `end`.
+    #[cfg(acl_simd = "wasm")]
+    {
+        let s = start.0;
+        let bias = Vector4f::splat(s.dot(end.0)).and(Vector4f::splat(-0.0));
+        let alpha = Vector4f::splat(alpha);
+        Quatf((s - alpha * s) + alpha * end.0.xor(bias))
+    }
+    // ARM64 and the scalar code: `vector_dot`, a bias of 1 or -1 and multiply-adds.
+    #[cfg(any(acl_simd = "neon64", acl_simd = "scalar"))]
     {
         let s = start.0;
         let e = end.0;
-        let [sx, sy, sz, sw] = s.to_array();
-        let [ex, ey, ez, ew] = e.to_array();
-        let dot = (sx * ex + sy * ey) + (sz * ez + sw * ew);
+        let dot = s.dot(e);
         let bias = if dot >= 0.0 { 1.0 } else { -1.0 };
         Quatf(
             e.mul_scalar(bias)
@@ -411,7 +418,7 @@ pub unsafe fn get_dropped_component_masks_x4(format_per_track_data: *const u8) -
     const DROPS_Y_VALUE: u32 = encode_dropped_component(1) << 5;
     const DROPS_Z_VALUE: u32 = encode_dropped_component(2) << 5;
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(acl_x86)]
     {
         // SAFETY: the caller guarantees 4 readable bytes; SSE2 is part of the x86_64 baseline.
         unsafe {
@@ -436,7 +443,7 @@ pub unsafe fn get_dropped_component_masks_x4(format_per_track_data: *const u8) -
             ]
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(acl_x86))]
     {
         // SAFETY: the caller guarantees 4 readable bytes.
         let bytes = unsafe { format_per_track_data.cast::<[u8; 4]>().read_unaligned() };

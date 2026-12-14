@@ -55,27 +55,34 @@ jobs:
         RUSTFLAGS: -C target-cpu=x86-64
       run: cargo test -p acl --no-default-features --all-targets
 
-    # The NEON algorithms (ARM64 and 32-bit ARM) on x86-64, see crates/acl/build.rs
-    - name: Cargo Clippy (acl, NEON flavors)
+    # The algorithms of the other SIMD flavors (ARM64, 32-bit ARM, WebAssembly, no intrinsics) on
+    # x86-64, see crates/acl/build.rs
+    - name: Cargo Clippy (acl, other SIMD flavors)
       run: |
-        for flavor in neon64 neon; do
+        for flavor in neon64 neon wasm scalar; do
           ACL_SIMD_FLAVOR=$flavor cargo clippy -p acl --all-targets -- -D warnings
           ACL_SIMD_FLAVOR=$flavor cargo clippy -p acl --no-default-features --all-targets -- -D warnings
         done
 
-  # `acl` on the other targets that C++ ACL supports. ARM64 has its NEON `Vector4f`, the others
-  # use the scalar fallback.
+  # `acl` on the other targets that C++ ACL supports. x86 (with SSE2), ARM64 and WebAssembly with
+  # SIMD have their own `Vector4f`, the others use the scalar fallback.
   cross-targets:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - aarch64-unknown-linux-gnu
-          - armv7-unknown-linux-gnueabihf
-          - i686-unknown-linux-gnu
-          - riscv64gc-unknown-linux-gnu
-          - wasm32-unknown-unknown
+        include:
+          - target: aarch64-unknown-linux-gnu
+          - target: armv7-unknown-linux-gnueabihf
+          - target: i686-unknown-linux-gnu
+          - target: i586-unknown-linux-gnu
+          - target: riscv64gc-unknown-linux-gnu
+          - target: wasm32-unknown-unknown
+          - target: wasm32-unknown-unknown
+            simd: simd128
+            rustflags: -C target-feature=+simd128
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
     steps:
     - uses: actions/checkout@v4
     - uses: dtolnay/rust-toolchain@master
@@ -85,16 +92,16 @@ jobs:
         targets: ${{ matrix.target }}
     - uses: Swatinem/rust-cache@v2
       with:
-        key: ${{ matrix.target }}
+        key: ${{ matrix.target }}-${{ matrix.simd }}
     - name: Cargo Clippy
       run: cargo clippy -p acl --lib --target ${{ matrix.target }} -- -D warnings
     - name: Cargo Clippy (no_std)
       run: cargo clippy -p acl --lib --no-default-features --target ${{ matrix.target }} -- -D warnings
 
   # Runs the tests and the regression suite on each architecture. The output follows the SIMD
-  # flavor (see crates/acl/build.rs): x86_64 and i686 must match each other, aarch64 must match
-  # the ARM64 algorithms run on x86_64 (`ACL_SIMD_FLAVOR=neon64`), and cpp-parity compares each
-  # architecture with C++.
+  # flavor (see crates/acl/build.rs): x86_64 and i686 must match each other, and aarch64 and
+  # WebAssembly (run with wasmtime) must match their algorithms run on x86_64
+  # (`ACL_SIMD_FLAVOR`). cpp-parity compares each flavor with C++.
   regression:
     strategy:
       fail-fast: false
@@ -109,13 +116,32 @@ jobs:
           - name: i686
             os: ubuntu-latest
             target: i686-unknown-linux-gnu
+          - name: wasm32
+            os: ubuntu-latest
+            target: wasm32-wasip1
+            wasm: true
+          - name: wasm32-simd128
+            os: ubuntu-latest
+            target: wasm32-wasip1
+            wasm: true
+            rustflags: -C target-feature=+simd128
           - name: x86_64-neon64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             flavor: neon64
+          - name: x86_64-wasm
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            flavor: wasm
+          - name: x86_64-scalar
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            flavor: scalar
     runs-on: ${{ matrix.os }}
     env:
       ACL_SIMD_FLAVOR: ${{ matrix.flavor }}
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run --dir=/
     steps:
     - uses: actions/checkout@v4
     - uses: dtolnay/rust-toolchain@master
@@ -128,6 +154,9 @@ jobs:
     - name: Install the 32-bit C toolchain
       if: matrix.name == 'i686'
       run: sudo apt-get update && sudo apt-get install -y gcc-multilib
+    - name: Install wasmtime
+      if: matrix.wasm
+      uses: bytecodealliance/actions/wasmtime/setup@v1
     - name: Cargo Test
       run: cargo test -p acl -p acl_tools --target ${{ matrix.target }}
     - name: Get the C++ ACL v2.2.0 regression data
@@ -138,8 +167,16 @@ jobs:
     - name: Regression hashes
       run: |
         cargo build --release -p acl_tools --bin acl_compressor --target ${{ matrix.target }}
+        exe="$PWD/target/${{ matrix.target }}/release/acl_compressor"
+        if [ -n "${{ matrix.wasm }}" ]; then
+          # Compile the module once, then run it with access to the file system
+          wasmtime compile "$exe.wasm" -o "$RUNNER_TEMP/acl_compressor.cwasm"
+          printf '#!/bin/sh\nexec wasmtime run --allow-precompiled --dir=/ "%s" "$@"\n' "$RUNNER_TEMP/acl_compressor.cwasm" > "$RUNNER_TEMP/acl_compressor"
+          chmod +x "$RUNNER_TEMP/acl_compressor"
+          exe="$RUNNER_TEMP/acl_compressor"
+        fi
         clips=$(dirname "$(find "$RUNNER_TEMP/data" -name '*.acl' | head -1)")
-        bash .github/scripts/regression_hashes.sh "$PWD/target/${{ matrix.target }}/release/acl_compressor" "$clips" "$RUNNER_TEMP/acl/test_data/configs" > hashes_${{ matrix.name }}.txt
+        bash .github/scripts/regression_hashes.sh "$exe" "$clips" "$RUNNER_TEMP/acl/test_data/configs" > hashes_${{ matrix.name }}.txt
         echo "$(wc -l < hashes_${{ matrix.name }}.txt) outputs, $(awk '$3 != 0' hashes_${{ matrix.name }}.txt | wc -l) failed"
         ! awk '$3 != 0' hashes_${{ matrix.name }}.txt | grep -q .
     - uses: actions/upload-artifact@v4
@@ -160,11 +197,15 @@ jobs:
         wc -l hashes_*.txt
         diff hashes_x86_64.txt hashes_i686.txt
         diff hashes_x86_64-neon64.txt hashes_aarch64.txt
+        diff hashes_x86_64-wasm.txt hashes_wasm32-simd128.txt
+        diff hashes_x86_64-scalar.txt hashes_wasm32.txt
 
-  # Builds C++ ACL v2.2.0 on each architecture and requires the same compressed output and the
-  # same decompressed samples as Rust. C++ is built with -ffp-contract=off so that the compiler
-  # does not fuse multiply-adds that the source does not ask for; RTM's explicit NEON fused
-  # multiply-adds on ARM64 stay.
+  # Builds C++ ACL v2.2.0 for each SIMD flavor and requires the same compressed output and the
+  # same decompressed samples as Rust: SSE on x86-64, NEON on ARM64, no intrinsics
+  # (RTM_NO_INTRINSICS, the scalar flavor) on x86-64, and WebAssembly SIMD with emscripten, run
+  # with node (the wasm flavor of Rust, run on x86-64). C++ is built with -ffp-contract=off so
+  # that the compiler does not fuse multiply-adds that the source does not ask for; RTM's explicit
+  # NEON fused multiply-adds on ARM64 stay.
   cpp-parity:
     strategy:
       fail-fast: false
@@ -184,7 +225,22 @@ jobs:
             cpu: arm64
             ref_cxx: g++-14
             alt_cxx: clang++
+          - name: x86_64-scalar
+            os: ubuntu-latest
+            cpu: x64
+            ref_cxx: clang++
+            alt_cxx: g++-14
+            flavor: scalar
+            acl_cmake: -DUSE_SIMD_INSTRUCTIONS=false
+            ref_cmake: -DACL_NO_INTRINSICS=ON
+          - name: wasm
+            os: ubuntu-latest
+            cpu: wasm
+            flavor: wasm
+            emscripten: true
     runs-on: ${{ matrix.os }}
+    env:
+      ACL_SIMD_FLAVOR: ${{ matrix.flavor }}
     steps:
     - uses: actions/checkout@v4
     - uses: dtolnay/rust-toolchain@master
@@ -199,16 +255,32 @@ jobs:
         curl -sSfL -o "$RUNNER_TEMP/data.zip" https://github.com/nfrechette/acl-test-data/releases/download/v5/acl_regression_tests_v5.zip
         unzip -q "$RUNNER_TEMP/data.zip" -d "$RUNNER_TEMP/data"
     - name: Build C++ ACL
+      if: ${{ !matrix.emscripten }}
       env:
         CXX: g++-14
         CC: gcc-14
       run: |
-        cmake -S "$RUNNER_TEMP/acl" -B "$RUNNER_TEMP/acl_build" -DCMAKE_BUILD_TYPE=Release -DCPU_INSTRUCTION_SET=${{ matrix.cpu }} -DCMAKE_CXX_FLAGS=-ffp-contract=off
+        cmake -S "$RUNNER_TEMP/acl" -B "$RUNNER_TEMP/acl_build" -DCMAKE_BUILD_TYPE=Release -DCPU_INSTRUCTION_SET=${{ matrix.cpu }} ${{ matrix.acl_cmake }} -DCMAKE_CXX_FLAGS=-ffp-contract=off
         cmake --build "$RUNNER_TEMP/acl_build" --target acl_compressor -j "$(nproc)"
-        CXX=${{ matrix.ref_cxx }} cmake -S cpp_reference -B "$RUNNER_TEMP/cpp_reference" -DCMAKE_BUILD_TYPE=Release -DACL_DIR="$RUNNER_TEMP/acl" -DCMAKE_CXX_FLAGS=-ffp-contract=off
+        cp "$(find "$RUNNER_TEMP/acl_build" -type f -name acl_compressor -perm -u+x | head -1)" "$RUNNER_TEMP/cpp_acl_compressor"
+        CXX=${{ matrix.ref_cxx }} cmake -S cpp_reference -B "$RUNNER_TEMP/cpp_reference" -DCMAKE_BUILD_TYPE=Release -DACL_DIR="$RUNNER_TEMP/acl" ${{ matrix.ref_cmake }} -DCMAKE_CXX_FLAGS=-ffp-contract=off
         cmake --build "$RUNNER_TEMP/cpp_reference" -j "$(nproc)"
-        CXX=${{ matrix.alt_cxx }} cmake -S cpp_reference -B "$RUNNER_TEMP/cpp_reference_alt" -DCMAKE_BUILD_TYPE=Release -DACL_DIR="$RUNNER_TEMP/acl" -DCMAKE_CXX_FLAGS=-ffp-contract=off
+        cp "$RUNNER_TEMP/cpp_reference/acl_cpp_reference" "$RUNNER_TEMP/cpp_acl_reference"
+        CXX=${{ matrix.alt_cxx }} cmake -S cpp_reference -B "$RUNNER_TEMP/cpp_reference_alt" -DCMAKE_BUILD_TYPE=Release -DACL_DIR="$RUNNER_TEMP/acl" ${{ matrix.ref_cmake }} -DCMAKE_CXX_FLAGS=-ffp-contract=off
         cmake --build "$RUNNER_TEMP/cpp_reference_alt" -j "$(nproc)"
+    - uses: mymindstorm/setup-emsdk@v14
+      if: matrix.emscripten
+    - name: Build C++ ACL with emscripten
+      if: matrix.emscripten
+      run: |
+        emcmake cmake -S "$RUNNER_TEMP/acl" -B "$RUNNER_TEMP/acl_build" -DCMAKE_BUILD_TYPE=Release -DCPU_INSTRUCTION_SET=wasm -DUSE_SIMD_INSTRUCTIONS=true
+        cmake --build "$RUNNER_TEMP/acl_build" --target acl_compressor -j "$(nproc)"
+        emcmake cmake -S cpp_reference -B "$RUNNER_TEMP/cpp_reference" -DCMAKE_BUILD_TYPE=Release -DACL_DIR="$RUNNER_TEMP/acl"
+        cmake --build "$RUNNER_TEMP/cpp_reference" -j "$(nproc)"
+        # Wrappers that run the WebAssembly modules with node
+        wrap() { printf '#!/bin/sh\nexec node "%s" "$@"\n' "$1" > "$2"; chmod +x "$2"; }
+        wrap "$(find "$RUNNER_TEMP/acl_build" -name acl_compressor.js | head -1)" "$RUNNER_TEMP/cpp_acl_compressor"
+        wrap "$RUNNER_TEMP/cpp_reference/acl_cpp_reference.js" "$RUNNER_TEMP/cpp_acl_reference"
     - name: Build Rust
       run: |
         cargo build --release -p acl_tools --bin acl_compressor
@@ -218,12 +290,11 @@ jobs:
         PARITY_WORK: ${{ runner.temp }}/parity
       run: |
         clips=$(dirname "$(find "$RUNNER_TEMP/data" -name '*.acl' | head -1)")
-        bash .github/scripts/cpp_parity.sh "$PWD/target/release/acl_compressor" \
-          "$(find "$RUNNER_TEMP/acl_build" -type f -name acl_compressor -perm -u+x | head -1)" \
-          "$PWD/target/release/acl_bench" "$RUNNER_TEMP/cpp_reference/acl_cpp_reference" \
+        bash .github/scripts/cpp_parity.sh "$PWD/target/release/acl_compressor" "$RUNNER_TEMP/cpp_acl_compressor" \
+          "$PWD/target/release/acl_bench" "$RUNNER_TEMP/cpp_acl_reference" \
           "$clips" "$RUNNER_TEMP/acl/test_data/configs"
     - name: Compare the decompression with C++ built with ${{ matrix.alt_cxx }} (not required)
-      if: always()
+      if: always() && matrix.alt_cxx
       env:
         PARITY_WORK: ${{ runner.temp }}/parity
       run: |

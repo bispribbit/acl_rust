@@ -82,23 +82,21 @@ pub const unsafe fn read_u32(ptr: *const u8, offset: usize) -> u32 {
 /// `memory_prefetch`: a hint, the address does not need to be valid.
 #[inline(always)]
 #[cfg_attr(
-    not(target_arch = "x86_64"),
+    not(acl_x86),
     expect(
         clippy::missing_const_for_fn,
         reason = "a no-op without x86-64, where it cannot be const"
     )
 )]
 pub fn prefetch(ptr: *const u8) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(acl_x86)]
     {
         // SAFETY: prefetching never faults, even on an invalid address.
         unsafe {
-            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
-                ptr.cast::<i8>(),
-            );
+            crate::math::arch::_mm_prefetch::<{ crate::math::arch::_MM_HINT_T0 }>(ptr.cast::<i8>());
         };
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(acl_x86))]
     {
         _ = ptr;
     }
@@ -107,9 +105,9 @@ pub fn prefetch(ptr: *const u8) {
 /// `rtm::scalar_clamp`, with the semantics of `minss`/`maxss` on x86.
 #[inline(always)]
 pub fn scalar_clamp(input: f32, min: f32, max: f32) -> f32 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(acl_x86)]
     {
-        use core::arch::x86_64::{_mm_cvtss_f32, _mm_max_ss, _mm_min_ss, _mm_set_ss};
+        use crate::math::arch::{_mm_cvtss_f32, _mm_max_ss, _mm_min_ss, _mm_set_ss};
         // SAFETY: SSE2 is part of the x86_64 baseline.
         unsafe {
             _mm_cvtss_f32(_mm_min_ss(
@@ -118,7 +116,7 @@ pub fn scalar_clamp(input: f32, min: f32, max: f32) -> f32 {
             ))
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(acl_x86))]
     {
         let clamped_min = if input > min { input } else { min };
         if clamped_min < max { clamped_min } else { max }

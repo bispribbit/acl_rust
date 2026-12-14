@@ -32,3 +32,21 @@ else()
 		target_compile_definitions(acl_cpp_reference PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
 	endif()
 endif()
+
+# The C++ counterpart of the scalar flavor of the Rust build (ACL_SIMD_FLAVOR=scalar): RTM and ACL
+# without intrinsics, as ACL's own CMake does with USE_SIMD_INSTRUCTIONS=false.
+option(ACL_NO_INTRINSICS "Build without SIMD intrinsics (RTM_NO_INTRINSICS)" OFF)
+if(ACL_NO_INTRINSICS)
+	target_compile_definitions(acl_cpp_reference PRIVATE RTM_NO_INTRINSICS)
+endif()
+
+# WebAssembly with emscripten (emcmake cmake ...), as ACL's own acl_compressor: WASM SIMD unless
+# ACL_NO_INTRINSICS, run with node and the raw node file system.
+if(EMSCRIPTEN)
+	if(NOT ACL_NO_INTRINSICS)
+		target_compile_options(acl_cpp_reference PRIVATE -msimd128)
+	endif()
+	target_compile_options(acl_cpp_reference PRIVATE -fwasm-exceptions)
+	target_link_options(acl_cpp_reference PRIVATE -fwasm-exceptions "SHELL:-s NODERAWFS=1" "SHELL:-s ENVIRONMENT=node"
+		"SHELL:-s ALLOW_MEMORY_GROWTH=1" "SHELL:-s STACK_SIZE=5MB")
+endif()

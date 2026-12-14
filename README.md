@@ -13,7 +13,7 @@ The compressed format is the same as in the C++ library, so a clip that the C++ 
 | Transform decompression (`vqvf`, `vqf`, `vqsf`): seek, `decompress_tracks`, `decompress_track` | Done, bit-exact with C++ |
 | Database (streaming): `build_database`, `split_database_bulk_data`, `strip_database_quality_tier`, database context and streamers, seek with a database | Done, bit-exact with C++ |
 | Scalar track decompression (`float1f` to `float4f`, `vector4f`, extended samples) | Done, bit-exact with C++ |
-| Compression | Not yet |
+| Compression (`acl_compressor`, every config of `acl/test_data`) | Done, bit-exact with C++ |
 
 ## Usage
 
@@ -37,6 +37,20 @@ As in C++, `TrackWriter` lets you write the output straight into your own pose f
 `acl` is `no_std` and needs only `alloc`. Its default `std` feature only makes it use the `std` float functions. Without that feature, `acl` uses SSE4.1 instructions on x86-64, or the `libm` crate on other targets. These functions are exactly rounded, so the output is the same with or without `std`.
 
 The build targets `x86-64-v2` (SSE4.2 and POPCNT, see `.cargo/config.toml`), which is the instruction set of ACL's `ACL_ISA_LEVEL=v2`.
+
+## Platforms
+
+The C++ library computes in a different order on each SIMD instruction set, so its output differs between platforms. `acl` follows the C++ code path of its target (see `crates/acl/build.rs`), and CI compares each one with the C++ library built for it:
+
+| Target | C++ code path | Compared with |
+| --- | --- | --- |
+| x86-64, and 32-bit x86 with SSE2 | SSE2 to SSE4 | C++ on x86-64 (32-bit x86 gives the same output as x86-64) |
+| ARM64 | NEON with fused multiply-adds | C++ on ARM64 |
+| 32-bit ARM with NEON | NEON | Not compared yet |
+| WebAssembly with `simd128` | WASM SIMD | C++ built with emscripten, run with node |
+| Others (RISC-V, WebAssembly without SIMD, ...) | No intrinsics (`RTM_NO_INTRINSICS`) | C++ built without intrinsics |
+
+The environment variable `ACL_SIMD_FLAVOR` (`sse`, `neon64`, `neon`, `wasm` or `scalar`) runs the code path of another platform, for instance to check the ARM64 output on an x86-64 machine.
 
 ## Validation against the C++ library
 

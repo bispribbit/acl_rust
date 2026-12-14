@@ -72,9 +72,9 @@ fn num_raw_bit_rate_bits(version: CompressedTracksVersion) -> u32 {
 /// `range_reduction_masks_t`: per sample, whether to skip the segment and the clip range
 /// reduction. On x86 it is the `__m128i` of the C++ code: 8 lanes of 16 bits, segment masks then
 /// clip masks.
-#[cfg(target_arch = "x86_64")]
+#[cfg(acl_x86)]
 mod masks {
-    use core::arch::x86_64::{
+    use crate::math::arch::{
         __m128i, _mm_castsi128_ps, _mm_set_epi32, _mm_setzero_si128, _mm_unpackhi_epi16,
         _mm_unpacklo_epi8, _mm_unpacklo_epi16,
     };
@@ -119,7 +119,7 @@ mod masks {
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(acl_x86))]
 mod masks {
     use crate::math::{Mask4f, Vector4f};
 
@@ -260,9 +260,9 @@ unsafe fn unpack_segment_range_data(
     scratch_offset: usize,
     output_scratch: &mut SegmentAnimatedScratch,
 ) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(acl_x86)]
     let (min_xxxx, min_yyyy, min_zzzz, extent_xxxx, extent_yyyy, extent_zzzz) = {
-        use core::arch::x86_64::{
+        use crate::math::arch::{
             __m128i, _mm_cvtepi32_ps, _mm_loadl_epi64, _mm_loadu_si128, _mm_mul_ps, _mm_set_ps1,
             _mm_setzero_si128, _mm_unpackhi_epi8, _mm_unpackhi_epi16, _mm_unpacklo_epi8,
             _mm_unpacklo_epi16,
@@ -293,7 +293,7 @@ unsafe fn unpack_segment_range_data(
             )
         }
     };
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(acl_x86))]
     let (min_xxxx, min_yyyy, min_zzzz, extent_xxxx, extent_yyyy, extent_zzzz) = {
         // SAFETY: the caller guarantees 24 readable bytes.
         let bytes = unsafe { segment_range_data.cast::<[u8; 24]>().read_unaligned() };

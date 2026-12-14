@@ -28,8 +28,8 @@ pub fn quat_mul(lhs: Quatf, rhs: Quatf) -> Quatf {
         let result = Vector4f::new(lz, lw, -lx, -ly).mul_add(Vector4f::splat(ry), result);
         Quatf(Vector4f::new(-ly, lx, lw, -lz).mul_add(Vector4f::splat(rz), result))
     }
-    // 32-bit ARM: the scalar code, left to right.
-    #[cfg(acl_simd = "neon")]
+    // 32-bit ARM and the scalar code: left to right.
+    #[cfg(any(acl_simd = "neon", acl_simd = "scalar"))]
     {
         let x = ((rw * lx + rx * lw) + ry * lz) - rz * ly;
         let y = ((rw * ly - rx * lz) + ry * lw) + rz * lx;
@@ -37,7 +37,7 @@ pub fn quat_mul(lhs: Quatf, rhs: Quatf) -> Quatf {
         let w = ((rw * lw - rx * lx) - ry * ly) - rz * lz;
         Quatf::new(x, y, z, w)
     }
-    #[cfg(not(acl_neon))]
+    #[cfg(any(acl_simd = "sse", acl_simd = "wasm"))]
     {
         // result0 = r.w * l + (r.x * l.wzyx ^ (0, -0, 0, -0))
         // result1 = (r.y * l.zwxy ^ (0, 0, -0, -0)) + (r.z * l.yxwz ^ (-0, 0, 0, -0))
@@ -67,7 +67,15 @@ pub fn quat_mul_vector3(vector: Vector4f, rotation: Quatf) -> Vector4f {
         let z = ((rw * tz + rx * ty) - ry * tx) + rz * tw;
         Vector4f::new(x, y, z, z)
     }
-    #[cfg(not(acl_neon))]
+    // The scalar code: `quat_mul(quat_mul(quat_conjugate(rotation), vector), rotation)`, with w = 0
+    // in the vector.
+    #[cfg(acl_simd = "scalar")]
+    {
+        let [vx, vy, vz, _] = vector.to_array();
+        let vector_quat = Quatf::new(vx, vy, vz, 0.0);
+        quat_mul(quat_mul(rotation.conjugate(), vector_quat), rotation).0
+    }
+    #[cfg(any(acl_simd = "sse", acl_simd = "wasm"))]
     {
         let [vx, vy, vz, _] = vector.to_array();
         let [x, y, z, w] = rotation.to_array();
@@ -117,14 +125,14 @@ pub fn vector_cast(input: Vector4f) -> Vector4d {
     input.to_array().map(f64::from)
 }
 
-/// `rtm::quat_dot`: `(x * x + z * z) + (y * y + w * w)` with SSE2 and on ARM64, left to right on
-/// 32-bit ARM.
+/// `rtm::quat_dot`: `(x * x + z * z) + (y * y + w * w)` with SSE2, WASM and on ARM64,
+/// `(x * x + y * y) + (z * z + w * w)` on 32-bit ARM and in the scalar code.
 pub fn quat_dot_d(lhs: Quatd, rhs: Quatd) -> f64 {
-    #[cfg(acl_simd = "neon")]
+    #[cfg(any(acl_simd = "neon", acl_simd = "scalar"))]
     {
-        ((lhs[0] * rhs[0] + lhs[1] * rhs[1]) + lhs[2] * rhs[2]) + lhs[3] * rhs[3]
+        (lhs[0] * rhs[0] + lhs[1] * rhs[1]) + (lhs[2] * rhs[2] + lhs[3] * rhs[3])
     }
-    #[cfg(not(acl_simd = "neon"))]
+    #[cfg(any(acl_simd = "sse", acl_simd = "neon64", acl_simd = "wasm"))]
     {
         (lhs[0] * rhs[0] + lhs[2] * rhs[2]) + (lhs[1] * rhs[1] + lhs[3] * rhs[3])
     }
@@ -155,8 +163,8 @@ pub fn quat_mul_d(lhs: Quatd, rhs: Quatd) -> Quatd {
         let w = fma(-lz, rz, fma(-ly, ry, fma(-lx, rx, lw * rw)));
         [x, y, z, w]
     }
-    // 32-bit ARM: the scalar code, left to right.
-    #[cfg(acl_simd = "neon")]
+    // 32-bit ARM, WASM and the scalar code: left to right.
+    #[cfg(any(acl_simd = "neon", acl_simd = "wasm", acl_simd = "scalar"))]
     {
         let x = ((rw * lx + rx * lw) + ry * lz) - rz * ly;
         let y = ((rw * ly - rx * lz) + ry * lw) + rz * lx;
@@ -164,7 +172,7 @@ pub fn quat_mul_d(lhs: Quatd, rhs: Quatd) -> Quatd {
         let w = ((rw * lw - rx * lx) - ry * ly) - rz * lz;
         [x, y, z, w]
     }
-    #[cfg(not(acl_neon))]
+    #[cfg(acl_simd = "sse")]
     {
         let x = (rw * lx + rx * lw) + (ry * lz + -(rz * ly));
         let y = (rw * ly + -(rx * lz)) + (ry * lw + rz * lx);
@@ -225,37 +233,106 @@ pub fn rigid_error_terms_precise(
     }
 }
 
-/// `rtm::scalar_max` (SSE2 `maxsd`): `lhs > rhs ? lhs : rhs`.
+// `rtm::scalar_min` and `rtm::scalar_max`: `minss`/`maxss` (`minsd`/`maxsd`) with SSE, which return
+// `rhs` when the inputs compare equal, and `std::min`/`std::max` otherwise, which return `lhs`.
+// The two differ for zeros of different signs and for NaNs.
+
+/// `rtm::scalar_max`.
 pub fn max_d(lhs: f64, rhs: f64) -> f64 {
-    if lhs > rhs { lhs } else { rhs }
+    #[cfg(acl_simd = "sse")]
+    {
+        if lhs > rhs { lhs } else { rhs }
+    }
+    #[cfg(not(acl_simd = "sse"))]
+    {
+        if lhs < rhs { rhs } else { lhs }
+    }
 }
 
-/// `rtm::scalar_min` (SSE2 `minsd`): `lhs < rhs ? lhs : rhs`.
+/// `rtm::scalar_min`.
 pub fn min_d(lhs: f64, rhs: f64) -> f64 {
-    if lhs < rhs { lhs } else { rhs }
+    #[cfg(acl_simd = "sse")]
+    {
+        if lhs < rhs { lhs } else { rhs }
+    }
+    #[cfg(not(acl_simd = "sse"))]
+    {
+        if rhs < lhs { rhs } else { lhs }
+    }
 }
 
-/// `rtm::scalar_max` (SSE `maxss`): `lhs > rhs ? lhs : rhs`.
+/// `rtm::scalar_max`.
 pub fn max_f(lhs: f32, rhs: f32) -> f32 {
-    if lhs > rhs { lhs } else { rhs }
+    #[cfg(acl_simd = "sse")]
+    {
+        if lhs > rhs { lhs } else { rhs }
+    }
+    #[cfg(not(acl_simd = "sse"))]
+    {
+        if lhs < rhs { rhs } else { lhs }
+    }
 }
 
-/// `rtm::scalar_min` (SSE `minss`): `lhs < rhs ? lhs : rhs`.
+/// `rtm::scalar_min`.
+#[cfg_attr(acl_neon, expect(dead_code, reason = "NEON has its own vector_min"))]
 pub fn min_f(lhs: f32, rhs: f32) -> f32 {
-    if lhs < rhs { lhs } else { rhs }
+    #[cfg(acl_simd = "sse")]
+    {
+        if lhs < rhs { lhs } else { rhs }
+    }
+    #[cfg(not(acl_simd = "sse"))]
+    {
+        if rhs < lhs { rhs } else { lhs }
+    }
 }
 
-/// `_mm_min_ps(lhs, rhs)` lane by lane.
+/// `vminq_f32` lane: NaN if either input is NaN, and -0 is below +0.
+#[cfg(acl_neon)]
+fn neon_min(lhs: f32, rhs: f32) -> f32 {
+    if lhs.is_nan() || rhs.is_nan() {
+        f32::NAN
+    } else if lhs == rhs {
+        f32::from_bits(lhs.to_bits() | rhs.to_bits())
+    } else if lhs < rhs {
+        lhs
+    } else {
+        rhs
+    }
+}
+
+/// `vmaxq_f32` lane: NaN if either input is NaN, and +0 is above -0.
+#[cfg(acl_neon)]
+fn neon_max(lhs: f32, rhs: f32) -> f32 {
+    if lhs.is_nan() || rhs.is_nan() {
+        f32::NAN
+    } else if lhs == rhs {
+        f32::from_bits(lhs.to_bits() & rhs.to_bits())
+    } else if lhs > rhs {
+        lhs
+    } else {
+        rhs
+    }
+}
+
+/// `rtm::vector_min`: `_mm_min_ps`, `vminq_f32` or `scalar_min` lane by lane.
 pub fn vector_min(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+    #[cfg(acl_neon)]
+    let min = neon_min;
+    #[cfg(not(acl_neon))]
+    let min = min_f;
     let (lhs, rhs) = (lhs.to_array(), rhs.to_array());
-    let [x, y, z, w]: [f32; 4] = core::array::from_fn(|i| min_f(lhs[i], rhs[i]));
+    let [x, y, z, w]: [f32; 4] = core::array::from_fn(|i| min(lhs[i], rhs[i]));
     Vector4f::new(x, y, z, w)
 }
 
-/// `_mm_max_ps(lhs, rhs)` lane by lane.
+/// `rtm::vector_max`: `_mm_max_ps`, `vmaxq_f32` or `scalar_max` lane by lane.
 pub fn vector_max(lhs: Vector4f, rhs: Vector4f) -> Vector4f {
+    #[cfg(acl_neon)]
+    let max = neon_max;
+    #[cfg(not(acl_neon))]
+    let max = max_f;
     let (lhs, rhs) = (lhs.to_array(), rhs.to_array());
-    let [x, y, z, w]: [f32; 4] = core::array::from_fn(|i| max_f(lhs[i], rhs[i]));
+    let [x, y, z, w]: [f32; 4] = core::array::from_fn(|i| max(lhs[i], rhs[i]));
     Vector4f::new(x, y, z, w)
 }
 
@@ -674,12 +751,13 @@ impl Matrix3x4 {
 pub fn vector_normalize3_or(input: Vector4f, fallback: Vector4f) -> Vector4f {
     let len_sq = vector_dot3(input, input);
     if len_sq >= 1.0e-8 {
-        // `RTM_IMPL_VECTOR4F_NORMALIZE`: a division with SSE, a multiply by the reciprocal with NEON
-        #[cfg(acl_neon)]
+        // `RTM_IMPL_VECTOR4F_NORMALIZE`: a division with SSE and WASM, a multiply by the reciprocal
+        // otherwise
+        #[cfg(not(any(acl_simd = "sse", acl_simd = "wasm")))]
         {
             input.mul_scalar(1.0 / scalar::sqrt(len_sq))
         }
-        #[cfg(not(acl_neon))]
+        #[cfg(any(acl_simd = "sse", acl_simd = "wasm"))]
         {
             core::ops::Div::div(input, Vector4f::splat(scalar::sqrt(len_sq)))
         }
