@@ -52,8 +52,24 @@ pub fn quat_mul(lhs: Quatf, rhs: Quatf) -> Quatf {
 /// `rtm::quat_mul_vector3`.
 pub fn quat_mul_vector3(vector: Vector4f, rotation: Quatf) -> Vector4f {
     // NEON: the two quaternion products in scalar code, left to right, with `-rotation` for the
-    // conjugate. The w lane is z.
-    #[cfg(acl_neon)]
+    // conjugate. The w lane is z. Clang fuses each product with the sum on its left, or with the
+    // first product when that sum is a single product (`acl_fp_contract`).
+    #[cfg(acl_fp_contract)]
+    {
+        let fma = scalar::fused_mul_add;
+        let [vx, vy, vz, _] = vector.to_array();
+        let [rx, ry, rz, rw] = rotation.to_array();
+        let (nx, ny, nz) = (-rx, -ry, -rz);
+        let tx = fma(-vz, ny, fma(vx, rw, vy * nz));
+        let ty = fma(vz, nx, fma(-vx, nz, vy * rw));
+        let tz = fma(vz, rw, fma(vx, ny, -(vy * nx)));
+        let tw = fma(-vz, nz, fma(-vx, nx, -(vy * ny)));
+        let x = fma(-rz, ty, fma(ry, tz, fma(rw, tx, rx * tw)));
+        let y = fma(rz, tx, fma(ry, tw, fma(rw, ty, -(rx * tz))));
+        let z = fma(rz, tw, fma(-ry, tx, fma(rw, tz, rx * ty)));
+        Vector4f::new(x, y, z, z)
+    }
+    #[cfg(all(acl_neon, not(acl_fp_contract)))]
     {
         let [vx, vy, vz, _] = vector.to_array();
         let [rx, ry, rz, rw] = rotation.to_array();

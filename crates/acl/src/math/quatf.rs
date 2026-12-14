@@ -287,9 +287,9 @@ pub fn vector_dot_stable(input0: Vector4f, input1: Vector4f) -> f32 {
 #[inline(always)]
 pub fn quat_from_positive_w_stable(input: Vector4f) -> Quatf {
     let [x, y, z, _] = input.to_array();
-    let result = 1.0 - x * x;
-    let result = result - y * y;
-    let w_squared = result - z * z;
+    let result = scalar::neg_mul_sub(x, x, 1.0);
+    let result = scalar::neg_mul_sub(y, y, result);
+    let w_squared = scalar::neg_mul_sub(z, z, result);
     let w = scalar::sqrt(w_squared.abs());
     Quatf::new(x, y, z, w)
 }

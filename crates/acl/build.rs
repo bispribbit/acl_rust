@@ -12,6 +12,15 @@
 //! The flavor only picks algorithms: the instructions follow the target. Setting the environment
 //! variable `ACL_SIMD_FLAVOR` overrides the flavor, for instance to run the ARM64 algorithms on
 //! an x86-64 machine and compare them with the output of the C++ library built for ARM64.
+//!
+//! On ARM64 the output also depends on the C++ compiler. RTM wraps its headers in
+//! `#pragma float_control(precise, on)`, which turns floating point contraction on under clang,
+//! whatever `-ffp-contract` says: clang fuses each multiply and add of one expression in the scalar
+//! code of RTM (`scalar_neg_mul_sub`, `quat_dot`, the ARM64 `quat_mul_vector3`, ...) into one
+//! instruction, and GCC does not. Clang builds every Android and Apple program, thus the `neon64`
+//! flavor fuses them as clang 16 and later does (cfg `acl_fp_contract`). Setting the environment
+//! variable `ACL_FP_CONTRACT` to `off` gives the output of C++ ACL built with GCC instead (`clang`
+//! is the default).
 
 fn main() {
     println!(
@@ -69,5 +78,25 @@ fn main() {
     }
     if flavor == "neon64" {
         println!("cargo::rustc-cfg=acl_fused_mul_add");
+    }
+
+    // `acl_fp_contract`: the plain float expressions of RTM are fused as clang fuses them.
+    println!("cargo::rustc-check-cfg=cfg(acl_fp_contract)");
+    println!("cargo::rerun-if-env-changed=ACL_FP_CONTRACT");
+    let contract = match std::env::var("ACL_FP_CONTRACT") {
+        Ok(contract) if !contract.is_empty() => contract,
+        _ if flavor == "neon64" => "clang".to_owned(),
+        _ => "off".to_owned(),
+    };
+    assert!(
+        matches!(contract.as_str(), "clang" | "off"),
+        "ACL_FP_CONTRACT must be clang or off, not {contract}"
+    );
+    assert!(
+        contract == "off" || flavor == "neon64",
+        "ACL_FP_CONTRACT=clang needs the neon64 flavor"
+    );
+    if contract == "clang" {
+        println!("cargo::rustc-cfg=acl_fp_contract");
     }
 }

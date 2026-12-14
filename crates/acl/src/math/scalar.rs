@@ -90,6 +90,26 @@ pub fn mul_add(s0: f32, s1: f32, s2: f32) -> f32 {
     }
 }
 
+/// `rtm::scalar_neg_mul_sub(s0, s1, s2)`: `s2 - s0 * s1`. RTM writes it as one expression, which
+/// clang fuses (`acl_fp_contract`).
+#[inline]
+pub fn neg_mul_sub(s0: f32, s1: f32, s2: f32) -> f32 {
+    #[cfg(acl_fp_contract)]
+    {
+        fused_mul_add(-s0, s1, s2)
+    }
+    #[cfg(not(acl_fp_contract))]
+    {
+        s2 - s0 * s1
+    }
+}
+
+/// `rtm::scalar_lerp(start, end, alpha)`: `end * alpha + (start - start * alpha)`.
+#[inline]
+pub fn lerp(start: f32, end: f32, alpha: f32) -> f32 {
+    mul_add(end, alpha, neg_mul_sub(start, alpha, start))
+}
+
 /// One lane of `rtm::vector_mul_add(v0, v1, v2)`: `v0 * v1 + v2`, fused on ARM64 (`vfmaq_f32`).
 #[inline]
 pub fn vector_lane_mul_add(v0: f32, v1: f32, v2: f32) -> f32 {

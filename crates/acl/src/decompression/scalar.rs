@@ -285,7 +285,7 @@ const unsafe fn unpack_sample_interpolator(packed_data: *const u8, bit_offset: u
 /// `rtm::scalar_lerp`: `end * alpha + (start - start * alpha)`, the multiply-add fused on NEON.
 #[inline(always)]
 fn scalar_lerp(start: f32, end: f32, alpha: f32) -> f32 {
-    crate::math::scalar::mul_add(end, alpha, start - start * alpha)
+    crate::math::scalar::lerp(start, end, alpha)
 }
 
 /// A scalar sample type: the unpack functions and the writer call of one track type.

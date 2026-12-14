@@ -71,6 +71,8 @@ jobs:
           ACL_SIMD_FLAVOR=$flavor cargo clippy -p acl --all-targets -- -D warnings
           ACL_SIMD_FLAVOR=$flavor cargo clippy -p acl --no-default-features --all-targets -- -D warnings
         done
+        # ARM64 without the multiply-adds that clang fuses (the output of C++ ACL built with GCC)
+        ACL_SIMD_FLAVOR=neon64 ACL_FP_CONTRACT=off cargo clippy -p acl --all-targets -- -D warnings
 
   # `acl` on the other targets that C++ ACL supports. x86 (with SSE2), ARM64 and WebAssembly with
   # SIMD have their own `Vector4f`, the others use the scalar fallback.
@@ -223,18 +225,19 @@ jobs:
   # Builds C++ ACL v2.2.0 for each SIMD flavor and requires the same compressed output and the
   # same decompressed samples as Rust: SSE on x86-64, NEON on ARM64, no intrinsics
   # (RTM_NO_INTRINSICS, the scalar flavor) on x86-64, and WebAssembly SIMD with emscripten, run
-  # with node (the wasm flavor of Rust, run on x86-64), and x86-64-v3. C++ is built with -ffp-contract=off so
-  # that the compiler does not fuse multiply-adds that the source does not ask for; RTM's explicit
-  # NEON fused multiply-adds on ARM64 stay.
+  # with node (the wasm flavor of Rust, run on x86-64), and x86-64-v3. On x86-64, C++ is built with
+  # -ffp-contract=off so that GCC does not fuse multiply-adds that the source does not ask for. On
+  # ARM64, C++ is built with clang and its default flags, as for Android and Apple platforms: clang
+  # fuses the multiply-adds of the scalar code of RTM (see crates/acl/build.rs), and so does Rust.
   cpp-parity:
     strategy:
       fail-fast: false
       matrix:
         include:
           # The decompression of C++ ACL depends on the compiler: on x86-64, g++ 14 gives other
-          # poses than clang++ and MSVC (which agree with each other), and on ARM64 RTM enables
-          # vrndns and other intrinsics only with clang++. Rust matches the compilers that agree:
-          # clang++ and MSVC on x86-64, g++ on ARM64. The other compiler is compared, not required.
+          # poses than clang++ and MSVC (which agree with each other), and on ARM64 clang++ fuses
+          # multiply-adds that g++ does not. Rust matches clang++ (and MSVC on x86-64). The other
+          # compiler is compared, not required: on ARM64 with Rust built with ACL_FP_CONTRACT=off.
           - name: x86_64
             os: ubuntu-latest
             cpu: x64
@@ -243,8 +246,13 @@ jobs:
           - name: aarch64
             os: ubuntu-24.04-arm
             cpu: arm64
-            ref_cxx: g++-14
-            alt_cxx: clang++
+            cpp_cxx: clang++
+            cpp_cc: clang
+            cpp_flags: -ffp-contract=on
+            ref_cxx: clang++
+            ref_flags: -ffp-contract=on
+            alt_cxx: g++-14
+            alt_contract: off
           - name: x86_64-scalar
             os: ubuntu-latest
             cpu: x64
@@ -287,13 +295,13 @@ jobs:
     - name: Build C++ ACL
       if: ${{ !matrix.emscripten }}
       env:
-        CXX: g++-14
-        CC: gcc-14
+        CXX: ${{ matrix.cpp_cxx || 'g++-14' }}
+        CC: ${{ matrix.cpp_cc || 'gcc-14' }}
       run: |
-        cmake -S "$RUNNER_TEMP/acl" -B "$RUNNER_TEMP/acl_build" -DCMAKE_BUILD_TYPE=Release -DCPU_INSTRUCTION_SET=${{ matrix.cpu }} ${{ matrix.acl_cmake }} -DCMAKE_CXX_FLAGS=-ffp-contract=off
+        cmake -S "$RUNNER_TEMP/acl" -B "$RUNNER_TEMP/acl_build" -DCMAKE_BUILD_TYPE=Release -DCPU_INSTRUCTION_SET=${{ matrix.cpu }} ${{ matrix.acl_cmake }} -DCMAKE_CXX_FLAGS=${{ matrix.cpp_flags || '-ffp-contract=off' }}
         cmake --build "$RUNNER_TEMP/acl_build" --target acl_compressor -j "$(nproc)"
         cp "$(find "$RUNNER_TEMP/acl_build" -type f -name acl_compressor -perm -u+x | head -1)" "$RUNNER_TEMP/cpp_acl_compressor"
-        CXX=${{ matrix.ref_cxx }} cmake -S cpp_reference -B "$RUNNER_TEMP/cpp_reference" -DCMAKE_BUILD_TYPE=Release -DACL_DIR="$RUNNER_TEMP/acl" ${{ matrix.ref_cmake }} -DCMAKE_CXX_FLAGS=-ffp-contract=off
+        CXX=${{ matrix.ref_cxx }} cmake -S cpp_reference -B "$RUNNER_TEMP/cpp_reference" -DCMAKE_BUILD_TYPE=Release -DACL_DIR="$RUNNER_TEMP/acl" ${{ matrix.ref_cmake }} -DCMAKE_CXX_FLAGS=${{ matrix.ref_flags || '-ffp-contract=off' }}
         cmake --build "$RUNNER_TEMP/cpp_reference" -j "$(nproc)"
         cp "$RUNNER_TEMP/cpp_reference/acl_cpp_reference" "$RUNNER_TEMP/cpp_acl_reference"
         CXX=${{ matrix.alt_cxx }} cmake -S cpp_reference -B "$RUNNER_TEMP/cpp_reference_alt" -DCMAKE_BUILD_TYPE=Release -DACL_DIR="$RUNNER_TEMP/acl" ${{ matrix.ref_cmake }} -DCMAKE_CXX_FLAGS=-ffp-contract=off
@@ -329,7 +337,13 @@ jobs:
         PARITY_WORK: ${{ runner.temp }}/parity
       run: |
         "$RUNNER_TEMP/cpp_reference_alt/acl_cpp_reference" dump --all "$PARITY_WORK/clips" > "$PARITY_WORK/dump_alt.txt"
-        echo "${{ matrix.alt_cxx }} vs Rust: $(diff "$PARITY_WORK/dump_alt.txt" "$PARITY_WORK/dump_rust.txt" | grep -c "^>") lines differ"
+        rust_dump="$PARITY_WORK/dump_rust.txt"
+        if [ -n "${{ matrix.alt_contract }}" ]; then
+          ACL_FP_CONTRACT=${{ matrix.alt_contract }} cargo build --release -p acl_bench --target-dir target/alt
+          target/alt/release/acl_bench dump --all "$PARITY_WORK/clips" > "$PARITY_WORK/dump_rust_alt.txt" 2>&1
+          rust_dump="$PARITY_WORK/dump_rust_alt.txt"
+        fi
+        echo "${{ matrix.alt_cxx }} vs Rust: $(diff "$PARITY_WORK/dump_alt.txt" "$rust_dump" | grep -c "^>") lines differ"
     - name: Upload the C++ outputs
       if: always()
       uses: actions/upload-artifact@v4
@@ -340,4 +354,5 @@ jobs:
           ${{ runner.temp }}/parity/dump_cpp.txt
           ${{ runner.temp }}/parity/dump_alt.txt
           ${{ runner.temp }}/parity/dump_rust.txt
+          ${{ runner.temp }}/parity/dump_rust_alt.txt
           ${{ runner.temp }}/parity/compression.txt
