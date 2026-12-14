@@ -1,0 +1,16 @@
+[package]
+name = "acl_compression"
+version = "0.1.0"
+description = "Rust port of the Animation Compression Library (ACL) v2.2.0: compression and the SJSON clip format"
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+acl_core = { workspace = true, features = ["std"] }
+acl_decompression = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+libm = "0.2"

@@ -16,6 +16,19 @@ The compressed format is the same as in the C++ library, so a clip that the C++ 
 | Compression (`acl_compressor`, every config of `acl/test_data`) | Done, bit-exact with C++ |
 | Peak memory estimate (`estimate_compression_peak_memory_usage`, `compression_memory_desc_t`) | Done: counts the buffers of the Rust compression, tested against its measured peak |
 
+## Crates
+
+The library is split as the directories of the C++ library, so that a game ships only the runtime:
+
+| Crate | Contents | `std` |
+| --- | --- | --- |
+| [`acl_core`](crates/acl_core) | Math, compressed formats (`compressed_tracks`, `compressed_database`), shared types | Optional (`no_std` + `alloc`) |
+| [`acl_decompression`](crates/acl_decompression) | Decompression and database streaming: the runtime | Optional (`no_std` + `alloc`) |
+| [`acl_compression`](crates/acl_compression) | Compression, database building, peak memory estimate, SJSON clip reader and writer (`io`) | Required |
+| [`acl`](crates/acl) | Re-exports the three as `acl::core`, `acl::math`, `acl::decompression`, `acl::compression` and `acl::io` | Default features `std` and `compression`; without them, only the `no_std` runtime |
+
+A game depends on `acl_decompression` (or `acl` with `default-features = false`), and its tools on `acl_compression` (or `acl`).
+
 ## Usage
 
 ```rust
@@ -35,13 +48,13 @@ context.decompress_tracks(&mut pose);
 
 As in C++, `TrackWriter` lets you write the output straight into your own pose format. `DecompressionSettings` removes the code for formats and features you don't use at compile time.
 
-`acl` is `no_std` and needs only `alloc`. Its default `std` feature only makes it use the `std` float functions. Without that feature, `acl` uses SSE4.1 instructions on x86-64, or the `libm` crate on other targets. These functions are exactly rounded, so the output is the same with or without `std`.
+The runtime (`acl_core` and `acl_decompression`) is `no_std` and needs only `alloc`. Its default `std` feature only makes it use the `std` float functions. Without that feature, it uses SSE4.1 instructions on x86-64, or the `libm` crate on other targets. These functions are exactly rounded, so the output is the same with or without `std`.
 
 The build targets `x86-64-v2` (SSE4.2 and POPCNT, see `.cargo/config.toml`), which is the instruction set of ACL's `ACL_ISA_LEVEL=v2`. With `-C target-cpu=x86-64-v3` (AVX2, FMA, BMI1, BMI2 and LZCNT), as ACL's `ACL_ISA_LEVEL=v3`, `acl` unpacks constant rotations with the arithmetic of the C++ AVX code path, which gives other poses than v2. FMA is never used where the C++ source does not ask for it. CI compares this build with C++ built at v3. Build C++ with `-march=x86-64-v2` or `-march=x86-64-v3` to compare: some compilers default to a higher level (GCC on Ubuntu 26.04 defaults to x86-64-v3), and AVX alone changes the output of C++ ACL. At the same level, g++, clang++ and MSVC give the same output.
 
 ## Platforms
 
-The C++ library computes in a different order on each SIMD instruction set, so its output differs between platforms. `acl` follows the C++ code path of its target (see `crates/acl/build.rs`), and CI compares each one with the C++ library built for it:
+The C++ library computes in a different order on each SIMD instruction set, so its output differs between platforms. `acl` follows the C++ code path of its target (see `crates/acl_core/build.rs`), and CI compares each one with the C++ library built for it:
 
 | Target | C++ code path | Compared with |
 | --- | --- | --- |

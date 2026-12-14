@@ -1,0 +1,17 @@
+[package]
+name = "acl_decompression"
+version = "0.1.0"
+description = "Rust port of the Animation Compression Library (ACL) v2.2.0: decompression, the no_std runtime"
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+# Uses the `std` float functions. Without it, `acl_decompression` is `no_std` and needs only `alloc`.
+std = ["acl_core/std"]
+
+[dependencies]
+acl_core = { workspace = true, default-features = false }

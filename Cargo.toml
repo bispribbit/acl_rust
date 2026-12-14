@@ -13,6 +13,9 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 # Internal workspace dependencies
 acl = { path = "crates/acl" }
+acl_core = { path = "crates/acl_core", default-features = false }
+acl_decompression = { path = "crates/acl_decompression", default-features = false }
+acl_compression = { path = "crates/acl_compression" }
 
 # External workspace dependencies
 anyhow = { version = "1.0.103" }

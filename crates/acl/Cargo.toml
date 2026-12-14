@@ -9,11 +9,14 @@ license.workspace = true
 workspace = true
 
 [features]
-default = ["std"]
-# Uses the `std` float functions. Without it, `acl` is `no_std` and needs only `alloc`.
-std = []
+default = ["std", "compression"]
+# Uses the `std` float functions. Without it and without `compression`, `acl` is `no_std` and needs
+# only `alloc`.
+std = ["acl_core/std", "acl_decompression/std"]
+# Compression and the SJSON clip format (`acl_compression`), which need `std`
+compression = ["std", "dep:acl_compression"]
 
 [dependencies]
-# Float functions for `no_std` builds without SSE4.1. A plain dependency: doctests do not get the
-# target-cpu flag, so a `cfg(target_feature)` dependency would be missing there.
-libm = "0.2"
+acl_core = { workspace = true, default-features = false }
+acl_decompression = { workspace = true, default-features = false }
+acl_compression = { workspace = true, optional = true }

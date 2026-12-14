@@ -1,0 +1,21 @@
+[package]
+name = "acl_core"
+version = "0.1.0"
+description = "Rust port of the Animation Compression Library (ACL) v2.2.0: math, compressed formats and shared types"
+edition.workspace = true
+license.workspace = true
+# Gives the SIMD flavor (see build.rs) to the build scripts of acl_decompression and acl_compression
+links = "acl_core"
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+# Uses the `std` float functions. Without it, `acl_core` is `no_std` and needs only `alloc`.
+std = []
+
+[dependencies]
+# Float functions for `no_std` builds without SSE4.1. A plain dependency: doctests do not get the
+# target-cpu flag, so a `cfg(target_feature)` dependency would be missing there.
+libm = "0.2"
