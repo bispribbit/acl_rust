@@ -16,7 +16,7 @@ pub enum CompressError {
     NonFiniteSamples,
     /// The settings are invalid; the message is the C++ one.
     InvalidSettings(&'static str),
-    /// The transform compression is not ported yet.
+    /// The `custom` transform runtime type: Rust compression has no custom transform adapters.
     Unsupported,
 }
 
@@ -27,7 +27,7 @@ impl core::fmt::Display for CompressError {
                 f.write_str(message)
             }
             Self::NonFiniteSamples => f.write_str("Some samples are not finite"),
-            Self::Unsupported => f.write_str("Transform compression is not supported yet"),
+            Self::Unsupported => f.write_str("The custom transform runtime type is not supported"),
         }
     }
 }

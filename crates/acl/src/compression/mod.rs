@@ -6,6 +6,7 @@ mod compress;
 mod compress_transform;
 pub mod convert;
 pub mod database;
+pub mod estimate_peak_memory;
 mod metadata;
 mod metric;
 mod pre_process;
@@ -27,6 +28,11 @@ pub use convert::{ConvertError, convert_to_track_array};
 pub use database::{
     DatabaseBuild, SplitDatabase, build_database, split_database_bulk_data,
     strip_database_quality_tier,
+};
+pub use estimate_peak_memory::{
+    CompressionMemoryDesc, UNKNOWN_HIERARCHY_DEPTH, estimate_compression_peak_memory_usage,
+    estimate_compression_peak_memory_usage_from_desc,
+    estimate_compression_peak_memory_usage_with_base,
 };
 pub use metric::{
     TransformBase, TransformBaseAdapter, apply_additive_to_base, convert_to_additive0,

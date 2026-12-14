@@ -432,7 +432,7 @@ impl Selection {
 }
 
 /// `transform_runtime_selector::select`
-fn select(
+pub(super) fn select(
     runtime_type: TransformRuntimeType,
     metric: Option<Metric>,
     source_type: TrackType,
@@ -501,7 +501,7 @@ pub struct ErrorMetric<'a> {
 }
 
 /// `find_base_scale`: whether the base has a scale, and whether it is not uniform.
-fn find_base_scale(base: &TrackArray) -> (bool, bool) {
+pub(super) fn find_base_scale(base: &TrackArray) -> (bool, bool) {
     let identity_scale = Vector4f::splat(1.0);
     let mut is_identity = [true; 3];
     let mut is_uniform = true;

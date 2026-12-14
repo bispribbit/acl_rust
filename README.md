@@ -14,6 +14,7 @@ The compressed format is the same as in the C++ library, so a clip that the C++ 
 | Database (streaming): `build_database`, `split_database_bulk_data`, `strip_database_quality_tier`, database context and streamers, seek with a database | Done, bit-exact with C++ |
 | Scalar track decompression (`float1f` to `float4f`, `vector4f`, extended samples) | Done, bit-exact with C++ |
 | Compression (`acl_compressor`, every config of `acl/test_data`) | Done, bit-exact with C++ |
+| Peak memory estimate (`estimate_compression_peak_memory_usage`, `compression_memory_desc_t`) | Done: counts the buffers of the Rust compression, tested against its measured peak |
 
 ## Usage
 
