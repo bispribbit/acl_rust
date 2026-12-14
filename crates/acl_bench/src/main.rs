@@ -713,8 +713,17 @@ fn main() -> anyhow::Result<()> {
         }
         Some((command, rest)) if command == "convert" => raw::convert(&collect_clips(rest)?),
         Some((command, rest)) if command == "read_raw" => raw::read_raw(&raw::collect_sjson(rest)?),
+        Some((command, [out_dir, inputs @ ..])) if command == "write_raw" && !inputs.is_empty() => {
+            let mut files = collect_clips(inputs)?;
+            for path in raw::collect_sjson(inputs)? {
+                if !path.is_dir() && !files.contains(&path) {
+                    files.push(path);
+                }
+            }
+            raw::write_raw(out_dir, &files)
+        }
         _ => bail!(
-            "usage: acl_bench info | dump [--all] | bench [--cold] <clip.acl | dir>... | read_raw <file.sjson | dir>..."
+            "usage: acl_bench info | dump [--all] | bench [--cold] <clip.acl | dir>... | read_raw <file.sjson | dir>... | write_raw <out dir | -> <inputs>..."
         ),
     }
 }
