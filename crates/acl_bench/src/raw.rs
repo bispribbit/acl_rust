@@ -1,5 +1,6 @@
 //! `read_raw`: reads SJSON raw clips and track lists, prints a hash of what was read.
 //! `cpp_reference read_raw` prints the same hashes with the C++ clip reader.
+//! `write_raw`: writes raw tracks as SJSON track lists, prints a hash of the text.
 
 use std::path::{Path, PathBuf};
 
@@ -326,6 +327,58 @@ pub fn compress(mode: &str, out_dir: &str, files: &[PathBuf]) -> anyhow::Result<
                 }
             }
             Err(error) => println!("{name} error {error}"),
+        }
+    }
+    Ok(())
+}
+
+/// Loads raw tracks, and the settings of an sjson clip or track list.
+fn load_raw_tracks_with_settings(path: &Path) -> Option<(TrackArray, Option<CompressionSettings>)> {
+    if path.extension().is_some_and(|e| e == "acl") {
+        return load_raw_tracks(path).map(|tracks| (tracks, None));
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let mut reader = ClipReader::new(&bytes);
+    match reader.file_type() {
+        SjsonFileType::RawClip => reader
+            .read_raw_clip()
+            .ok()
+            .map(|clip| (clip.track_list, clip.settings)),
+        SjsonFileType::RawTrackList => reader
+            .read_raw_track_list()
+            .ok()
+            .map(|list| (list.track_list, list.settings)),
+        SjsonFileType::Unknown => None,
+    }
+}
+
+/// `write_raw <out dir or -> <inputs>`: reads raw tracks (with the settings of sjson files) and
+/// writes them as an sjson track list, prints the size and an FNV-1a hash of the text and writes
+/// it to `<out dir>/<name>` (`.sjson` appended when it is not `.acl.sjson`).
+/// `cpp_reference write_raw` prints the same with the C++ clip writer.
+pub fn write_raw(out_dir: &str, files: &[PathBuf]) -> anyhow::Result<()> {
+    for path in files {
+        let name = path
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        let Some((tracks, settings)) = load_raw_tracks_with_settings(path) else {
+            println!("{name} invalid");
+            continue;
+        };
+        let text = acl::io::write_track_list_to_string(&tracks, settings.as_ref());
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in text.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        println!("{name} ok {} {hash:016x}", text.len());
+        if out_dir != "-" {
+            let file_name = if name.ends_with(".acl.sjson") {
+                name
+            } else {
+                format!("{name}.sjson")
+            };
+            std::fs::write(Path::new(out_dir).join(file_name), text)?;
         }
     }
     Ok(())

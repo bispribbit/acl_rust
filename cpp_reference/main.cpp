@@ -2,6 +2,7 @@
 //
 //   acl_cpp_reference dump [--all | --db] <clip.acl | dir>...    prints a hash of the decompressed output per clip
 //   acl_cpp_reference bench [--cold] <clip.acl | dir>...   prints decompression times per clip
+//   acl_cpp_reference write_raw <out dir | -> <clip.acl | file.sjson | dir>...   writes raw tracks as .acl.sjson track lists
 //
 // The Rust acl_bench tool has the same commands with the same output: keep both in sync.
 
@@ -10,6 +11,7 @@
 #include <acl/core/track_writer.h>
 #include <acl/decompression/decompress.h>
 #include <acl/io/clip_reader.h>
+#include <acl/io/clip_writer.h>
 #include <acl/compression/convert.h>
 #include <acl/compression/compress.h>
 #include <acl/decompression/database/database.h>
@@ -812,6 +814,92 @@ namespace
 		return false;
 	}
 
+	// An sjson stream writer into memory: the bytes of the clip writer, without the text mode
+	// translation of the C runtime (on Windows, fopen "w" writes each "\r\n" as "\r\r\n")
+	struct string_stream_writer final : public sjson::StreamWriter
+	{
+		std::string text;
+
+		virtual void write(const void* buffer, size_t buffer_size) override
+		{
+			text.append(static_cast<const char*>(buffer), buffer_size);
+		}
+	};
+
+	// write_raw <out dir or -> <inputs>: reads raw tracks (with the settings of sjson files) and writes
+	// them as an sjson track list with the steps of acl::write_track_list, prints the size and an FNV-1a
+	// hash of the text and writes it to <out dir>/<name> (.sjson appended when it is not .acl.sjson)
+	int write_raw(const char* out_dir, const std::vector<fs::path>& files)
+	{
+		acl::ansi_allocator allocator;
+		for (const fs::path& path : files)
+		{
+			const std::string name = path.filename().string();
+			acl::track_array tracks;
+			acl::compression_settings settings;
+			bool has_settings = false;
+			bool ok = false;
+			if (path.extension() == ".acl")
+				ok = load_raw_tracks(allocator, path, tracks);
+			else
+			{
+				std::ifstream file(path, std::ios::binary);
+				std::vector<char> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+				acl::clip_reader reader(allocator, bytes.data(), bytes.size());
+				const acl::sjson_file_type type = reader.get_file_type();
+				if (type == acl::sjson_file_type::raw_clip)
+				{
+					acl::sjson_raw_clip clip;
+					ok = reader.read_raw_clip(clip);
+					if (ok)
+					{
+						tracks = std::move(clip.track_list);
+						settings = clip.settings;
+						has_settings = clip.has_settings;
+					}
+				}
+				else if (type == acl::sjson_file_type::raw_track_list)
+				{
+					acl::sjson_raw_track_list list;
+					ok = reader.read_raw_track_list(list);
+					if (ok)
+					{
+						tracks = std::move(list.track_list);
+						settings = list.settings;
+						has_settings = list.has_settings;
+					}
+				}
+			}
+			if (!ok)
+			{
+				std::printf("%s invalid\n", name.c_str());
+				continue;
+			}
+
+			string_stream_writer stream_writer;
+			sjson::Writer writer(stream_writer);
+			acl::acl_impl::write_sjson_header(tracks, writer);
+			if (has_settings)
+				acl::acl_impl::write_sjson_settings(settings, writer);
+			acl::acl_impl::write_sjson_tracks(tracks, writer);
+
+			uint64_t hash = 0xcbf29ce484222325ULL;
+			for (const char c : stream_writer.text)
+			{
+				hash ^= uint8_t(c);
+				hash *= 0x100000001b3ULL;
+			}
+			std::printf("%s ok %zu %016llx\n", name.c_str(), stream_writer.text.size(), static_cast<unsigned long long>(hash));
+			if (std::strcmp(out_dir, "-") != 0)
+			{
+				const bool is_acl_sjson = name.size() >= 10 && name.compare(name.size() - 10, 10, ".acl.sjson") == 0;
+				std::ofstream file(fs::path(out_dir) / (is_acl_sjson ? name : name + ".sjson"), std::ios::binary);
+				file.write(stream_writer.text.data(), std::streamsize(stream_writer.text.size()));
+			}
+		}
+		return 0;
+	}
+
 	// compress <raw|default|metadata> <out dir or -> <inputs>: compresses raw tracks, prints the size
 	// and hash of the output and writes it to <out dir>/<name>.bin
 	int compress(const char* mode, const char* out_dir, const std::vector<fs::path>& files)
@@ -893,6 +981,15 @@ int main(int argc, char** argv)
 	if (argc >= 3 && std::strcmp(argv[1], "read_raw") == 0)
 		return read_raw(collect_files(argc, argv, 2, ".sjson"));
 
-	std::fprintf(stderr, "usage: acl_cpp_reference dump [--all] | bench [--cold] <clip.acl | dir>... | read_raw <file.sjson | dir>...\n");
+	if (argc >= 4 && std::strcmp(argv[1], "write_raw") == 0)
+	{
+		std::vector<fs::path> files = collect_files(argc, argv, 3, ".acl");
+		for (const fs::path& path : collect_files(argc, argv, 3, ".sjson"))
+			if (fs::is_directory(path) == false && std::find(files.begin(), files.end(), path) == files.end())
+				files.push_back(path);
+		return write_raw(argv[2], files);
+	}
+
+	std::fprintf(stderr, "usage: acl_cpp_reference dump [--all] | bench [--cold] <clip.acl | dir>... | read_raw <file.sjson | dir>... | write_raw <out dir | -> <inputs>...\n");
 	return 2;
 }
