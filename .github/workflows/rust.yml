@@ -85,6 +85,14 @@ jobs:
           - target: i686-unknown-linux-gnu
           - target: i586-unknown-linux-gnu
           - target: riscv64gc-unknown-linux-gnu
+          # Android and Apple platforms: their C++ builds use clang
+          - target: aarch64-linux-android
+          - target: armv7-linux-androideabi
+          - target: x86_64-linux-android
+          - target: i686-linux-android
+          - target: aarch64-apple-ios
+          - target: aarch64-apple-darwin
+          - target: x86_64-apple-darwin
           - target: wasm32-unknown-unknown
           - target: wasm32-unknown-unknown
             simd: simd128
