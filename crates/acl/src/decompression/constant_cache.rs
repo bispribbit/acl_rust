@@ -1,5 +1,5 @@
-//! Port of `acl/decompression/impl/constant_track_cache.transform.h` (unpacking variant 1, the
-//! SSE path without AVX).
+//! Port of `acl/decompression/impl/constant_track_cache.transform.h`: unpacking variant 1, and the
+//! arithmetic of variant 2 when AVX is enabled (see [`rebuild_and_normalize_x4`]).
 #![expect(
     clippy::cast_ptr_alignment,
     reason = "every cast pointer is read with read_unaligned, _mm_loadu_* or _mm_loadl_epi64, which accept any alignment"
@@ -19,9 +19,11 @@ use super::settings::{
 use crate::core::types::RotationFormat;
 use crate::math::quatf::{
     DROPPED_COMPONENT_FLOAT_BIT, decode_dropped_component, decode_dropped_component_from_floats_x4,
-    quat_from_positive_w_stable, quat_from_positive_w_x4, quat_normalize_stable, quat_normalize_x4,
-    quat_restore_dropped_component, quat_restore_dropped_component_x4,
+    quat_from_positive_w_stable, quat_normalize_stable, quat_restore_dropped_component,
+    quat_restore_dropped_component_x4,
 };
+#[cfg(not(all(acl_simd = "sse", target_feature = "avx")))]
+use crate::math::quatf::{quat_from_positive_w_x4, quat_normalize_x4};
 use crate::math::vector4f::transpose_4x4;
 use crate::math::{Quatf, Vector4f};
 
@@ -37,7 +39,63 @@ const fn packed_rotation_size(format: RotationFormat) -> u32 {
     }
 }
 
+/// Rebuilds w (and the dropped component) of 4 rotations and normalizes them when `normalize`.
+///
+/// Without AVX, C++ uses unpacking variant 1: `rebuild_constant_rotations_x4`, then
+/// `quat_normalize_x4`. With AVX (`RTM_AVX_INTRINSICS`), it uses variant 2, which computes
+/// differently: the squared length is `(x² + y²) + (z² + |1 - x² - y² - z²|)`, from the squares
+/// before the square root of w, and the rotations are normalized before the dropped component
+/// moves to its place.
+#[inline(always)]
+fn rebuild_and_normalize_x4<S: DecompressionSettings>(
+    rotation_format: RotationFormat,
+    normalize: bool,
+    xxxx: &mut Vector4f,
+    yyyy: &mut Vector4f,
+    zzzz: &mut Vector4f,
+) -> Vector4f {
+    #[cfg(not(all(acl_simd = "sse", target_feature = "avx")))]
+    {
+        let mut wwww = rebuild_constant_rotations_x4::<S>(rotation_format, xxxx, yyyy, zzzz);
+        if normalize {
+            quat_normalize_x4(xxxx, yyyy, zzzz, &mut wwww);
+        }
+        wwww
+    }
+    #[cfg(all(acl_simd = "sse", target_feature = "avx"))]
+    {
+        let drop_largest = is_rotation_format_drop_largest_supported::<S>(rotation_format);
+        let drops = drop_largest.then(|| decode_dropped_component_from_floats_x4(xxxx, yyyy));
+
+        // quat_from_positive_w_avx8
+        let xxxx_squared = *xxxx * *xxxx;
+        let yyyy_squared = *yyyy * *yyyy;
+        let zzzz_squared = *zzzz * *zzzz;
+        let wwww_squared = ((Vector4f::splat(1.0) - xxxx_squared) - yyyy_squared) - zzzz_squared;
+        let wwww_squared_abs = wwww_squared.abs();
+        let mut wwww = wwww_squared_abs.sqrt();
+
+        if normalize {
+            // quat_normalize_avx8
+            let dot = (xxxx_squared + yyyy_squared) + (zzzz_squared + wwww_squared_abs);
+            let inv_length = Vector4f::splat(1.0) / dot.sqrt();
+            *xxxx = *xxxx * inv_length;
+            *yyyy = *yyyy * inv_length;
+            *zzzz = *zzzz * inv_length;
+            wwww = wwww * inv_length;
+        }
+
+        if let Some([drops_x, drops_y, drops_z]) = drops {
+            quat_restore_dropped_component_x4(
+                xxxx, yyyy, zzzz, &mut wwww, drops_x, drops_y, drops_z,
+            );
+        }
+        wwww
+    }
+}
+
 /// `rebuild_constant_rotations_x4`: rebuilds w (and the dropped component) of 4 rotations.
+#[cfg(not(all(acl_simd = "sse", target_feature = "avx")))]
 #[inline(always)]
 fn rebuild_constant_rotations_x4<S: DecompressionSettings>(
     rotation_format: RotationFormat,
@@ -174,23 +232,20 @@ impl ConstantTrackCache {
                     let mut zzzz1 = Vector4f::load(constant_track_data.add(80));
                     constant_track_data = constant_track_data.add(96);
 
-                    let mut wwww0 = rebuild_constant_rotations_x4::<S>(
+                    let wwww0 = rebuild_and_normalize_x4::<S>(
                         rotation_format,
+                        normalize,
                         &mut xxxx0,
                         &mut yyyy0,
                         &mut zzzz0,
                     );
-                    let mut wwww1 = rebuild_constant_rotations_x4::<S>(
+                    let wwww1 = rebuild_and_normalize_x4::<S>(
                         rotation_format,
+                        normalize,
                         &mut xxxx1,
                         &mut yyyy1,
                         &mut zzzz1,
                     );
-
-                    if normalize {
-                        quat_normalize_x4(&mut xxxx0, &mut yyyy0, &mut zzzz0, &mut wwww0);
-                        quat_normalize_x4(&mut xxxx1, &mut yyyy1, &mut zzzz1, &mut wwww1);
-                    }
 
                     write_transposed(cache_ptr, xxxx0, yyyy0, zzzz0, wwww0);
                     write_transposed(cache_ptr.add(4), xxxx1, yyyy1, zzzz1, wwww1);
@@ -209,23 +264,20 @@ impl ConstantTrackCache {
                     let mut zzzz1 = Vector4f::load(constant_track_data.add(load_size * 2));
                     constant_track_data = constant_track_data.add(load_size * 3);
 
-                    let mut wwww0 = rebuild_constant_rotations_x4::<S>(
+                    let wwww0 = rebuild_and_normalize_x4::<S>(
                         rotation_format,
+                        normalize,
                         &mut xxxx0,
                         &mut yyyy0,
                         &mut zzzz0,
                     );
-                    let mut wwww1 = rebuild_constant_rotations_x4::<S>(
+                    let wwww1 = rebuild_and_normalize_x4::<S>(
                         rotation_format,
+                        normalize,
                         &mut xxxx1,
                         &mut yyyy1,
                         &mut zzzz1,
                     );
-
-                    if normalize {
-                        quat_normalize_x4(&mut xxxx0, &mut yyyy0, &mut zzzz0, &mut wwww0);
-                        quat_normalize_x4(&mut xxxx1, &mut yyyy1, &mut zzzz1, &mut wwww1);
-                    }
 
                     write_transposed(cache_ptr, xxxx0, yyyy0, zzzz0, wwww0);
                     write_transposed(cache_ptr.add(4), xxxx1, yyyy1, zzzz1, wwww1);
@@ -236,16 +288,13 @@ impl ConstantTrackCache {
                     let mut zzzz = Vector4f::load(constant_track_data.add(load_size * 2));
                     constant_track_data = constant_track_data.add(load_size * 3);
 
-                    let mut wwww = rebuild_constant_rotations_x4::<S>(
+                    let wwww = rebuild_and_normalize_x4::<S>(
                         rotation_format,
+                        normalize,
                         &mut xxxx,
                         &mut yyyy,
                         &mut zzzz,
                     );
-
-                    if normalize {
-                        quat_normalize_x4(&mut xxxx, &mut yyyy, &mut zzzz, &mut wwww);
-                    }
 
                     write_transposed(cache_ptr, xxxx, yyyy, zzzz, wwww);
                 }

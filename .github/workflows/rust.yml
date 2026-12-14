@@ -55,6 +55,14 @@ jobs:
         RUSTFLAGS: -C target-cpu=x86-64
       run: cargo test -p acl --no-default-features --all-targets
 
+    # With AVX (x86-64-v3) `acl` unpacks constant rotations as C++ does with AVX
+    - name: Cargo Clippy (acl, x86-64-v3)
+      env:
+        RUSTFLAGS: -C target-cpu=x86-64-v3
+      run: |
+        cargo clippy -p acl --all-targets -- -D warnings
+        cargo clippy -p acl --no-default-features --all-targets -- -D warnings
+
     # The algorithms of the other SIMD flavors (ARM64, 32-bit ARM, WebAssembly, no intrinsics) on
     # x86-64, see crates/acl/build.rs
     - name: Cargo Clippy (acl, other SIMD flavors)
@@ -137,6 +145,10 @@ jobs:
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             flavor: scalar
+          - name: x86_64-v3
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            rustflags: -C target-cpu=x86-64-v3
     runs-on: ${{ matrix.os }}
     env:
       ACL_SIMD_FLAVOR: ${{ matrix.flavor }}
@@ -203,7 +215,7 @@ jobs:
   # Builds C++ ACL v2.2.0 for each SIMD flavor and requires the same compressed output and the
   # same decompressed samples as Rust: SSE on x86-64, NEON on ARM64, no intrinsics
   # (RTM_NO_INTRINSICS, the scalar flavor) on x86-64, and WebAssembly SIMD with emscripten, run
-  # with node (the wasm flavor of Rust, run on x86-64). C++ is built with -ffp-contract=off so
+  # with node (the wasm flavor of Rust, run on x86-64), and x86-64-v3. C++ is built with -ffp-contract=off so
   # that the compiler does not fuse multiply-adds that the source does not ask for; RTM's explicit
   # NEON fused multiply-adds on ARM64 stay.
   cpp-parity:
@@ -233,6 +245,15 @@ jobs:
             flavor: scalar
             acl_cmake: -DUSE_SIMD_INSTRUCTIONS=false
             ref_cmake: -DACL_NO_INTRINSICS=ON
+          # x86-64-v3 (AVX2, FMA, BMI1, BMI2 and LZCNT): AVX changes how C++ unpacks constant rotations
+          - name: x86_64-v3
+            os: ubuntu-latest
+            cpu: x64
+            ref_cxx: clang++
+            alt_cxx: g++-14
+            acl_cmake: -DACL_ISA_LEVEL=v3
+            ref_cmake: -DACL_ISA_LEVEL=v3
+            rustflags: -C target-cpu=x86-64-v3
           - name: wasm
             os: ubuntu-latest
             cpu: wasm
@@ -241,6 +262,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       ACL_SIMD_FLAVOR: ${{ matrix.flavor }}
+      RUSTFLAGS: ${{ matrix.rustflags }}
     steps:
     - uses: actions/checkout@v4
     - uses: dtolnay/rust-toolchain@master

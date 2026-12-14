@@ -18,15 +18,26 @@ add_executable(acl_cpp_reference main.cpp)
 target_include_directories(acl_cpp_reference PRIVATE "${ACL_DIR}/includes" "${ACL_DIR}/external/rtm/includes" "${ACL_DIR}/external/sjson-cpp/includes")
 target_compile_definitions(acl_cpp_reference PRIVATE ACL_USE_SJSON)
 
-# The same instruction set as the Rust build (x86-64-v2: SSE4.2 and POPCNT, no AVX), as ACL's own
-# CMake does with ACL_ISA_LEVEL=v2.
+# The same instruction set as the Rust build, as ACL's own CMake does with ACL_ISA_LEVEL: v2
+# (x86-64-v2: SSE4.2 and POPCNT, no AVX, the default of both) or v3 (x86-64-v3: AVX2, FMA, BMI1,
+# BMI2 and LZCNT; build Rust with -C target-cpu=x86-64-v3).
+set(ACL_ISA_LEVEL "v2" CACHE STRING "x86-64 instruction set level: v2 or v3")
 if(MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-	target_compile_options(acl_cpp_reference PRIVATE /arch:SSE4.2 /Oi /W4 /permissive-)
+	target_compile_options(acl_cpp_reference PRIVATE /Oi /W4 /permissive-)
 	target_compile_definitions(acl_cpp_reference PRIVATE __SSE3__ __SSSE3__ __SSE4_1__ __SSE4_2__ _CRT_SECURE_NO_WARNINGS NOMINMAX)
+	if(ACL_ISA_LEVEL STREQUAL "v3")
+		target_compile_options(acl_cpp_reference PRIVATE /arch:AVX2)
+	else()
+		target_compile_options(acl_cpp_reference PRIVATE /arch:SSE4.2)
+	endif()
 else()
 	target_compile_options(acl_cpp_reference PRIVATE -Wall -Wextra)
 	if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
-		target_compile_options(acl_cpp_reference PRIVATE -msse4.2 -mpopcnt)
+		if(ACL_ISA_LEVEL STREQUAL "v3")
+			target_compile_options(acl_cpp_reference PRIVATE -mavx2 -mfma -mbmi -mbmi2 -mlzcnt -mpopcnt -mf16c -mmovbe)
+		else()
+			target_compile_options(acl_cpp_reference PRIVATE -msse4.2 -mpopcnt)
+		endif()
 	endif()
 	if(WIN32)
 		target_compile_definitions(acl_cpp_reference PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
