@@ -37,7 +37,7 @@ As in C++, `TrackWriter` lets you write the output straight into your own pose f
 
 `acl` is `no_std` and needs only `alloc`. Its default `std` feature only makes it use the `std` float functions. Without that feature, `acl` uses SSE4.1 instructions on x86-64, or the `libm` crate on other targets. These functions are exactly rounded, so the output is the same with or without `std`.
 
-The build targets `x86-64-v2` (SSE4.2 and POPCNT, see `.cargo/config.toml`), which is the instruction set of ACL's `ACL_ISA_LEVEL=v2`. With `-C target-cpu=x86-64-v3` (AVX2, FMA, BMI1, BMI2 and LZCNT), as ACL's `ACL_ISA_LEVEL=v3`, `acl` unpacks constant rotations with the arithmetic of the C++ AVX code path, which gives other poses than v2. FMA is never used where the C++ source does not ask for it. CI compares this build with C++ built at v3.
+The build targets `x86-64-v2` (SSE4.2 and POPCNT, see `.cargo/config.toml`), which is the instruction set of ACL's `ACL_ISA_LEVEL=v2`. With `-C target-cpu=x86-64-v3` (AVX2, FMA, BMI1, BMI2 and LZCNT), as ACL's `ACL_ISA_LEVEL=v3`, `acl` unpacks constant rotations with the arithmetic of the C++ AVX code path, which gives other poses than v2. FMA is never used where the C++ source does not ask for it. CI compares this build with C++ built at v3. Build C++ with `-march=x86-64-v2` or `-march=x86-64-v3` to compare: some compilers default to a higher level (GCC on Ubuntu 26.04 defaults to x86-64-v3), and AVX alone changes the output of C++ ACL. At the same level, g++, clang++ and MSVC give the same output.
 
 ## Platforms
 

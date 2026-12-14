@@ -234,13 +234,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The decompression of C++ ACL depends on the compiler: on x86-64, g++ 14 gives other
-          # poses than clang++ and MSVC (which agree with each other), and on ARM64 clang++ fuses
-          # multiply-adds that g++ does not. Rust matches clang++ (and MSVC on x86-64). The other
-          # compiler is compared, not required: on ARM64 with Rust built with ACL_FP_CONTRACT=off.
+          # The decompression is also compared with C++ built with the other compiler (alt_cxx). On
+          # ARM64 clang++ fuses multiply-adds that g++ does not: g++ is compared with Rust built
+          # with ACL_FP_CONTRACT=off. On x86-64 the two compilers agree, at the same instruction set
+          # level: `march` pins it, GCC on Ubuntu 26.04 defaults to x86-64-v3 (AVX).
           - name: x86_64
             os: ubuntu-latest
             cpu: x64
+            march: -march=x86-64-v2
             ref_cxx: clang++
             alt_cxx: g++-14
           - name: aarch64
@@ -256,6 +257,7 @@ jobs:
           - name: x86_64-scalar
             os: ubuntu-latest
             cpu: x64
+            march: -march=x86-64-v2
             ref_cxx: clang++
             alt_cxx: g++-14
             flavor: scalar
@@ -265,6 +267,7 @@ jobs:
           - name: x86_64-v3
             os: ubuntu-latest
             cpu: x64
+            march: -march=x86-64-v3
             ref_cxx: clang++
             alt_cxx: g++-14
             acl_cmake: -DACL_ISA_LEVEL=v3
@@ -298,7 +301,7 @@ jobs:
         CXX: ${{ matrix.cpp_cxx || 'g++-14' }}
         CC: ${{ matrix.cpp_cc || 'gcc-14' }}
       run: |
-        cmake -S "$RUNNER_TEMP/acl" -B "$RUNNER_TEMP/acl_build" -DCMAKE_BUILD_TYPE=Release -DCPU_INSTRUCTION_SET=${{ matrix.cpu }} ${{ matrix.acl_cmake }} -DCMAKE_CXX_FLAGS=${{ matrix.cpp_flags || '-ffp-contract=off' }}
+        cmake -S "$RUNNER_TEMP/acl" -B "$RUNNER_TEMP/acl_build" -DCMAKE_BUILD_TYPE=Release -DCPU_INSTRUCTION_SET=${{ matrix.cpu }} ${{ matrix.acl_cmake }} -DCMAKE_CXX_FLAGS="${{ matrix.cpp_flags || '-ffp-contract=off' }} ${{ matrix.march }}"
         cmake --build "$RUNNER_TEMP/acl_build" --target acl_compressor -j "$(nproc)"
         cp "$(find "$RUNNER_TEMP/acl_build" -type f -name acl_compressor -perm -u+x | head -1)" "$RUNNER_TEMP/cpp_acl_compressor"
         CXX=${{ matrix.ref_cxx }} cmake -S cpp_reference -B "$RUNNER_TEMP/cpp_reference" -DCMAKE_BUILD_TYPE=Release -DACL_DIR="$RUNNER_TEMP/acl" ${{ matrix.ref_cmake }} -DCMAKE_CXX_FLAGS=${{ matrix.ref_flags || '-ffp-contract=off' }}
@@ -331,7 +334,7 @@ jobs:
         bash .github/scripts/cpp_parity.sh "$PWD/target/release/acl_compressor" "$RUNNER_TEMP/cpp_acl_compressor" \
           "$PWD/target/release/acl_bench" "$RUNNER_TEMP/cpp_acl_reference" \
           "$clips" "$RUNNER_TEMP/acl/test_data/configs"
-    - name: Compare the decompression with C++ built with ${{ matrix.alt_cxx }} (not required)
+    - name: Compare the decompression with C++ built with ${{ matrix.alt_cxx }}
       if: always() && matrix.alt_cxx
       env:
         PARITY_WORK: ${{ runner.temp }}/parity
@@ -344,6 +347,7 @@ jobs:
           rust_dump="$PARITY_WORK/dump_rust_alt.txt"
         fi
         echo "${{ matrix.alt_cxx }} vs Rust: $(diff "$PARITY_WORK/dump_alt.txt" "$rust_dump" | grep -c "^>") lines differ"
+        diff "$PARITY_WORK/dump_alt.txt" "$rust_dump" > /dev/null
     - name: Upload the C++ outputs
       if: always()
       uses: actions/upload-artifact@v4
