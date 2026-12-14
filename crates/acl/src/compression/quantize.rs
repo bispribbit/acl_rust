@@ -2787,4 +2787,597 @@ mod tests {
             assert!(database.data.is_empty(), "{num_samples} samples");
         }
     }
+
+    // Ports of the packing tests of `tests/sources/math/test_scalar_packing.cpp` and
+    // `test_vector4_packing.cpp`: the packing side is here. Rust has no signed packing
+    // (`pack_scalar_signed`, `pack_vector3_s48`, ...), no `pack_vector4_64`/`pack_vector4_32`/
+    // `pack_vector3_32` and no `get_packed_vector_size`: those parts are not ported. The
+    // `pack_vector4_uXX` and `pack_vector2_uXX` of C++ are `pack_scalar_unsigned` for each lane,
+    // with the layout of `pack_vector3_uxx`: `pack_lanes_uxx` does the same.
+
+    use crate::math::packing::{
+        unpack_scalarf_32_unsafe, unpack_scalarf_uxx_unsafe, unpack_vector2_64_unsafe,
+        unpack_vector2_uxx_unsafe, unpack_vector3_96_unsafe, unpack_vector3_mixed_unsafe,
+        unpack_vector4_128_unsafe, unpack_vector4_uxx_unsafe,
+    };
+
+    const OFFSETS: [u32; 10] = [0, 1, 5, 31, 32, 33, 63, 64, 65, 93];
+
+    /// `unpack_scalar_unsigned`
+    fn unpack_scalar_unsigned(value: u32, num_bits: u32) -> f32 {
+        let max_value = (1_u32 << num_bits) - 1;
+        value as f32 * (1.0 / max_value as f32)
+    }
+
+    fn near_equal_lanes(lhs: Vector4f, rhs: Vector4f, num_lanes: usize) -> bool {
+        let (lhs, rhs) = (lhs.to_array(), rhs.to_array());
+        (0..num_lanes).all(|lane| (lhs[lane] - rhs[lane]).abs() <= 1.0E-6)
+    }
+
+    fn shift_right_u256(value: u128, shift: u32) -> (u128, u128) {
+        if shift == 0 {
+            (value, 0)
+        } else {
+            (value >> shift, value << (128 - shift))
+        }
+    }
+
+    /// `memcpy_bits(dst, bit_offset, data, 0, num_bits)`: the first `num_bits` (at most 128) bits
+    /// of `data` at `bit_offset` (below 128) of a buffer filled with `fill`.
+    fn copy_bits(data: &[u8], num_bits: u32, bit_offset: u32, fill: u8) -> [u8; 48] {
+        let mut source = [0_u8; 16];
+        let len = data.len().min(16);
+        source[..len].copy_from_slice(&data[..len]);
+        let mask = if num_bits >= 128 {
+            u128::MAX
+        } else {
+            !(u128::MAX >> num_bits)
+        };
+        let (bits_hi, bits_lo) = shift_right_u256(u128::from_be_bytes(source) & mask, bit_offset);
+        let (mask_hi, mask_lo) = shift_right_u256(mask, bit_offset);
+        let fill_bits = u128::from_ne_bytes([fill; 16]);
+        let mut out = [fill; 48];
+        out[..16].copy_from_slice(&((fill_bits & !mask_hi) | bits_hi).to_be_bytes());
+        out[16..32].copy_from_slice(&((fill_bits & !mask_lo) | bits_lo).to_be_bytes());
+        out
+    }
+
+    /// `pack_vector4_128` with each lane in big-endian order, as the C++ tests byte swap it.
+    fn pack_vector4_128_be(vector: Vector4f) -> [u8; 16] {
+        let mut bytes = [0_u8; 16];
+        pack_vector4_128(vector, &mut bytes);
+        for lane in bytes.as_chunks_mut::<4>().0 {
+            lane.reverse();
+        }
+        bytes
+    }
+
+    /// `pack_vector4_uXX_unsafe` and `pack_vector2_uXX_unsafe`: `pack_scalar_unsigned` of each
+    /// lane, the lanes follow each other in big-endian order.
+    fn pack_lanes_uxx(lanes: &[f32], num_bits: u32) -> [u8; 16] {
+        let packed = lanes
+            .iter()
+            .zip(1_u32..)
+            .fold(0_u128, |packed, (&lane, index)| {
+                packed
+                    | (u128::from(pack_scalar_unsigned(lane, num_bits)) << (128 - num_bits * index))
+            });
+        packed.to_be_bytes()
+    }
+
+    #[test]
+    fn scalar_packing_math() {
+        for num_bits in 1..23 {
+            let max_value = (1_u32 << num_bits) - 1;
+
+            assert_eq!(pack_scalar_unsigned(0.0, num_bits), 0, "{num_bits} bits");
+            assert_eq!(
+                pack_scalar_unsigned(1.0, num_bits),
+                max_value,
+                "{num_bits} bits"
+            );
+            assert!(
+                unpack_scalar_unsigned(0, num_bits) <= 0.0,
+                "{num_bits} bits"
+            );
+            assert!(
+                (unpack_scalar_unsigned(max_value, num_bits) - 1.0).abs() <= 1.0E-6,
+                "{num_bits} bits"
+            );
+
+            let num_errors = (0..max_value)
+                .filter(|&value| {
+                    let unpacked = unpack_scalar_unsigned(value, num_bits);
+                    pack_scalar_unsigned(unpacked, num_bits) != value
+                        || !(0.0..=1.0).contains(&unpacked)
+                })
+                .count();
+            assert_eq!(num_errors, 0, "{num_bits} bits");
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::excessive_precision,
+        reason = "the values of the C++ test, rounded to f32 as in C++"
+    )]
+    fn unpack_scalarf_96_unsafe() {
+        let vec0 = Vector4f::new(6123.123812, 19237.01293127, 0.913912387, 0.1816253);
+        let packed = pack_vector4_128_be(vec0);
+        for offset in OFFSETS {
+            for (lane, expected) in [vec0.x(), vec0.y()].into_iter().enumerate() {
+                let bytes = copy_bits(&packed[lane * 4..], 32, offset, 0);
+                // SAFETY: 8 readable bytes past the bit offset.
+                let scalar1 = unsafe { unpack_scalarf_32_unsafe(bytes.as_ptr(), offset) };
+                assert!(
+                    (scalar1 - expected).abs() <= 1.0E-6,
+                    "lane {lane}, offset {offset}"
+                );
+            }
+        }
+    }
+
+    fn test_unpack_scalarf_uxx_unsafe(bit_rates: core::ops::Range<u8>) {
+        for bit_rate in bit_rates {
+            let num_bits = num_bits_at_bit_rate(bit_rate);
+            let max_value = (1_u32 << num_bits) - 1;
+            for value in 0..=max_value {
+                let value_unsigned = unpack_scalar_unsigned(value, num_bits).clamp(0.0, 1.0);
+                let buffer = pack_lanes_uxx(&[value_unsigned, value_unsigned], num_bits);
+                for offset in core::iter::once(0).chain(OFFSETS) {
+                    let bytes = copy_bits(&buffer, num_bits * 4, offset, 0);
+                    // SAFETY: 4 readable bytes past the bit offset.
+                    let scalar1 =
+                        unsafe { unpack_scalarf_uxx_unsafe(num_bits, bytes.as_ptr(), offset) };
+                    assert!(
+                        (scalar1 - value_unsigned).abs() <= 1.0E-6,
+                        "{num_bits} bits, value {value}, offset {offset}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unpack_scalarf_uxx_unsafe_part0() {
+        test_unpack_scalarf_uxx_unsafe(1..HIGHEST_BIT_RATE - 1);
+    }
+
+    #[test]
+    fn unpack_scalarf_uxx_unsafe_part1() {
+        test_unpack_scalarf_uxx_unsafe(HIGHEST_BIT_RATE - 1..HIGHEST_BIT_RATE);
+    }
+
+    #[test]
+    #[expect(
+        clippy::excessive_precision,
+        reason = "the values of the C++ test, rounded to f32 as in C++"
+    )]
+    fn pack_vector4_128_round_trips() {
+        let vec0 = Vector4f::new(6123.123812, 19237.01293127, 1891.019231829, 0.913912387);
+        let mut bytes = [0_u8; 16];
+        pack_vector4_128(vec0, &mut bytes);
+        let vec1 = load4(&bytes);
+        assert_eq!(
+            vec0.to_array().map(f32::to_bits),
+            vec1.to_array().map(f32::to_bits),
+            "aligned"
+        );
+
+        let packed = pack_vector4_128_be(vec0);
+        for offset in OFFSETS {
+            let bytes = copy_bits(&packed, 128, offset, 0);
+            // SAFETY: 24 readable bytes past the bit offset.
+            let vec1 = unsafe { unpack_vector4_128_unsafe(bytes.as_ptr(), offset) };
+            assert!(near_equal_lanes(vec0, vec1, 4), "offset {offset}");
+        }
+    }
+
+    /// The C++ test also unpacks the little-endian `pack_vector3_96` output: Rust has no unpack
+    /// function for it.
+    #[test]
+    #[expect(
+        clippy::excessive_precision,
+        reason = "the values of the C++ test, rounded to f32 as in C++"
+    )]
+    fn pack_vector3_96_round_trips() {
+        let vec0 = Vector4f::new(6123.123812, 19237.01293127, 0.913912387, 0.0);
+        let mut bytes = [0_u8; 16];
+        pack_vector3_96(vec0, &mut bytes);
+        for lane in bytes[..12].as_chunks_mut::<4>().0 {
+            lane.reverse();
+        }
+        for offset in OFFSETS {
+            let shifted = copy_bits(&bytes, 96, offset, 0);
+            // SAFETY: 24 readable bytes past the bit offset.
+            let vec1 = unsafe { unpack_vector3_96_unsafe(shifted.as_ptr(), offset) };
+            assert!(near_equal_lanes(vec0, vec1, 3), "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn pack_vector3_48_round_trips() {
+        for value in 0..65536 {
+            let value_unsigned = unpack_scalar_unsigned(value, 16);
+            let vec0 = Vector4f::splat(value_unsigned);
+            let mut bytes = [0_u8; 16];
+            pack_vector3_u48(vec0, &mut bytes);
+            // SAFETY: 16 readable bytes.
+            let vec1 = unsafe { unpack_vector3_u48_unsafe(bytes.as_ptr()) };
+            assert!(near_equal_lanes(vec0, vec1, 3), "value {value}");
+        }
+    }
+
+    #[test]
+    fn decay_vector3_48_matches() {
+        for value in 0..65536 {
+            let vec0 = Vector4f::splat(unpack_scalar_unsigned(value, 16));
+            let vec1 = decay_vector3_uxx(vec0, 16);
+            assert!(near_equal_lanes(vec0, vec1, 3), "value {value}");
+        }
+    }
+
+    /// The `value`, `value + 1` and `value + 2` lanes of the C++ tests, clamped.
+    fn three_values(value: u32, max_value: u32, num_bits: u32) -> Vector4f {
+        let lane = |offset: u32| {
+            unpack_scalar_unsigned((value + offset).min(max_value), num_bits).clamp(0.0, 1.0)
+        };
+        Vector4f::new(lane(0), lane(1), lane(2), 0.0)
+    }
+
+    fn test_pack_vector3_xx(bit_rates: core::ops::Range<u8>) {
+        for bit_rate in bit_rates {
+            let num_bits = num_bits_at_bit_rate(bit_rate);
+            let max_value = (1_u32 << num_bits) - 1;
+
+            // 3 values at a time to speed things up
+            for value in (0..=max_value).step_by(3) {
+                let vec0 = three_values(value, max_value, num_bits);
+                let mut buffer = [0_u8; 64];
+                pack_vector3_uxx(vec0, num_bits, &mut buffer);
+                // SAFETY: 64 readable bytes.
+                let vec1 = unsafe { unpack_vector3_uxx_unsafe(num_bits, buffer.as_ptr(), 0) };
+                assert!(
+                    near_equal_lanes(vec0, vec1, 3),
+                    "{num_bits} bits, value {value}"
+                );
+
+                for offset in OFFSETS {
+                    let bytes = copy_bits(&buffer, num_bits * 3, offset, 0);
+                    // SAFETY: 48 readable bytes.
+                    let vec1 =
+                        unsafe { unpack_vector3_uxx_unsafe(num_bits, bytes.as_ptr(), offset) };
+                    assert!(
+                        near_equal_lanes(vec0, vec1, 3),
+                        "{num_bits} bits, value {value}, offset {offset}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pack_vector3_xx_part0() {
+        test_pack_vector3_xx(1..HIGHEST_BIT_RATE - 1);
+    }
+
+    #[test]
+    fn pack_vector3_xx_part1() {
+        test_pack_vector3_xx(HIGHEST_BIT_RATE - 1..HIGHEST_BIT_RATE);
+    }
+
+    #[test]
+    fn decay_vector3_xx_matches() {
+        for bit_rate in 1..HIGHEST_BIT_RATE {
+            let num_bits = num_bits_at_bit_rate(bit_rate);
+            let max_value = (1_u32 << num_bits) - 1;
+
+            // 3 values at a time to speed things up
+            for value in (0..=max_value).step_by(3) {
+                let vec0 = three_values(value, max_value, num_bits);
+                let vec1 = decay_vector3_uxx(vec0, num_bits);
+                assert!(
+                    near_equal_lanes(vec0, vec1, 3),
+                    "{num_bits} bits, value {value}"
+                );
+            }
+        }
+    }
+
+    fn test_unpack_vector3_mixed(bit_rates: core::ops::Range<u8>) {
+        for bit_rate in bit_rates {
+            let num_bits = num_bits_at_bit_rate(bit_rate);
+            let quantization_num_bits = num_bits.min(num_bits_at_bit_rate(HIGHEST_BIT_RATE - 1));
+            let max_value = (1_u32 << quantization_num_bits) - 1;
+
+            // 3 values at a time to speed things up
+            for value in (0..=max_value).step_by(3) {
+                let vec0 = three_values(value, max_value, quantization_num_bits);
+                let mut buffer = [0_u8; 64];
+                if bit_rate == HIGHEST_BIT_RATE {
+                    buffer[..16].copy_from_slice(&pack_vector4_128_be(vec0));
+                } else {
+                    pack_vector3_uxx(vec0, num_bits, &mut buffer);
+                }
+                // SAFETY: 64 readable bytes.
+                let vec1 = unsafe { unpack_vector3_mixed_unsafe(num_bits, buffer.as_ptr(), 0) };
+                assert!(
+                    near_equal_lanes(vec0, vec1, 3),
+                    "{num_bits} bits, value {value}"
+                );
+
+                for offset in OFFSETS {
+                    let bytes = copy_bits(&buffer, num_bits * 3, offset, 0xFF);
+                    // SAFETY: 48 readable bytes.
+                    let vec1 =
+                        unsafe { unpack_vector3_mixed_unsafe(num_bits, bytes.as_ptr(), offset) };
+                    assert!(
+                        near_equal_lanes(vec0, vec1, 3),
+                        "{num_bits} bits, value {value}, offset {offset}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unpack_vector3_mixed_part0() {
+        test_unpack_vector3_mixed(1..HIGHEST_BIT_RATE - 1);
+    }
+
+    #[test]
+    fn unpack_vector3_mixed_part1() {
+        test_unpack_vector3_mixed(HIGHEST_BIT_RATE - 1..HIGHEST_BIT_RATE + 1);
+    }
+
+    fn test_pack_vector4_xx(bit_rates: core::ops::Range<u8>) {
+        for bit_rate in bit_rates {
+            let num_bits = num_bits_at_bit_rate(bit_rate);
+            let max_value = (1_u32 << num_bits) - 1;
+
+            // 4 values at a time to speed things up
+            for value in (0..=max_value).step_by(4) {
+                let lanes = [0, 1, 2, 3].map(|index| {
+                    unpack_scalar_unsigned((value + index).min(max_value), num_bits).clamp(0.0, 1.0)
+                });
+                let vec0 = Vector4f::new(lanes[0], lanes[1], lanes[2], lanes[3]);
+                let buffer = pack_lanes_uxx(&lanes, num_bits);
+                for offset in core::iter::once(0).chain(OFFSETS) {
+                    let bytes = copy_bits(&buffer, num_bits * 4, offset, 0);
+                    // SAFETY: 48 readable bytes.
+                    let vec1 =
+                        unsafe { unpack_vector4_uxx_unsafe(num_bits, bytes.as_ptr(), offset) };
+                    assert!(
+                        near_equal_lanes(vec0, vec1, 4),
+                        "{num_bits} bits, value {value}, offset {offset}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pack_vector4_xx_part0() {
+        test_pack_vector4_xx(1..HIGHEST_BIT_RATE - 1);
+    }
+
+    #[test]
+    fn pack_vector4_xx_part1() {
+        test_pack_vector4_xx(HIGHEST_BIT_RATE - 1..HIGHEST_BIT_RATE);
+    }
+
+    #[test]
+    #[expect(
+        clippy::excessive_precision,
+        reason = "the values of the C++ test, rounded to f32 as in C++"
+    )]
+    fn pack_vector2_64_round_trips() {
+        let vec0 = Vector4f::new(6123.123812, 19237.01293127, 0.913912387, 0.0);
+        let packed = pack_vector4_128_be(vec0);
+        for offset in OFFSETS {
+            let bytes = copy_bits(&packed, 64, offset, 0);
+            // SAFETY: 48 readable bytes.
+            let vec1 = unsafe { unpack_vector2_64_unsafe(bytes.as_ptr(), offset) };
+            assert!(near_equal_lanes(vec0, vec1, 2), "offset {offset}");
+        }
+    }
+
+    fn test_pack_vector2_xx(bit_rates: core::ops::Range<u8>) {
+        for bit_rate in bit_rates {
+            let num_bits = num_bits_at_bit_rate(bit_rate);
+            let max_value = (1_u32 << num_bits) - 1;
+
+            // 2 values at a time to speed things up
+            for value in (0..=max_value).step_by(2) {
+                let lanes = [0, 1].map(|index| {
+                    unpack_scalar_unsigned((value + index).min(max_value), num_bits).clamp(0.0, 1.0)
+                });
+                let vec0 = Vector4f::new(lanes[0], lanes[1], 0.0, 0.0);
+                let buffer = pack_lanes_uxx(&lanes, num_bits);
+                for offset in core::iter::once(0).chain(OFFSETS) {
+                    let bytes = copy_bits(&buffer, num_bits * 2, offset, 0);
+                    // SAFETY: 48 readable bytes.
+                    let vec1 =
+                        unsafe { unpack_vector2_uxx_unsafe(num_bits, bytes.as_ptr(), offset) };
+                    assert!(
+                        near_equal_lanes(vec0, vec1, 2),
+                        "{num_bits} bits, value {value}, offset {offset}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pack_vector2_xx_part0() {
+        test_pack_vector2_xx(1..HIGHEST_BIT_RATE - 1);
+    }
+
+    #[test]
+    fn pack_vector2_xx_part1() {
+        test_pack_vector2_xx(HIGHEST_BIT_RATE - 1..HIGHEST_BIT_RATE);
+    }
+
+    /// The size checks of "quat packing math" (`tests/sources/math/test_quat_packing.cpp`). Rust
+    /// has no `pack_quat_*`/`unpack_quat_*` functions: the round trips are not ported.
+    #[test]
+    fn packed_rotation_sizes() {
+        use super::super::transform_passes::range_reduction_rotation_size;
+
+        assert_eq!(packed_rotation_size(RotationFormat::QuatfFull), 16, "full");
+        assert_eq!(
+            packed_rotation_size(RotationFormat::QuatfDropWFull),
+            12,
+            "drop w full"
+        );
+        assert_eq!(
+            packed_rotation_size(RotationFormat::QuatfDropLargestFull),
+            12,
+            "drop largest full"
+        );
+
+        let range_sizes = [
+            (RotationFormat::QuatfFull, 32),
+            (RotationFormat::QuatfDropWFull, 24),
+            (RotationFormat::QuatfDropWVariable, 24),
+            (RotationFormat::QuatfDropLargestFull, 24),
+            (RotationFormat::QuatfDropLargestVariable, 24),
+        ];
+        for (format, size) in range_sizes {
+            assert_eq!(range_reduction_rotation_size(format), size, "{format:?}");
+        }
+    }
+
+    // Port of "mesh rotation cache" (`tests/sources/compression/test_bit_rate_policies.cpp`).
+
+    /// `rtm::quat_from_euler` with angles in degrees.
+    fn quat_from_euler_deg(pitch: f32, yaw: f32, roll: f32) -> Quatf {
+        let to_half_rad = |degrees: f32| degrees * (core::f32::consts::PI / 180.0) * 0.5;
+        let (sp, cp) = (
+            libm::sinf(to_half_rad(pitch)),
+            libm::cosf(to_half_rad(pitch)),
+        );
+        let (sy, cy) = (libm::sinf(to_half_rad(yaw)), libm::cosf(to_half_rad(yaw)));
+        let (sr, cr) = (libm::sinf(to_half_rad(roll)), libm::cosf(to_half_rad(roll)));
+        Quatf::new(
+            cr * sp * sy - sr * cp * cy,
+            -cr * sp * cy - sr * cp * sy,
+            cr * cp * sy - sr * sp * cy,
+            cr * cp * cy + sr * sp * sy,
+        )
+    }
+
+    /// The transforms of a chain F -> X -> A -> B -> D (parent first). F is the object transform of
+    /// the parent of X, the others are the values in mesh rotation space.
+    fn make_chain_values(has_scale: bool) -> [Vqvf; 5] {
+        let rotations = [
+            quat_from_euler_deg(10.0, -35.0, 70.0),
+            quat_from_euler_deg(-60.0, 25.0, 5.0),
+            quat_from_euler_deg(45.0, 80.0, -20.0),
+            quat_from_euler_deg(-15.0, -50.0, 130.0),
+            quat_from_euler_deg(90.0, 15.0, -75.0),
+        ];
+        let translations = [
+            Vector4f::new(1.0, -2.0, 3.0, 0.0),
+            Vector4f::new(0.0, 4.0, -1.5, 0.0),
+            Vector4f::new(2.5, 0.5, 1.0, 0.0),
+            Vector4f::new(-1.0, 3.0, 0.25, 0.0),
+            Vector4f::new(0.75, -0.5, 2.0, 0.0),
+        ];
+        let scales = [1.5, 0.5, 2.0, 1.25, 0.8];
+        core::array::from_fn(|index| Vqvf {
+            rotation: rotations[index],
+            translation: translations[index],
+            scale: Vector4f::splat(if has_scale { scales[index] } else { 1.0 }),
+        })
+    }
+
+    /// Simulates the search on the chain X -> A -> B -> D: it optimizes D, B, and A, then it
+    /// measures each transform when it optimizes X. It compares the result with the mesh rotation
+    /// product.
+    fn test_mesh_rotation_cache(adapter: Adapter, values: &[Vqvf; 5]) {
+        let [f_object, x_local, a_local, b_local, d_local] =
+            values.map(|value| adapter.convert(&value));
+
+        // The object transforms with the mesh rotation product
+        let x_object = adapter.mul_mesh_rotation(&x_local, &f_object);
+        let a_object = adapter.mul_mesh_rotation(&a_local, &x_object);
+        let b_object = adapter.mul_mesh_rotation(&b_local, &a_object);
+        let d_object = adapter.mul_mesh_rotation(&d_local, &b_object);
+
+        // Optimize D: its cached transform holds its local transform
+        let mut d_cached = d_local;
+
+        // Optimize B: D is its chain child
+        d_cached = mesh_rotation_update(adapter, &b_local, &d_cached, &d_cached, true);
+        let mut b_cached = b_local;
+
+        // Optimize A: B is the chain child of D and B
+        d_cached = mesh_rotation_update(adapter, &a_local, &b_cached, &d_cached, false);
+        b_cached = mesh_rotation_update(adapter, &a_local, &b_cached, &b_cached, true);
+        let a_cached = a_local;
+
+        // Optimize X: A is the chain child of D, B, and A
+        let a_measured = mesh_rotation_measure(adapter, &x_object, &a_cached, &a_cached, true);
+        let b_measured = mesh_rotation_measure(adapter, &x_object, &a_cached, &b_cached, false);
+        let d_measured = mesh_rotation_measure(adapter, &x_object, &a_cached, &d_cached, false);
+
+        let threshold = 1.0E-4;
+
+        // We compare points: the X, Y, and Z lanes hold the X, Y, and Z unit axes, the W lane holds
+        // the origin
+        let points = [
+            Vector4f::new(1.0, 0.0, 0.0, 0.0),
+            Vector4f::new(0.0, 1.0, 0.0, 0.0),
+            Vector4f::new(0.0, 0.0, 1.0, 0.0),
+        ];
+        let near_equal4 = |lhs: Vector4f, rhs: Vector4f| {
+            let (lhs, rhs) = (lhs.to_array(), rhs.to_array());
+            (0..4).all(|lane| (lhs[lane] - rhs[lane]).abs() <= threshold)
+        };
+        let pairs = [
+            (a_object, a_measured),
+            (b_object, b_measured),
+            (d_object, d_measured),
+        ];
+        for (index, (expected, measured)) in pairs.iter().enumerate() {
+            assert!(
+                near_equal4(expected.0[0], measured.0[0]),
+                "{adapter:?}: rotation of transform {index}"
+            );
+            let expected_points = adapter.mul_point3_x4(points, expected);
+            let measured_points = adapter.mul_point3_x4(points, measured);
+            for axis in 0..3 {
+                assert!(
+                    near_equal4(expected_points[axis], measured_points[axis]),
+                    "{adapter:?}: points of transform {index}, axis {axis}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_rotation_cache() {
+        let supports = |adapter: Adapter| {
+            Policy::<DYNAMIC, DYNAMIC>::new(
+                Selection {
+                    adapter,
+                    metric: Metric::Shell,
+                },
+                true,
+            )
+            .supports_mesh_rotation_cache()
+        };
+        assert!(supports(Adapter::Vq), "vq");
+        assert!(supports(Adapter::Vqs), "vqs");
+        assert!(!supports(Adapter::Vqv), "vqv");
+        assert!(!supports(Adapter::Vqm), "vqm");
+
+        // VQ transforms do not have a scale
+        test_mesh_rotation_cache(Adapter::Vq, &make_chain_values(false));
+
+        // VQS transforms, with and without a scale
+        test_mesh_rotation_cache(Adapter::Vqs, &make_chain_values(false));
+        test_mesh_rotation_cache(Adapter::Vqs, &make_chain_values(true));
+    }
 }

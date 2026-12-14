@@ -1140,3 +1140,51 @@ pub fn segment_streams(clip: &mut ClipContext, settings: SegmentingSettings) {
         clip_sample_index += num_samples_in_segment;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Port of "Segment splitting" (`tests/sources/compression/impl/test_segment_streams.cpp`).
+    /// The C++ array has `num_estimated_segments` entries with zeros past `num_segments`: the Rust
+    /// vector has `num_segments` entries.
+    #[test]
+    fn segment_splitting() {
+        let settings = SegmentingSettings {
+            ideal_num_samples: 16,
+            max_num_samples: 31,
+        };
+
+        // Test cases where no segmenting is performed
+        assert_eq!(split_samples_per_segment(0, settings), None, "0 samples");
+        assert_eq!(split_samples_per_segment(31, settings), None, "31 samples");
+
+        // Max is exceeded, we have 2 segments
+        assert_eq!(
+            split_samples_per_segment(32, settings),
+            Some(vec![16, 16]),
+            "32 samples"
+        );
+
+        // 3 estimated, with balancing since last segment is too small
+        assert_eq!(
+            split_samples_per_segment(35, settings),
+            Some(vec![18, 17]),
+            "35 samples"
+        );
+
+        // 3 estimated, with maximum balancing
+        assert_eq!(
+            split_samples_per_segment(39, settings),
+            Some(vec![20, 19]),
+            "39 samples"
+        );
+
+        // 3 ideal, no need for balancing, but C++ currently does because of a bug, not optimal
+        assert_eq!(
+            split_samples_per_segment(48, settings),
+            Some(vec![24, 24]),
+            "48 samples"
+        );
+    }
+}

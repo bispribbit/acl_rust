@@ -631,4 +631,207 @@ mod tests {
             );
         }
     }
+
+    // Ports of `tests/sources/math/test_quatf.cpp`. "`quat_mul_vector3_x4`" is in the tests of
+    // `compression::metric`, next to the other x4 point transforms.
+
+    #[test]
+    fn dropped_component_encoding() {
+        // W has the value 0: a rotation that drops W has the same bits as with a format that
+        // always drops W
+        assert_eq!(encode_dropped_component(3), 0, "w");
+        for component in 0..4 {
+            let encoded_component = encode_dropped_component(component);
+            assert!(encoded_component < 4, "component {component}");
+            assert_eq!(
+                decode_dropped_component(encoded_component),
+                component,
+                "component {component}"
+            );
+        }
+    }
+
+    #[test]
+    fn quat_get_largest_component_cases() {
+        let cases = [
+            (Quatf::identity(), 3),
+            (Quatf::new(-0.9, 0.1, 0.2, 0.3), 0),
+            (Quatf::new(0.1, 0.8, -0.2, 0.3), 1),
+            (Quatf::new(0.1, 0.2, -0.8, 0.3), 2),
+            // W wins a tie
+            (Quatf::new(-0.707_106_77, 0.0, 0.0, 0.707_106_77), 3),
+        ];
+        for (rotation, expected) in cases {
+            assert_eq!(
+                quat_get_largest_component(rotation),
+                expected,
+                "{rotation:?}"
+            );
+        }
+    }
+
+    /// Returns true if both rotations are equal, or if one is the negation of the other.
+    fn are_same_rotation(lhs: Quatf, rhs: Quatf, threshold: f32) -> bool {
+        let (lhs, rhs) = (lhs.to_array(), rhs.to_array());
+        near(lhs, rhs, threshold) || near(lhs, rhs.map(|value| -value), threshold)
+    }
+
+    #[expect(
+        clippy::excessive_precision,
+        reason = "the values of the C++ test, rounded to f32 as in C++"
+    )]
+    fn drop_test_rotations() -> [Quatf; 7] {
+        [
+            Quatf::identity(),
+            Quatf::new(0.39564531, 0.04425424, 0.22768841, 0.88863060),
+            Quatf::new(-0.9238795, 0.3826834, 0.0, 0.0),
+            Quatf::new(0.0, -0.70710677, 0.70710677, 0.0),
+            Quatf::new(-4.3E-17, 0.70710677, -0.70710677, 4.3E-17),
+            Quatf::new(-0.0607873, 0.70208073, -0.14128874, -0.69528770),
+            Quatf::new(-0.00876705, 0.97749585, -0.19043812, 0.000001),
+        ]
+    }
+
+    #[test]
+    fn quat_drop_component_cases() {
+        for rotation_raw in drop_test_rotations() {
+            let rotation = rotation_raw.normalize();
+            for component in 0..4 {
+                let packed = quat_drop_component(rotation, component);
+
+                // The dropped component is positive or zero
+                assert!(packed.w() >= 0.0, "{rotation:?} drops {component}");
+
+                // Moving the components back gives the same rotation, maybe negated
+                let restored =
+                    quat_restore_dropped_component(Quatf::from_vector(packed), component);
+                assert!(
+                    are_same_rotation(restored, rotation, 0.0),
+                    "{rotation:?} drops {component}: restored"
+                );
+
+                // The scalar function that rebuilds the dropped component gives the same rotation
+                let rebuilt =
+                    quat_restore_dropped_component(quat_from_positive_w_stable(packed), component);
+                assert!(
+                    are_same_rotation(rebuilt, rotation, 1.0E-3),
+                    "{rotation:?} drops {component}: rebuilt"
+                );
+            }
+
+            // When we drop the largest component, the rebuild is precise even when W is near 0
+            let largest_component = quat_get_largest_component(rotation);
+            let packed = quat_drop_component(rotation, largest_component);
+            let rebuilt = quat_restore_dropped_component(
+                quat_from_positive_w_stable(packed),
+                largest_component,
+            );
+            assert!(
+                are_same_rotation(rebuilt, rotation, 1.0E-6),
+                "{rotation:?}: largest"
+            );
+        }
+    }
+
+    /// Transposes 4 vectors: lane `i` of the result `j` is component `j` of vector `i`.
+    fn transpose(vectors: [Vector4f; 4]) -> [Vector4f; 4] {
+        let arrays = vectors.map(Vector4f::to_array);
+        core::array::from_fn(|component| {
+            Vector4f::new(
+                arrays[0][component],
+                arrays[1][component],
+                arrays[2][component],
+                arrays[3][component],
+            )
+        })
+    }
+
+    fn mask_lanes(mask: Mask4f) -> [bool; 4] {
+        mask.to_array().map(|lane| lane.to_bits() != 0)
+    }
+
+    #[test]
+    fn quat_restore_dropped_component_x4_cases() {
+        // Each lane drops another component
+        let test_rotations = drop_test_rotations();
+        let rotations = [
+            test_rotations[1].normalize(),
+            test_rotations[2].normalize(),
+            test_rotations[3].normalize(),
+            test_rotations[5].normalize(),
+        ];
+        let components = [3, 0, 1, 2];
+        let packed: [Vector4f; 4] =
+            core::array::from_fn(|lane| quat_drop_component(rotations[lane], components[lane]));
+        let [mut xxxx, mut yyyy, mut zzzz, mut wwww] = transpose(packed);
+
+        // The format byte of each sub-track: bits [0, 4] hold the bit rate, bits [5, 6] the
+        // encoded index, and bit 7 is reserved. The masks must ignore the bits of the bit rate and
+        // the reserved bit.
+        let format_per_track_data = [
+            (0x13 | (encode_dropped_component(components[0]) << 5) | 0x80) as u8,
+            (0x1F | (encode_dropped_component(components[1]) << 5)) as u8,
+            (encode_dropped_component(components[2]) << 5 | 0x80) as u8,
+            (0x07 | (encode_dropped_component(components[3]) << 5)) as u8,
+        ];
+        // SAFETY: 4 readable bytes.
+        let [drops_x, drops_y, drops_z] =
+            unsafe { get_dropped_component_masks_x4(format_per_track_data.as_ptr()) };
+        quat_restore_dropped_component_x4(
+            &mut xxxx, &mut yyyy, &mut zzzz, &mut wwww, drops_x, drops_y, drops_z,
+        );
+
+        let restored = transpose([xxxx, yyyy, zzzz, wwww]);
+        for lane in 0..4 {
+            let expected =
+                quat_restore_dropped_component(Quatf::from_vector(packed[lane]), components[lane]);
+            assert!(
+                near(restored[lane].to_array(), expected.to_array(), 0.0),
+                "lane {lane}"
+            );
+        }
+    }
+
+    #[test]
+    fn dropped_component_in_float_bits() {
+        let rotation = drop_test_rotations()[5].normalize();
+
+        let encoded: [Vector4f; 4] = core::array::from_fn(|component| {
+            let component = component as u32;
+            let packed = quat_drop_component(rotation, component);
+            let encoded = encode_dropped_component_in_floats(packed, component);
+
+            // W sets no bit: the floats are the same as with a format that always drops W
+            if component == 3 {
+                assert_eq!(
+                    encoded.to_array().map(f32::to_bits),
+                    packed.to_array().map(f32::to_bits),
+                    "w"
+                );
+            }
+
+            let (decoded, decoded_component) = decode_dropped_component_from_floats(encoded);
+            assert_eq!(decoded_component, component, "component {component}");
+            assert!(
+                near(decoded.to_array(), packed.to_array(), 0.0),
+                "component {component}"
+            );
+            encoded
+        });
+
+        // The SIMD version gives the same result, lane i drops component i
+        let [mut xxxx, mut yyyy, zzzz, wwww] = transpose(encoded);
+        let [drops_x, drops_y, drops_z] =
+            decode_dropped_component_from_floats_x4(&mut xxxx, &mut yyyy);
+        assert_eq!(mask_lanes(drops_x), [true, false, false, false], "drops x");
+        assert_eq!(mask_lanes(drops_y), [false, true, false, false], "drops y");
+        assert_eq!(mask_lanes(drops_z), [false, false, true, false], "drops z");
+
+        for lane in 0..4 {
+            let packed = quat_drop_component(rotation, lane as u32).to_array();
+            let lanes = [xxxx, yyyy, zzzz, wwww].map(|vector| vector.to_array()[lane]);
+            // The decode does not change [z] and [w]
+            assert!(near(lanes, packed, 0.0), "lane {lane}");
+        }
+    }
 }

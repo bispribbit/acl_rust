@@ -553,6 +553,53 @@ mod tests {
         assert_eq!(track_type_from_name(b"float1d"), None, "double");
     }
 
+    /// Port of "track type names" (`tests/sources/core/test_track_types.cpp`): Rust has no
+    /// `get_track_type_name`, the names are the ones of the C++ function.
+    #[test]
+    fn track_type_names_as_in_cpp() {
+        let types = [
+            (b"float1f".as_slice(), TrackType::Float1f),
+            (b"float2f", TrackType::Float2f),
+            (b"float3f", TrackType::Float3f),
+            (b"float4f", TrackType::Float4f),
+            (b"vector4f", TrackType::Vector4f),
+            (b"vqvf", TrackType::Vqvf),
+            (b"vqf", TrackType::Vqf),
+            (b"vqsf", TrackType::Vqsf),
+        ];
+        for (name, expected_type) in types {
+            assert_eq!(
+                track_type_from_name(name),
+                Some(expected_type),
+                "{expected_type:?}"
+            );
+        }
+
+        // The reader must still accept the legacy name
+        assert_eq!(
+            track_type_from_name(b"qvvf"),
+            Some(TrackType::Vqvf),
+            "legacy"
+        );
+        assert_eq!(track_type_from_name(b"not_a_type"), None, "not a type");
+    }
+
+    /// Port of "track type properties" (`tests/sources/core/test_track_types.cpp`): Rust has no
+    /// track category or number of sample elements.
+    #[test]
+    fn track_type_properties() {
+        assert!(TrackType::Vqvf.is_transform(), "vqvf");
+        assert!(TrackType::Vqf.is_transform(), "vqf");
+        assert!(TrackType::Vqsf.is_transform(), "vqsf");
+        assert!(!TrackType::Float4f.is_transform(), "float4f");
+        assert!(!TrackType::Vector4f.is_transform(), "vector4f");
+
+        // The enum values are serialized in the compressed data
+        assert_eq!(TrackType::Vqvf as u32, 12, "vqvf");
+        assert_eq!(TrackType::Vqf as u32, 14, "vqf");
+        assert_eq!(TrackType::Vqsf as u32, 15, "vqsf");
+    }
+
     #[test]
     fn track_properties() {
         let track = Track::new_scalar(
