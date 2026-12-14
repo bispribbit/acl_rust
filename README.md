@@ -46,12 +46,14 @@ The C++ library computes in a different order on each SIMD instruction set, so i
 | Target | C++ code path | Compared with |
 | --- | --- | --- |
 | x86-64, and 32-bit x86 with SSE2 | SSE2 to SSE4 | C++ on x86-64 (32-bit x86 gives the same output as x86-64) |
-| ARM64 | NEON with fused multiply-adds | C++ on ARM64 |
+| ARM64 | NEON with fused multiply-adds | C++ built with clang on ARM64 (g++ with `ACL_FP_CONTRACT=off`) |
 | 32-bit ARM with NEON | NEON | Not compared yet |
 | WebAssembly with `simd128` | WASM SIMD | C++ built with emscripten, run with node |
 | Others (RISC-V, WebAssembly without SIMD, ...) | No intrinsics (`RTM_NO_INTRINSICS`) | C++ built without intrinsics |
 
 The environment variable `ACL_SIMD_FLAVOR` (`sse`, `neon64`, `neon`, `wasm` or `scalar`) runs the code path of another platform, for instance to check the ARM64 output on an x86-64 machine.
+
+On ARM64 the C++ output also depends on the compiler. RTM's `#pragma float_control(precise, on)` turns floating point contraction on under clang, even with `-ffp-contract=off`: clang fuses the multiply and add of each expression in RTM's scalar code (`scalar_neg_mul_sub`, thus `scalar_lerp`, and the ARM64 `quat_mul_vector3`), and GCC does not. Clang builds every Android and Apple program, thus `acl` fuses them as clang does. Build with the environment variable `ACL_FP_CONTRACT=off` to get the output of C++ ACL built with GCC.
 
 ## Validation against the C++ library
 
