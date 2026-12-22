@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! `estimate_compression_peak_memory_usage`: port of `acl/compression/compression_memory_desc.h`,
 //! `impl/estimate_peak_memory.scalar.h` and `impl/estimate_peak_memory.transform.h`.
 //!

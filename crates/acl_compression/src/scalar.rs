@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Scalar track compression: port of `compress.scalar.impl.h` and the scalar steps it calls
 //! (`track_list_context.h`, `optimize_looping.scalar.h`, `track_range_impl.h`, `compact.scalar.h`,
 //! `normalize.scalar.h`, `quantize.scalar.h`, `write_track_data_impl.h`).

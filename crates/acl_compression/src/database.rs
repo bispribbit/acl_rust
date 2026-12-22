@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Database compression: port of `build_database`, `split_database_bulk_data` and
 //! `strip_database_quality_tier` of `acl/compression/compress.h` and
 //! `acl/compression/impl/compress.database.impl.h`.

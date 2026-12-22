@@ -124,4 +124,4 @@ The CMU clips were converted from the public ASF/AMC files with [`cmu2acl`](crat
 
 ## License
 
-The port is dual-licensed under [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option. ACL and RTM are MIT-licensed; their notices are in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+[MIT](LICENSE), the license of the original. This port is a machine translation of the C++ code, made with Claude, so the copyright of the original authors applies to it: keep their notices when you copy or distribute it. The license files of ACL, RTM and sjson-cpp are reproduced in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

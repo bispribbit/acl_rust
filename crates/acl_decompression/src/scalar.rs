@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Scalar track decompression: port of `acl/decompression/impl/decompression.scalar.h`.
 #![expect(
     clippy::float_cmp,

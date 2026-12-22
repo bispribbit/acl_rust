@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of `acl/core/track_writer.h`: decompression writes each sub-track through a writer.
 #![expect(
     clippy::inline_always,

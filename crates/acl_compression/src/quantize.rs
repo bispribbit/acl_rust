@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Transform quantization and the bit rate search: port of `quantize.transform.h` (the v2 bit rate
 //! algorithm the runtime error metrics use), `track_bit_rate_database.h`, `sample_streams.h` and
 //! `bit_rate_policies.transform.h`.

@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! The `-test` checks of the database: port of `validate_database.cpp`.
 //!
 //! The Animation Compression Library is MIT licensed:

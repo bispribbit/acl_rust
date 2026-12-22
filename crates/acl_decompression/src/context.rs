@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of `persistent_transform_decompression_context_v0`, `initialize_v0` and `seek_v0` of
 //! `acl/decompression/impl/decompression.transform.h`.
 #![expect(

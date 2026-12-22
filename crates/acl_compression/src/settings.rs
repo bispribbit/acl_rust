@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Compression settings and the enums that the raw clip files name
 //! (`compression_settings.h`, `compression_level.h`, `transform_space.h`, `additive_utils.h`).
 

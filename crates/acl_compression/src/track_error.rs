@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! The error of compressed tracks: port of `track_error.h` and `track_error.impl.h`.
 
 use super::clip_context::{base_sample_time, convert_pose_to_space};

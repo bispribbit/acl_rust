@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of `acl/decompression/impl/constant_track_cache.transform.h`: unpacking variant 1, and the
 //! arithmetic of variant 2 when AVX is enabled (see [`rebuild_and_normalize_x4`]).
 #![expect(

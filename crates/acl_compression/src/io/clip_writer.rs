@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Writer of raw track lists in the SJSON format (`acl/io/clip_writer.h`).
 //!
 //! The Animation Compression Library is MIT licensed:

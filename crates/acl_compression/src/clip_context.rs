@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! The state of a transform compression: port of `clip_context.h`, `segment_context.h`,
 //! `track_stream.h`, `transform_space_context.h` and the clip part of `rigid_shell_utils.h`.
 #![expect(

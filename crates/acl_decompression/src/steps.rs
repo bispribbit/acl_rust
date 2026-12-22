@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of `acl/decompression/impl/steps/*.h` (variant 1: hybrid unrolled/CLZ bit scanning).
 //!
 //! Each step walks the packed sub-track types (2 bits per sub-track, 16 per `u32`, most

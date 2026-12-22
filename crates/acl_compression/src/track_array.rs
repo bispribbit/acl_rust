@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! A list of raw tracks of the same type to compress together (`acl/compression/track_array.h`).
 
 use super::settings::TransformSpace;

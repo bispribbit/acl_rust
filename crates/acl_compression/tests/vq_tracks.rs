@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of `tests/sources/compression/test_vq_tracks.cpp`.
 //!
 //! Rust has no typed track arrays (`track_array_vqf`), thus the part of "vqf pre-process transform type

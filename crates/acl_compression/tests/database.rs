@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Builds databases from small synthetic clips, then splits, strips and streams them, and
 //! decompresses through them. `validate_database.cpp` of the C++ `acl_compressor` (ported in
 //! `acl_tools`) runs the same checks on the regression clips.

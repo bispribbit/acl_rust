@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Converts compressed tracks back to raw tracks (`acl/compression/convert.h`).
 //!
 //! Each sample is decompressed at its exact time with the `nearest` rounding policy, thus a raw

@@ -1,3 +1,7 @@
+// Rust translation of sjson-cpp.
+// Copyright (c) 2017 Nicholas Frechette, Cody Jones, and sjson-cpp contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! SJSON parser, ported from [sjson-cpp](https://github.com/nfrechette/sjson-cpp) (`sjson/parser.h`).
 //!
 //! SJSON is the simplified JSON that ACL uses for raw clips: keys need no quotes, `=` replaces `:`,

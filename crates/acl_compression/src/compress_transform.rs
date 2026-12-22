@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Transform compression: port of `compress.transform.impl.h` and of the writers
 //! (`write_stream_data.h`, `write_range_data.h`, `write_segment_data.h`, `write_sub_track_types.h`).
 #![expect(

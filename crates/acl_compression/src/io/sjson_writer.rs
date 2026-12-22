@@ -1,3 +1,7 @@
+// Rust translation of sjson-cpp.
+// Copyright (c) 2017 Nicholas Frechette, Cody Jones, and sjson-cpp contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! SJSON writer, ported from [sjson-cpp](https://github.com/nfrechette/sjson-cpp) (`sjson/writer.h`).
 //!
 //! sjson-cpp is MIT licensed:

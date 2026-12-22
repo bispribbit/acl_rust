@@ -1,3 +1,8 @@
+// Rust translation of Realtime Math (RTM) and the Animation Compression Library (ACL).
+// Copyright (c) 2018 Nicholas Frechette & Realtime Math contributors
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! The parts of RTM `vector4f` and `mask4f` that ACL uses.
 //!
 //! Each function does its float operations in the same order as the RTM SSE2/SSE4 code, thus the

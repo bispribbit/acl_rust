@@ -55,4 +55,4 @@ The example spawns one joint per track. It names the joints after the clip's tra
 
 ## License
 
-Dual-licensed under MIT or Apache-2.0, like the rest of this repository. ACL itself is MIT-licensed by Nicholas Frechette; see `THIRD_PARTY_LICENSES.md` at the repository root.
+[MIT](LICENSE), like the rest of this repository and like ACL itself, which is by Nicholas Frechette and contributors. The license files of the original libraries are in `THIRD_PARTY_LICENSES.md` at the repository root.

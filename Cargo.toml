@@ -8,7 +8,7 @@ resolver = "3"
 [workspace.package]
 # Default license and edition
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 [workspace.dependencies]
 # Internal workspace dependencies

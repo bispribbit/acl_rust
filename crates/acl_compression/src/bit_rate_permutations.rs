@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of `transform_bit_rate_permutations.h`: every bit rate permutation of a transform, sorted by size.
 //! Generated from the C++ header; do not edit by hand.
 

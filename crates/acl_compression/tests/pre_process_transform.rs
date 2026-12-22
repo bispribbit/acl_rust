@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of `tests/sources/compression/test_pre_process_transform.cpp`.
 //!
 //! Rust has no overload of `calculate_compression_error` that compares two raw track lists. The double mutation

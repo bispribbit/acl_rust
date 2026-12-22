@@ -1,3 +1,8 @@
+// Rust translation of Realtime Math (RTM) and the Animation Compression Library (ACL).
+// Copyright (c) 2018 Nicholas Frechette & Realtime Math contributors
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! The parts of RTM `quatf` and ACL `acl/math/quatf.h` that decompression uses.
 //!
 //! As in [`super::vector4f`], the float operations are in the same order as the C++ SSE code.

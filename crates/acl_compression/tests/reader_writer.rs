@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of the C++ test `tests/sources/io/test_reader_writer.cpp`: writes track lists of each
 //! type to temporary `.acl.sjson` files, reads them back and checks that everything round trips
 //! exactly. Also checks how the reader reads the transform space and the playback scale.

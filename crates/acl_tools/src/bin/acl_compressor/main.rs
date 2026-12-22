@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! `acl_compressor`: port of the regression and compression tool of ACL (`tools/acl_compressor`).
 //!
 //! `acl_compressor --acl=<clip.acl.sjson> [--config=<config.sjson>] [--out=<output.acl>] [--test] [--level=<level>]`

@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! The error metric of transform compression: `transform_runtime_error_metric`, the built-in transform
 //! adapters (`transform_adapters.h`) and the shell and precise metrics (`transform_metrics.h`).
 //!

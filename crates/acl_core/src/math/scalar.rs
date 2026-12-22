@@ -1,3 +1,8 @@
+// Rust translation of Realtime Math (RTM) and the Animation Compression Library (ACL).
+// Copyright (c) 2018 Nicholas Frechette & Realtime Math contributors
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Scalar float functions that `core` does not offer on stable Rust.
 //!
 //! With the `std` feature these call the `std` methods. Without it they use the SSE instructions on

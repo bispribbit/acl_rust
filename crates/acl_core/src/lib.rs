@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! The core of the Rust port of the [Animation Compression Library](https://github.com/nfrechette/acl)
 //! v2.2.0: the math (`acl/math` and the parts of RTM that ACL uses), the compressed formats
 //! (`compressed_tracks`, `compressed_database`) and the types that compression and decompression

@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! `compress_track_list`: port of `acl/compression/compress.h` and `impl/compress.impl.h`.
 
 use super::compress_transform::compress_transform_track_list;

@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Enums of the compressed format. The values are serialized: they must match the C++ library.
 
 /// Identifies a raw buffer type (`buffer_tag32`).

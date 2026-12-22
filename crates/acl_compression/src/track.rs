@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Raw tracks to compress (`acl/compression/track.h`, `acl/core/track_desc.h`).
 //!
 //! A track owns its samples. The C++ `track_typed<type, interpolator>` classes are the variants of

@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of `tests/sources/compression/test_extended_samples.cpp`.
 //!
 //! The per track metadata of the scalar tracks header is not exposed: the tests read it from the bytes.

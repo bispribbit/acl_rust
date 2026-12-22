@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Compresses small synthetic clips with every format, track type and feature, then decompresses them through
 //! every path: seek with each rounding policy and looping policy, `decompress_tracks`, `decompress_track`, the
 //! default and all-features settings. The clips are small so that the test also runs under Miri, which checks the

@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Pre-processing of raw tracks before compression: port of `pre_process.h`, `pre_process.impl.h`,
 //! `pre_process.common.h`, `pre_process.scalar.h` and `pre_process.transform.h`.
 #![expect(

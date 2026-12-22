@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! The `-test` checks of `acl_compressor`: port of `validate_tracks.cpp`.
 #![expect(
     clippy::float_cmp,

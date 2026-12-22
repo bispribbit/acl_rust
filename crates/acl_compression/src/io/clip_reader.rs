@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Reader of raw clips and raw track lists in the SJSON format (`acl/io/clip_reader.h`).
 //!
 //! Text values are parsed as doubles and rounded to floats, as in C++. Binary exact files store

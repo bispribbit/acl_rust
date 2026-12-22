@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! The hierarchy of the transforms of a clip: port of `topology_metadata.h`.
 
 use super::settings::TransformSpace;

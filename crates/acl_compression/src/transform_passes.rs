@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! The passes of transform compression before quantization: port of `optimize_looping.transform.h`,
 //! `convert_rotation.transform.h`, `compact.transform.h`, `drop_component.transform.h`,
 //! `normalize.transform.h` and `segment.transform.h`.

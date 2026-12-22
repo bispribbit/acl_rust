@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of `acl/core/bit_manip_utils.h`.
 //!
 //! The Rust intrinsics compile to `popcnt`, `lzcnt`/`bsr`, `tzcnt`/`bsf`, and `andn` when the

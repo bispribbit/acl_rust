@@ -1,3 +1,7 @@
+// Rust translation of the Animation Compression Library (ACL).
+// Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
+// SPDX-License-Identifier: MIT (see LICENSE)
+
 //! Port of `acl/core/interpolation_utils.h`.
 //!
 //! The float operations are in the same order as the C++ code, thus the results are bit-exact.
