@@ -29,12 +29,10 @@ use acl_core::{
 use acl_decompression::database::{DatabaseContext, DebugDatabaseStreamer};
 use acl_decompression::{
     AllFeaturesDecompressionSettings, AllFeaturesWithDatabaseDecompressionSettings,
-    DecompressionContext, DecompressionSettings, DefaultTransformDecompressionSettings, PoseWriter,
-    TrackWriter,
+    DecompressionContext, DecompressionSettings, DefaultScalarDecompressionSettings,
+    DefaultTransformDecompressionSettings, PoseWriter, TrackWriter,
 };
 use anyhow::{Context as _, anyhow, bail};
-
-type Context<'a> = DecompressionContext<'a, DefaultTransformDecompressionSettings>;
 
 fn load(path: &Path) -> anyhow::Result<AlignedBuffer> {
     let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
@@ -584,6 +582,32 @@ impl TrackWriter for UncheckedPoseWriter {
         );
         unsafe { *self.0.scales.get_unchecked_mut(track_index as usize) = scale };
     }
+
+    // Scalar tracks: the value goes in the translation slot
+    #[inline(always)]
+    fn write_float1(&mut self, track_index: u32, value: f32) {
+        self.write_translation(track_index, Vector4f::splat(value));
+    }
+
+    #[inline(always)]
+    fn write_float2(&mut self, track_index: u32, value: Vector4f) {
+        self.write_translation(track_index, value);
+    }
+
+    #[inline(always)]
+    fn write_float3(&mut self, track_index: u32, value: Vector4f) {
+        self.write_translation(track_index, value);
+    }
+
+    #[inline(always)]
+    fn write_float4(&mut self, track_index: u32, value: Vector4f) {
+        self.write_translation(track_index, value);
+    }
+
+    #[inline(always)]
+    fn write_vector4(&mut self, track_index: u32, value: Vector4f) {
+        self.write_translation(track_index, value);
+    }
 }
 
 /// A context on its own pages, as in `cpp_reference`: warming one never warms the other.
@@ -621,86 +645,112 @@ impl PageAlignedClip {
     }
 }
 
-fn bench(clips: &[PathBuf], cold: bool) -> anyhow::Result<()> {
-    let mut flush_buffer = vec![0_u8; if cold { FLUSH_BUFFER_SIZE } else { 0 }];
-    let mut flush_value = 1_u8;
-    let ns_per_tick = calibrate_ns_per_tick();
+/// Prints the decompression times of a clip.
+fn bench_clip<S: DecompressionSettings>(
+    path: &Path,
+    tracks: CompressedTracks<'_>,
+    cold: bool,
+    ns_per_tick: f64,
+    flush_buffer: &mut [u8],
+    flush_value: &mut u8,
+) -> anyhow::Result<()> {
     // ACL_BENCH_SEEK_ONLY=1: time only the seek of the cold measurements (investigation aid)
     let seek_only = std::env::var_os("ACL_BENCH_SEEK_ONLY").is_some();
     // ACL_BENCH_DECOMPRESS_ONLY=1: seek before the flush, time only decompress_tracks (investigation aid)
     let decompress_only = std::env::var_os("ACL_BENCH_DECOMPRESS_ONLY").is_some();
+
+    let mut context_storage = Box::new(Isolated(DecompressionContext::<S>::new()));
+    let context = &mut context_storage.0;
+    if context.initialize(tracks).is_err() {
+        return Ok(());
+    }
+
+    // A second copy of the clip warms up the code cache and the output pose after each flush,
+    // as the ACL benchmark does: only the data of the measured clip is cold
+    let warm_buffer = PageAlignedClip::load(path)?;
+    let warm_tracks = CompressedTracks::new(warm_buffer.as_bytes(), false)?;
+    let mut warm_context_storage = Box::new(Isolated(DecompressionContext::<S>::new()));
+    let warm_context = &mut warm_context_storage.0;
+    warm_context.initialize(warm_tracks)?;
+
+    let mut writer = UncheckedPoseWriter(PoseWriter::new(tracks.num_tracks()));
+    let duration = tracks.duration(SampleLoopingPolicy::AsCompressed);
+
+    print!("{}", clip_name(path));
+    for order in 0..3 {
+        let times = bench_sample_times(duration, order);
+        let mut samples = Vec::new();
+
+        if cold {
+            for &time in &times {
+                if decompress_only {
+                    context.seek(time, SampleRoundingPolicy::None);
+                }
+                flush_cpu_cache(flush_buffer, *flush_value);
+                *flush_value = flush_value.wrapping_add(1);
+                warm_context.seek(time, SampleRoundingPolicy::None);
+                warm_context.decompress_tracks(&mut writer);
+
+                let start = read_tsc();
+                context.seek(time, SampleRoundingPolicy::None);
+                if seek_only {
+                    samples.push((read_tsc() - start) as f64 * ns_per_tick);
+                    context.decompress_tracks(&mut writer);
+                } else {
+                    context.decompress_tracks(&mut writer);
+                    black_box(&mut writer);
+                    samples.push((read_tsc() - start) as f64 * ns_per_tick);
+                }
+            }
+        } else {
+            // Warm up the caches
+            for &time in &times {
+                context.seek(time, SampleRoundingPolicy::None);
+                context.decompress_tracks(&mut writer);
+            }
+
+            for _ in 0..NUM_WARM_PASSES {
+                let start = read_tsc();
+                for &time in &times {
+                    context.seek(black_box(time), SampleRoundingPolicy::None);
+                    context.decompress_tracks(&mut writer);
+                    black_box(&mut writer);
+                }
+                samples
+                    .push((read_tsc() - start) as f64 * ns_per_tick / f64::from(NUM_BENCH_SAMPLES));
+            }
+        }
+
+        print!(" {:.1}", median(samples));
+    }
+    println!();
+    Ok(())
+}
+
+fn bench(clips: &[PathBuf], cold: bool) -> anyhow::Result<()> {
+    let mut flush_buffer = vec![0_u8; if cold { FLUSH_BUFFER_SIZE } else { 0 }];
+    let mut flush_value = 1_u8;
+    let ns_per_tick = calibrate_ns_per_tick();
 
     for path in clips {
         let buffer = PageAlignedClip::load(path)?;
         let Ok(tracks) = CompressedTracks::new(buffer.as_bytes(), true) else {
             continue;
         };
-        let mut context_storage = Box::new(Isolated(Context::new()));
-        let context = &mut context_storage.0;
-        if context.initialize(tracks).is_err() {
-            continue;
-        }
-
-        // A second copy of the clip warms up the code cache and the output pose after each flush,
-        // as the ACL benchmark does: only the data of the measured clip is cold
-        let warm_buffer = PageAlignedClip::load(path)?;
-        let warm_tracks = CompressedTracks::new(warm_buffer.as_bytes(), false)?;
-        let mut warm_context_storage = Box::new(Isolated(Context::new()));
-        let warm_context = &mut warm_context_storage.0;
-        warm_context.initialize(warm_tracks)?;
-
-        let mut writer = UncheckedPoseWriter(PoseWriter::new(tracks.num_tracks()));
-        let duration = tracks.duration(SampleLoopingPolicy::AsCompressed);
-
-        print!("{}", clip_name(path));
-        for order in 0..3 {
-            let times = bench_sample_times(duration, order);
-            let mut samples = Vec::new();
-
-            if cold {
-                for &time in &times {
-                    if decompress_only {
-                        context.seek(time, SampleRoundingPolicy::None);
-                    }
-                    flush_cpu_cache(&mut flush_buffer, flush_value);
-                    flush_value = flush_value.wrapping_add(1);
-                    warm_context.seek(time, SampleRoundingPolicy::None);
-                    warm_context.decompress_tracks(&mut writer);
-
-                    let start = read_tsc();
-                    context.seek(time, SampleRoundingPolicy::None);
-                    if seek_only {
-                        samples.push((read_tsc() - start) as f64 * ns_per_tick);
-                        context.decompress_tracks(&mut writer);
-                    } else {
-                        context.decompress_tracks(&mut writer);
-                        black_box(&mut writer);
-                        samples.push((read_tsc() - start) as f64 * ns_per_tick);
-                    }
-                }
-            } else {
-                // Warm up the caches
-                for &time in &times {
-                    context.seek(time, SampleRoundingPolicy::None);
-                    context.decompress_tracks(&mut writer);
-                }
-
-                for _ in 0..NUM_WARM_PASSES {
-                    let start = read_tsc();
-                    for &time in &times {
-                        context.seek(black_box(time), SampleRoundingPolicy::None);
-                        context.decompress_tracks(&mut writer);
-                        black_box(&mut writer);
-                    }
-                    samples.push(
-                        (read_tsc() - start) as f64 * ns_per_tick / f64::from(NUM_BENCH_SAMPLES),
-                    );
-                }
-            }
-
-            print!(" {:.1}", median(samples));
-        }
-        println!();
+        // The default settings of the track type
+        let bench_tracks = if tracks.track_type().is_transform() {
+            bench_clip::<DefaultTransformDecompressionSettings>
+        } else {
+            bench_clip::<DefaultScalarDecompressionSettings>
+        };
+        bench_tracks(
+            path,
+            tracks,
+            cold,
+            ns_per_tick,
+            &mut flush_buffer,
+            &mut flush_value,
+        )?;
     }
     Ok(())
 }

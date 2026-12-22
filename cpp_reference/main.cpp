@@ -494,13 +494,100 @@ namespace
 		return values.size() % 2 != 0 ? values[mid] : (values[mid - 1] + values[mid]) * 0.5;
 	}
 
-	using bench_context_t = acl::decompression_context<acl::default_transform_decompression_settings>;
-
 	// Same as acl_bench: each context gets its own pages, so warming one never warms the other
+	template<class bench_context_t>
 	struct alignas(4096) isolated_context
 	{
 		bench_context_t value;
 	};
+
+	// Prints the decompression times of a clip. The default settings of its track type: the transform settings do
+	// not check the track type in release builds, and crash on scalar tracks.
+	template<class decompression_settings_type>
+	void bench_clip(const fs::path& path, const clip_buffer& clip, bool cold, double ns_per_tick, std::vector<uint8_t>& flush_buffer, uint8_t& flush_value, volatile float& sink)
+	{
+		using bench_context_t = acl::decompression_context<decompression_settings_type>;
+
+		// ACL_BENCH_SEEK_ONLY=1: time only the seek of the cold measurements (investigation aid)
+		const bool seek_only = std::getenv("ACL_BENCH_SEEK_ONLY") != nullptr;
+		// ACL_BENCH_DECOMPRESS_ONLY=1: seek before the flush, time only decompress_tracks (investigation aid)
+		const bool decompress_only = std::getenv("ACL_BENCH_DECOMPRESS_ONLY") != nullptr;
+
+		const acl::compressed_tracks& tracks = *clip.tracks;
+		std::unique_ptr<isolated_context<bench_context_t>> context_storage = std::make_unique<isolated_context<bench_context_t>>();
+		bench_context_t& context = context_storage->value;
+		if (!context.initialize(tracks))
+			return;
+
+		// A second copy of the clip warms up the code cache and the output pose after each flush,
+		// as the ACL benchmark does: only the data of the measured clip is cold
+		clip_buffer warm_clip;
+		load_clip(path, warm_clip);
+		std::unique_ptr<isolated_context<bench_context_t>> warm_context_storage = std::make_unique<isolated_context<bench_context_t>>();
+		bench_context_t& warm_context = warm_context_storage->value;
+		warm_context.initialize(*warm_clip.tracks);
+
+		pose_writer writer(tracks.get_num_tracks());
+		const float duration = tracks.get_duration();
+
+		std::printf("%s", path.stem().string().c_str());
+		for (int order = 0; order < 3; ++order)
+		{
+			const std::vector<float> times = bench_sample_times(duration, order);
+			std::vector<double> samples;
+
+			if (cold)
+			{
+				for (float time : times)
+				{
+					if (decompress_only)
+						context.seek(time, acl::sample_rounding_policy::none);
+					flush_cpu_cache(flush_buffer, flush_value++);
+					warm_context.seek(time, acl::sample_rounding_policy::none);
+					warm_context.decompress_tracks(writer);
+
+					const uint64_t start = read_tsc();
+					context.seek(time, acl::sample_rounding_policy::none);
+					if (seek_only)
+					{
+						samples.push_back(double(read_tsc() - start) * ns_per_tick);
+						context.decompress_tracks(writer);
+					}
+					else
+					{
+						context.decompress_tracks(writer);
+						samples.push_back(double(read_tsc() - start) * ns_per_tick);
+					}
+					sink = sink + rtm::quat_get_x(writer.rotations[0]) + rtm::vector_get_x(writer.translations[0]);
+				}
+			}
+			else
+			{
+				// Warm up the caches
+				for (float time : times)
+				{
+					context.seek(time, acl::sample_rounding_policy::none);
+					context.decompress_tracks(writer);
+				}
+
+				for (uint32_t pass = 0; pass < k_num_warm_passes; ++pass)
+				{
+					const uint64_t start = read_tsc();
+					for (float time : times)
+					{
+						context.seek(time, acl::sample_rounding_policy::none);
+						context.decompress_tracks(writer);
+					}
+					samples.push_back(double(read_tsc() - start) * ns_per_tick / double(k_num_bench_samples));
+					sink = sink + rtm::quat_get_x(writer.rotations[0]) + rtm::vector_get_x(writer.translations[0]);
+				}
+			}
+
+			std::printf(" %.1f", median(samples));
+		}
+		std::printf("\n");
+		std::fflush(stdout);
+	}
 
 	int bench(const std::vector<fs::path>& clips, bool cold)
 	{
@@ -508,10 +595,6 @@ namespace
 		uint8_t flush_value = 1;
 		volatile float sink = 0.0F;
 		const double ns_per_tick = calibrate_ns_per_tick();
-		// ACL_BENCH_SEEK_ONLY=1: time only the seek of the cold measurements (investigation aid)
-		const bool seek_only = std::getenv("ACL_BENCH_SEEK_ONLY") != nullptr;
-		// ACL_BENCH_DECOMPRESS_ONLY=1: seek before the flush, time only decompress_tracks (investigation aid)
-		const bool decompress_only = std::getenv("ACL_BENCH_DECOMPRESS_ONLY") != nullptr;
 
 		for (const fs::path& path : clips)
 		{
@@ -519,80 +602,10 @@ namespace
 			if (!load_clip(path, clip))
 				continue;
 
-			const acl::compressed_tracks& tracks = *clip.tracks;
-			std::unique_ptr<isolated_context> context_storage = std::make_unique<isolated_context>();
-			bench_context_t& context = context_storage->value;
-			if (!context.initialize(tracks))
-				continue;
-
-			// A second copy of the clip warms up the code cache and the output pose after each flush,
-			// as the ACL benchmark does: only the data of the measured clip is cold
-			clip_buffer warm_clip;
-			load_clip(path, warm_clip);
-			std::unique_ptr<isolated_context> warm_context_storage = std::make_unique<isolated_context>();
-			bench_context_t& warm_context = warm_context_storage->value;
-			warm_context.initialize(*warm_clip.tracks);
-
-			pose_writer writer(tracks.get_num_tracks());
-			const float duration = tracks.get_duration();
-
-			std::printf("%s", path.stem().string().c_str());
-			for (int order = 0; order < 3; ++order)
-			{
-				const std::vector<float> times = bench_sample_times(duration, order);
-				std::vector<double> samples;
-
-				if (cold)
-				{
-					for (float time : times)
-					{
-						if (decompress_only)
-							context.seek(time, acl::sample_rounding_policy::none);
-						flush_cpu_cache(flush_buffer, flush_value++);
-						warm_context.seek(time, acl::sample_rounding_policy::none);
-						warm_context.decompress_tracks(writer);
-
-						const uint64_t start = read_tsc();
-						context.seek(time, acl::sample_rounding_policy::none);
-						if (seek_only)
-						{
-							samples.push_back(double(read_tsc() - start) * ns_per_tick);
-							context.decompress_tracks(writer);
-						}
-						else
-						{
-							context.decompress_tracks(writer);
-							samples.push_back(double(read_tsc() - start) * ns_per_tick);
-						}
-						sink = sink + rtm::quat_get_x(writer.rotations[0]);
-					}
-				}
-				else
-				{
-					// Warm up the caches
-					for (float time : times)
-					{
-						context.seek(time, acl::sample_rounding_policy::none);
-						context.decompress_tracks(writer);
-					}
-
-					for (uint32_t pass = 0; pass < k_num_warm_passes; ++pass)
-					{
-						const uint64_t start = read_tsc();
-						for (float time : times)
-						{
-							context.seek(time, acl::sample_rounding_policy::none);
-							context.decompress_tracks(writer);
-						}
-						samples.push_back(double(read_tsc() - start) * ns_per_tick / double(k_num_bench_samples));
-						sink = sink + rtm::quat_get_x(writer.rotations[0]);
-					}
-				}
-
-				std::printf(" %.1f", median(samples));
-			}
-			std::printf("\n");
-			std::fflush(stdout);
+			if (acl::acl_impl::is_transform_track_type(clip.tracks->get_track_type()))
+				bench_clip<acl::default_transform_decompression_settings>(path, clip, cold, ns_per_tick, flush_buffer, flush_value, sink);
+			else
+				bench_clip<acl::default_scalar_decompression_settings>(path, clip, cold, ns_per_tick, flush_buffer, flush_value, sink);
 		}
 		return sink == 12345.0F ? 1 : 0;
 	}

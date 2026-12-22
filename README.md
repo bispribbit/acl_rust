@@ -129,7 +129,17 @@ Per clip, the cold ratio spreads from about 0.86 to 1.20 (5th to 95th percentile
 
 The ARM64 times were measured with a pose writer that does not check the track index, as in C++. The x86-64 tables are older: their Rust times include the bounds checks of `PoseWriter`.
 
-**WebAssembly with SIMD, warm CPU cache**: 53 clips of the same data, in Node.js 24 (V8) on an x86-64 desktop. C++ is built with emscripten 7.0.5 and `-O3 -msimd128`, Rust for `wasm32-wasip1` with `+simd128`. Rust / C++ is about 0.65 (the median of 7 runs per clip and playback order). The C++ time stays within 3% with other optimization flags.
+**WebAssembly with SIMD**: 18 clips of the same data, in Node.js 24 (V8) on a GitHub runner with an AMD EPYC 9V45. C++ is built with emscripten and `-O3 -msimd128`, Rust for `wasm32-wasip1` with `+simd128`. Rust / C++ is 1.02 with a warm cache and 0.86 with a cold one. The ratio depends a lot on the CPU: it is 0.65 with a warm cache on a Ryzen 9 5900X, for a reason that is not known.
+
+**Scalar tracks, warm CPU cache**: the 9 scalar track lists of the regression data, on GitHub runners. Each one decompresses in 10 to 30 ns.
+
+| Target | CPU | Rust / C++ |
+| --- | --- | --- |
+| x86-64 (C++ built with clang) | Xeon 6975P-C | 1.02 |
+| ARM64 (C++ built with clang) | Neoverse V3 | 0.98 |
+| WebAssembly with SIMD | EPYC 9V45 | 0.92 |
+
+**FMA on x86-64**: neither library uses it, even at `x86-64-v3`. Fusing the multiply-adds of the decompression changes the output and saved only 2% on top of `x86-64-v3`, with a warm cache on an EPYC 9V74. Building for `x86-64-v3` itself saved 8% there.
 
 The CMU clips were converted from the public ASF/AMC files with [`cmu2acl`](crates/acl_tools) and compressed with the C++ `acl_compressor` ([`scripts/compress_with_cpp.sh`](scripts/compress_with_cpp.sh)). The ACL v2.2.0 release post used a different conversion of the CMU database, and the Paragon data it used is not public. The absolute numbers here therefore differ from that post; the comparison between C++ and Rust uses the same clips on the same machine.
 

@@ -201,24 +201,73 @@ const unsafe fn read_raw_u32(data: *const u8, bit_offset: u32) -> u32 {
     ((value << shift_offset) >> 32) as u32
 }
 
+/// `[x, y]` in a 64-bit register, built with integer instructions as in C++: `Vector4f::new` goes
+/// through memory.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn create_u32x2(x: u32, y: u32) -> core::arch::aarch64::uint32x2_t {
+    // SAFETY: NEON is part of the aarch64 baseline.
+    unsafe { core::arch::aarch64::vcreate_u32(u64::from(x) | (u64::from(y) << 32)) }
+}
+
 /// `unpack_vector4_128_unsafe`: 4 raw floats at a bit offset.
 ///
 /// # Safety
 /// `vector_data` must be valid for reads of 24 bytes past `bit_offset / 8`.
 #[inline(always)]
 pub unsafe fn unpack_vector4_128_unsafe(vector_data: *const u8, bit_offset: u32) -> Vector4f {
+    #[cfg(acl_wasm_simd)]
+    {
+        use core::arch::wasm32::{
+            i8x16_shuffle, i32x4_shuffle, i64x2_shl, v128, v128_load, v128_load64_zero,
+        };
+        let shift_offset = bit_offset % 8;
+        // Load 16 bytes, and 8 more bytes for the W component
+        // SAFETY: the caller guarantees 24 readable bytes.
+        let (raw_bytes0, raw_bytes1) = unsafe {
+            let data = vector_data.add((bit_offset / 8) as usize);
+            (
+                v128_load(data.cast::<v128>()),
+                v128_load64_zero(data.add(12).cast::<u64>()),
+            )
+        };
+        // Select the 8 bytes of each component and reverse them (WASM has no byte swap instruction)
+        let xy = i8x16_shuffle::<7, 6, 5, 4, 3, 2, 1, 0, 11, 10, 9, 8, 7, 6, 5, 4>(
+            raw_bytes0, raw_bytes0,
+        );
+        let zw = i8x16_shuffle::<15, 14, 13, 12, 11, 10, 9, 8, 23, 22, 21, 20, 19, 18, 17, 16>(
+            raw_bytes0, raw_bytes1,
+        );
+        // Shift out the extra bits
+        let xy = i64x2_shl(xy, shift_offset);
+        let zw = i64x2_shl(zw, shift_offset);
+        // As u64, we have: {x, y}, {z, w}, but when we cast to u32, we get: {_, x, _, y}, {_, z, _, w}
+        Vector4f(i32x4_shuffle::<1, 3, 5, 7>(xy, zw))
+    }
+    #[cfg(not(acl_wasm_simd))]
     // SAFETY: the caller guarantees the reads are in bounds.
     unsafe {
         let x = read_raw_u32(vector_data, bit_offset);
         let y = read_raw_u32(vector_data.add(4), bit_offset);
         let z = read_raw_u32(vector_data.add(8), bit_offset);
         let w = read_raw_u32(vector_data.add(12), bit_offset);
-        Vector4f::new(
-            f32::from_bits(x),
-            f32::from_bits(y),
-            f32::from_bits(z),
-            f32::from_bits(w),
-        )
+        #[cfg(target_arch = "aarch64")]
+        {
+            use core::arch::aarch64::{vcombine_u32, vreinterpretq_f32_u32};
+            Vector4f(vreinterpretq_f32_u32(vcombine_u32(
+                create_u32x2(x, y),
+                create_u32x2(z, w),
+            )))
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            Vector4f::new(
+                f32::from_bits(x),
+                f32::from_bits(y),
+                f32::from_bits(z),
+                f32::from_bits(w),
+            )
+        }
     }
 }
 
@@ -868,50 +917,106 @@ pub unsafe fn unpack_scalarf_uxx_unsafe(
     }
 }
 
-/// The `N` components of `num_bits` (1 to 23) bits each, unmasked, as `unpack_vector4_uXX_unsafe`
-/// and `unpack_vector2_uXX_unsafe` read them.
+/// 2 components of `num_bits` (1 to 23) bits each.
+///
+/// They use at most 7 + 23 + 23 = 53 bits, thus a single 8-byte load reads both. The C++ library
+/// loads 4 bytes for each component and masks them, which gives the same bits.
 ///
 /// # Safety
-/// `vector_data` must be valid for reads of 4 bytes past the byte of each component.
+/// `vector_data` must be valid for reads of 8 bytes past `bit_offset / 8`.
+#[cfg(not(acl_wasm_simd))]
 #[inline(always)]
-unsafe fn read_uxx_components<const N: usize>(
-    num_bits: u32,
-    vector_data: *const u8,
-    mut bit_offset: u32,
-) -> [u32; N] {
-    let bit_shift = 32 - num_bits;
-    let mut components = [0_u32; N];
-    for component in &mut components {
-        // A component uses at most 7 + 23 = 30 bits, load 4 bytes and reverse them
-        // SAFETY: the caller guarantees 4 readable bytes for each component.
-        let vector_u32 = unsafe { load_u32_be(vector_data.add((bit_offset / 8) as usize)) };
-        *component = vector_u32 >> (bit_shift - (bit_offset % 8));
-        bit_offset += num_bits;
-    }
-    components
+const unsafe fn read_uxx_pair(num_bits: u32, vector_data: *const u8, bit_offset: u32) -> [u32; 2] {
+    // SAFETY: the caller guarantees 8 readable bytes.
+    let value = unsafe { load_u64_be(vector_data.add((bit_offset / 8) as usize)) };
+    // Shift left to truncate the extra leading bits, then shift right to bring the component to the
+    // bottom
+    let x64 = value << (bit_offset % 8);
+    let y64 = x64 << num_bits;
+    let bit_shift = 64 - num_bits;
+    [(x64 >> bit_shift) as u32, (y64 >> bit_shift) as u32]
 }
 
 /// `unpack_vector4_uXX_unsafe`: 4 normalized unsigned values of `num_bits` (1 to 23) bits each.
 ///
 /// # Safety
-/// `num_bits` must be below 24 and `vector_data` must be valid for reads of 4 bytes past the byte
-/// of each component.
+/// `num_bits` must be 1 to 23 and `vector_data` must be valid for reads of 8 bytes past the byte of
+/// the first and of the third component (WASM reads 8 bytes at a time, as C++).
 #[inline(always)]
 pub unsafe fn unpack_vector4_uxx_unsafe(
     num_bits: u32,
     vector_data: *const u8,
     bit_offset: u32,
 ) -> Vector4f {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{vcombine_u32, vcvtq_f32_u32, vmulq_n_f32};
+        // SAFETY: `num_bits` is below 24 and the reads are in bounds (caller contract); NEON is part
+        // of the aarch64 baseline.
+        unsafe {
+            let constant = &*SCALAR_CONSTANTS.as_ptr().add(num_bits as usize);
+            let [x32, y32] = read_uxx_pair(num_bits, vector_data, bit_offset);
+            let [z32, w32] = read_uxx_pair(num_bits, vector_data, bit_offset + num_bits * 2);
+            let value_u32 = vcombine_u32(create_u32x2(x32, y32), create_u32x2(z32, w32));
+            Vector4f(vmulq_n_f32(vcvtq_f32_u32(value_u32), constant.max_value))
+        }
+    }
+    #[cfg(acl_wasm_simd)]
+    {
+        use core::arch::wasm32::{
+            f32x4_convert_i32x4, f32x4_mul, f32x4_splat, i8x16_shuffle, i32x4_shuffle, i64x2_shl,
+            u32x4_shr, v128_load64_lane, v128_load64_zero,
+        };
+        // X and Y live within the first 8 bytes: they use at most 7 + 23 + 23 = 53 bits. Z and W
+        // live within the 8 bytes that start with the first byte of Z: they use at most
+        // 7 + 7 + 23 + 23 = 60 bits.
+        let shift_offset = bit_offset % 8;
+        let zw_bit_offset = num_bits * 2;
+        let zw_shift_offset = shift_offset + (zw_bit_offset % 8);
+        // SAFETY: `num_bits` is below 24 and the clip padding covers the 8-byte reads.
+        let (raw_bytes, max_value) = unsafe {
+            let data = vector_data.add((bit_offset / 8) as usize);
+            let xy = v128_load64_zero(data.cast::<u64>());
+            let zw_data = data.add((zw_bit_offset / 8) as usize);
+            (
+                v128_load64_lane::<1>(xy, zw_data.cast::<u64>()),
+                (*SCALAR_CONSTANTS.as_ptr().add(num_bits as usize)).max_value,
+            )
+        };
+        // Reverse the bytes in each 64-bit lane (WASM has no byte swap instruction)
+        let rev_raw_bytes = i8x16_shuffle::<7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8>(
+            raw_bytes, raw_bytes,
+        );
+        // Shift left to truncate the extra leading bits of each component
+        // WASM SIMD shifts each lane by the same amount, thus we shift once for each component
+        let x64 = i64x2_shl(rev_raw_bytes, shift_offset);
+        let y64 = i64x2_shl(rev_raw_bytes, shift_offset + num_bits);
+        let z64 = i64x2_shl(rev_raw_bytes, zw_shift_offset);
+        let w64 = i64x2_shl(rev_raw_bytes, zw_shift_offset + num_bits);
+        // Each component is in the high 32 bits of its 64-bit lane: X and Y in lane 0, Z and W in
+        // lane 1
+        // As u32, we have: {_, x, _, _}, {_, y, _, _}, {_, _, _, z}, {_, _, _, w}
+        let xy32 = i32x4_shuffle::<1, 5, 1, 5>(x64, y64);
+        let zw32 = i32x4_shuffle::<3, 7, 3, 7>(z64, w64);
+        let value_u32 = i32x4_shuffle::<0, 1, 4, 5>(xy32, zw32);
+        // Shift right to bring each component to the bottom, convert to float and re-scale
+        let value_u32 = u32x4_shr(value_u32, 32 - num_bits);
+        Vector4f(f32x4_mul(
+            f32x4_convert_i32x4(value_u32),
+            f32x4_splat(max_value),
+        ))
+    }
+    #[cfg(not(any(target_arch = "aarch64", acl_wasm_simd)))]
     // SAFETY: `num_bits` is below 24 and the reads are in bounds (caller contract).
     unsafe {
         let constant = &*SCALAR_CONSTANTS.as_ptr().add(num_bits as usize);
-        let [x32, y32, z32, w32] = read_uxx_components::<4>(num_bits, vector_data, bit_offset);
-        let mask = constant.mask;
+        let [x32, y32] = read_uxx_pair(num_bits, vector_data, bit_offset);
+        let [z32, w32] = read_uxx_pair(num_bits, vector_data, bit_offset + num_bits * 2);
         let value = Vector4f::new(
-            (x32 & mask) as i32 as f32,
-            (y32 & mask) as i32 as f32,
-            (z32 & mask) as i32 as f32,
-            (w32 & mask) as i32 as f32,
+            x32 as i32 as f32,
+            y32 as i32 as f32,
+            z32 as i32 as f32,
+            w32 as i32 as f32,
         );
         value * Vector4f::splat(constant.max_value)
     }
@@ -921,21 +1026,63 @@ pub unsafe fn unpack_vector4_uxx_unsafe(
 /// `[x, y, x, y]`.
 ///
 /// # Safety
-/// `num_bits` must be below 24 and `vector_data` must be valid for reads of 4 bytes past the byte
-/// of each component.
+/// `num_bits` must be 1 to 23 and `vector_data` must be valid for reads of 8 bytes past the byte of
+/// the first and of the third component (WASM reads 8 bytes at a time, as C++).
 #[inline(always)]
 pub unsafe fn unpack_vector2_uxx_unsafe(
     num_bits: u32,
     vector_data: *const u8,
     bit_offset: u32,
 ) -> Vector4f {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{vcombine_f32, vcvt_f32_u32, vmul_n_f32};
+        // SAFETY: `num_bits` is below 24 and the reads are in bounds (caller contract); NEON is part
+        // of the aarch64 baseline.
+        unsafe {
+            let constant = &*SCALAR_CONSTANTS.as_ptr().add(num_bits as usize);
+            let [x32, y32] = read_uxx_pair(num_bits, vector_data, bit_offset);
+            let xy = create_u32x2(x32, y32);
+            let result = vmul_n_f32(vcvt_f32_u32(xy), constant.max_value);
+            Vector4f(vcombine_f32(result, result))
+        }
+    }
+    #[cfg(acl_wasm_simd)]
+    {
+        use core::arch::wasm32::{
+            f32x4_convert_i32x4, f32x4_mul, f32x4_splat, i8x16_shuffle, i32x4_shuffle, i64x2_shl,
+            u32x4_shr, v128_load64_zero,
+        };
+        let shift_offset = bit_offset % 8;
+        // X and Y live within the first 8 bytes: they use at most 7 + 23 + 23 = 53 bits
+        // SAFETY: `num_bits` is below 24 and the clip padding covers the 8-byte read.
+        let (raw_bytes, max_value) = unsafe {
+            (
+                v128_load64_zero(vector_data.add((bit_offset / 8) as usize).cast::<u64>()),
+                (*SCALAR_CONSTANTS.as_ptr().add(num_bits as usize)).max_value,
+            )
+        };
+        // Reverse the bytes (WASM has no byte swap instruction)
+        let rev_raw_bytes =
+            i8x16_shuffle::<7, 6, 5, 4, 3, 2, 1, 0, 7, 6, 5, 4, 3, 2, 1, 0>(raw_bytes, raw_bytes);
+        // Shift left to truncate the extra leading bits of each component
+        // WASM SIMD shifts each lane by the same amount, thus we shift once for each component
+        let x64 = i64x2_shl(rev_raw_bytes, shift_offset);
+        let y64 = i64x2_shl(rev_raw_bytes, shift_offset + num_bits);
+        // Each component is in the high 32 bits of its 64-bit lane
+        // As u32, we have: {_, x, _, x}, {_, y, _, y}
+        let xy32 = i32x4_shuffle::<1, 5, 1, 5>(x64, y64);
+        // Shift right to bring each component to the bottom, convert to float and re-scale
+        let xy32 = u32x4_shr(xy32, 32 - num_bits);
+        Vector4f(f32x4_mul(f32x4_convert_i32x4(xy32), f32x4_splat(max_value)))
+    }
+    #[cfg(not(any(target_arch = "aarch64", acl_wasm_simd)))]
     // SAFETY: `num_bits` is below 24 and the reads are in bounds (caller contract).
     unsafe {
         let constant = &*SCALAR_CONSTANTS.as_ptr().add(num_bits as usize);
-        let [x32, y32] = read_uxx_components::<2>(num_bits, vector_data, bit_offset);
-        let mask = constant.mask;
-        let x = (x32 & mask) as i32 as f32;
-        let y = (y32 & mask) as i32 as f32;
+        let [x32, y32] = read_uxx_pair(num_bits, vector_data, bit_offset);
+        let x = x32 as i32 as f32;
+        let y = y32 as i32 as f32;
         Vector4f::new(x, y, x, y) * Vector4f::splat(constant.max_value)
     }
 }
@@ -965,9 +1112,21 @@ pub unsafe fn unpack_vector2_64_unsafe(vector_data: *const u8, bit_offset: u32) 
             ),
         )
     };
-    let x = f32::from_bits(((x_u64 << shift_offset) >> 32) as u32);
-    let y = f32::from_bits(((y_u64 << shift_offset) >> 32) as u32);
-    Vector4f::new(x, y, x, y)
+    let x = ((x_u64 << shift_offset) >> 32) as u32;
+    let y = ((y_u64 << shift_offset) >> 32) as u32;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{vcombine_u32, vreinterpretq_f32_u32};
+        let xy = create_u32x2(x, y);
+        // SAFETY: NEON is part of the aarch64 baseline.
+        Vector4f(unsafe { vreinterpretq_f32_u32(vcombine_u32(xy, xy)) })
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let x = f32::from_bits(x);
+        let y = f32::from_bits(y);
+        Vector4f::new(x, y, x, y)
+    }
 }
 
 #[cfg(test)]
