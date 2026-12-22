@@ -27,6 +27,9 @@ use core::ops::{Div as _, Mul as _};
 use super::vector4f::{Mask4f, Vector4f};
 
 /// A quaternion `[x, y, z, w]` (`rtm::quatf`). It has the same layout as [`Vector4f`].
+///
+/// A quaternion is a 4D complex number. It accurately represents a 3D rotation with no gimbal lock
+/// as long as it is kept normalized.
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
 pub struct Quatf(pub Vector4f);
@@ -37,16 +40,19 @@ impl Quatf {
         Self(Vector4f::new(x, y, z, w))
     }
 
+    /// Returns the identity rotation.
     #[inline(always)]
     pub fn identity() -> Self {
         Self::new(0.0, 0.0, 0.0, 1.0)
     }
 
+    /// Casts a vector to a quaternion.
     #[inline(always)]
     pub const fn from_vector(v: Vector4f) -> Self {
         Self(v)
     }
 
+    /// Casts a quaternion to a vector.
     #[inline(always)]
     pub const fn to_vector(self) -> Vector4f {
         self.0
@@ -57,7 +63,7 @@ impl Quatf {
         self.0.to_array()
     }
 
-    /// `quat_set_w`
+    /// `quat_set_w`: sets the w component and returns the new value.
     #[inline(always)]
     #[must_use]
     pub fn with_w(self, w: f32) -> Self {
@@ -65,6 +71,7 @@ impl Quatf {
         Self::new(x, y, z, w)
     }
 
+    /// `quat_conjugate`: `[-x, -y, -z, w]`. It is the inverse of a normalized rotation.
     #[inline(always)]
     #[must_use]
     pub fn conjugate(self) -> Self {
@@ -74,11 +81,15 @@ impl Quatf {
     /// `rtm::quat_normalize`: `input / sqrt(dot(input, input))` with SSE and WASM, and
     /// `input * (1.0 / sqrt(dot(input, input)))` otherwise, with the `vector_dot` of NEON and the
     /// `quat_dot` of the scalar code.
+    ///
+    /// Note that if the input quaternion is invalid (pure zero or with NaN/Inf), the result is
+    /// undefined.
     #[inline(always)]
     #[must_use]
     pub fn normalize(self) -> Self {
         #[cfg(acl_neon)]
         {
+            // Use sqrt/div/mul to normalize because the sqrt/div are faster than rsqrt
             let inv_len = 1.0 / scalar::sqrt(self.0.dot(self.0));
             Self(self.0.mul_scalar(inv_len))
         }
@@ -88,22 +99,39 @@ impl Quatf {
             unsafe {
                 let input = self.0.0;
                 let len = horizontal_length(input);
+                // Divide the rotation by its length in order to normalize it.
+                // A vector division costs the same as a scalar division, and one division is more
+                // accurate than a division followed by a multiplication.
                 Self(Vector4f(_mm_div_ps(input, len)))
             }
         }
         #[cfg(acl_simd = "wasm")]
         {
+            // Divide by the length to normalize, as with SSE2
             let len = scalar::sqrt(self.0.dot(self.0));
             Self(self.0.div(Vector4f::splat(len)))
         }
         #[cfg(acl_simd = "scalar")]
         {
+            // Reciprocal is more accurate to normalize with
             let inv_len = 1.0 / scalar::sqrt(self.0.dot(self.0));
             Self(self.0.mul_scalar(inv_len))
         }
     }
 
     /// `rtm::quat_lerp`: lerp on the shortest path, then normalize.
+    ///
+    /// Returns the linear interpolation between start and end for a given alpha value. The formula
+    /// used is: `((1.0 - alpha) * start) + (alpha * end)`.
+    ///
+    /// Interpolation is stable and will return `start` when `alpha` is 0.0 and `end` when it is
+    /// 1.0. This is the same instruction count when FMA is present but it might be slightly slower
+    /// due to the extra multiplication compared to: `start + (alpha * (end - start))`.
+    ///
+    /// Note that if `start` and `end` are on the opposite ends of the hypersphere, `end` is negated
+    /// before we interpolate. As such, when `alpha` is 1.0, either `end` or its negated equivalent
+    /// is returned. Furthermore, if `start` and `end` aren't exactly normalized, the result might
+    /// not match exactly when `alpha` is 0.0 or 1.0 because we normalize the resulting quaternion.
     #[inline(always)]
     pub fn lerp(start: Self, end: Self, alpha: f32) -> Self {
         let interpolated = lerp_no_normalization(start, end, alpha);
@@ -111,6 +139,7 @@ impl Quatf {
         {
             // SAFETY: SSE2 is part of the x86_64 baseline.
             unsafe {
+                // Now we need to normalize the resulting rotation, as in `normalize`
                 let len = horizontal_length(interpolated.0.0);
                 Self(Vector4f(_mm_div_ps(interpolated.0.0, len)))
             }
@@ -129,12 +158,18 @@ impl Quatf {
 unsafe fn horizontal_length(input: __m128) -> __m128 {
     // SAFETY: SSE2 is part of the x86_64 baseline.
     unsafe {
+        // We first calculate the dot product to get the length squared: dot(input, input)
         let x2_y2_z2_w2 = _mm_mul_ps(input, input);
         let z2_w2_0_0 = _mm_shuffle_ps::<0b00_00_11_10>(x2_y2_z2_w2, x2_y2_z2_w2);
         let x2z2_y2w2_0_0 = _mm_add_ps(x2_y2_z2_w2, z2_w2_0_0);
         let y2w2_0_0_0 = _mm_shuffle_ps::<0b00_00_00_01>(x2z2_y2w2_0_0, x2z2_y2w2_0_0);
         let dot = _mm_add_ps(x2z2_y2w2_0_0, y2w2_0_0_0);
+        // Keep the dot product result as a scalar within the first lane, it is faster to calculate
+        // the square root of a single lane VS all 4 lanes.
+        // We do not use the reciprocal square root estimate because its precision changes between
+        // CPU vendors.
         let len_s = _mm_sqrt_ss(dot);
+        // Broadcast the vector length to all 4 lanes in order to divide the vector with it
         _mm_shuffle_ps::<0>(len_s, len_s)
     }
 }
@@ -142,6 +177,10 @@ unsafe fn horizontal_length(input: __m128) -> __m128 {
 /// `acl::quat_lerp_no_normalization`: lerp on the shortest path, without normalization.
 ///
 /// With SSE4.1 the dot product comes from `_mm_dp_ps`, as in the C++ code; only its sign is used.
+///
+/// The function negates `end` if necessary to interpolate along the shortest path. Due to the
+/// interpolation, the result might not be anywhere near normalized! Make sure to normalize
+/// afterwards before using.
 #[inline(always)]
 pub fn lerp_no_normalization(start: Quatf, end: Quatf, alpha: f32) -> Quatf {
     #[cfg(acl_simd = "sse")]
@@ -151,6 +190,16 @@ pub fn lerp_no_normalization(start: Quatf, end: Quatf, alpha: f32) -> Quatf {
         unsafe {
             let start = start.0.0;
             let end = end.0.0;
+            // Calculate the vector4 dot product: dot(start, end)
+            // The dpps instruction isn't as accurate but we don't care here, we only need the sign
+            // of the dot product. If both rotations are on opposite ends of the hypersphere, the
+            // result will be very negative. If we are on the edge, the rotations are nearly
+            // opposite but not quite which means that the linear interpolation here will have
+            // terrible accuracy to begin with. It is designed for interpolating rotations that are
+            // reasonably close together. The bias check is mainly necessary because the W component
+            // is often kept positive which flips the sign.
+            // Using the dpps instruction reduces the number of registers that we need and helps the
+            // function get inlined.
             #[cfg(target_feature = "sse4.1")]
             let dot = crate::math::arch::_mm_dp_ps::<0xFF>(start, end);
             #[cfg(not(target_feature = "sse4.1"))]
@@ -160,9 +209,17 @@ pub fn lerp_no_normalization(start: Quatf, end: Quatf, alpha: f32) -> Quatf {
                 let x2z2_y2w2_0_0 = _mm_add_ps(x2_y2_z2_w2, z2_w2_0_0);
                 let y2w2_0_0_0 = _mm_shuffle_ps::<0b00_00_00_01>(x2z2_y2w2_0_0, x2z2_y2w2_0_0);
                 let x2y2z2w2_0_0_0 = _mm_add_ps(x2z2_y2w2_0_0, y2w2_0_0_0);
+                // Shuffle the dot product to all SIMD lanes, there is no `_mm_and_ss` and loading
+                // the constant from memory with the `and` instruction is faster, it uses fewer
+                // registers and fewer instructions
                 _mm_shuffle_ps::<0>(x2y2z2w2_0_0_0, x2y2z2w2_0_0_0)
             };
+            // Calculate the bias, if the dot product is positive or zero, there is no bias but if
+            // it is negative, we want to flip the `end` rotation XYZW components
             let bias = _mm_and_ps(dot, _mm_set_ps1(-0.0));
+            // Lerp the rotation after applying the bias
+            // ((1.0 - alpha) * start) + (alpha * (end ^ bias))
+            // == (start - alpha * start) + (alpha * (end ^ bias))
             let alpha = _mm_set_ps1(alpha);
             let interpolated = _mm_add_ps(
                 _mm_sub_ps(start, _mm_mul_ps(alpha, start)),
@@ -172,6 +229,7 @@ pub fn lerp_no_normalization(start: Quatf, end: Quatf, alpha: f32) -> Quatf {
         }
     }
     // 32-bit ARM: the sign of the dot product flips `end`, then `vmlaq_n_f32(vmlsq_n_f32(..))`.
+    // On ARM-v7-A, the AND/XOR trick is faster than the cmp/fsel.
     #[cfg(acl_simd = "neon")]
     {
         let s = start.0;
@@ -191,12 +249,17 @@ pub fn lerp_no_normalization(start: Quatf, end: Quatf, alpha: f32) -> Quatf {
         Quatf((s - alpha * s) + alpha * end.0.xor(bias))
     }
     // ARM64 and the scalar code: `vector_dot`, a bias of 1 or -1 and multiply-adds.
+    // To ensure we take the shortest path, we apply a bias if the dot product is negative.
+    // On ARM64 with NEON, we load 1.0 once and use it twice which is faster than using a AND/XOR
+    // with the bias (same number of instructions).
     #[cfg(any(acl_simd = "neon64", acl_simd = "scalar"))]
     {
         let s = start.0;
         let e = end.0;
         let dot = s.dot(e);
         let bias = if dot >= 0.0 { 1.0 } else { -1.0 };
+        // ((1.0 - alpha) * start) + (alpha * (end * bias))
+        // == (start - alpha * start) + (alpha * (end * bias))
         Quatf(
             e.mul_scalar(bias)
                 .mul_add_scalar(alpha, s.neg_mul_sub_scalar(alpha, s)),
@@ -204,16 +267,30 @@ pub fn lerp_no_normalization(start: Quatf, end: Quatf, alpha: f32) -> Quatf {
     }
 }
 
+// The following functions come in packed and scalar form and are specifically crafted to ensure
+// determinism between compression and decompression. The packed functions have a numbered suffix
+// dictating how many elements are processed while scalar functions have the `stable` suffix.
+
 /// `acl_impl::quat_from_positive_w_x4`: `w = sqrt(|1 - x*x - y*y - z*z|)` for 4 rotations.
+///
+/// About 31 cycles with AVX on Skylake (measured with the C++ code).
 #[inline(always)]
 pub fn quat_from_positive_w_x4(xxxx: Vector4f, yyyy: Vector4f, zzzz: Vector4f) -> Vector4f {
+    // 1.0 - (x * x)
     let result = xxxx.neg_mul_sub(xxxx, Vector4f::splat(1.0));
+    // result - (y * y)
     let result = yyyy.neg_mul_sub(yyyy, result);
+    // result - (z * z)
     let wwww_squared = zzzz.neg_mul_sub(zzzz, result);
+    // `w_squared` can be negative either due to rounding or due to quantization imprecision, we
+    // take the absolute value to ensure the resulting quaternion is always normalized with a
+    // positive W component
     wwww_squared.abs().sqrt()
 }
 
-/// `acl_impl::quat_lerp_no_normalization_x4`
+/// `acl_impl::quat_lerp_no_normalization_x4`: as [`lerp_no_normalization`], for 4 rotations.
+///
+/// About 28 cycles with AVX on Skylake (measured with the C++ code).
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -230,15 +307,22 @@ pub fn quat_lerp_no_normalization_x4(
     wwww1: Vector4f,
     alpha: Vector4f,
 ) -> [Vector4f; 4] {
+    // Calculate the vector4 dot product: dot(start, end)
     let dot4 = wwww0.mul_add(
         wwww1,
         zzzz0.mul_add(zzzz1, yyyy0.mul_add(yyyy1, xxxx0.mul(xxxx1))),
     );
+    // Calculate the bias, if the dot product is positive or zero, there is no bias but if it is
+    // negative, we want to flip the `end` rotation XYZW components
     let bias = dot4.and(Vector4f::splat(-0.0));
+    // Apply our bias to the `end`
     let xxxx1 = xxxx1.xor(bias);
     let yyyy1 = yyyy1.xor(bias);
     let zzzz1 = zzzz1.xor(bias);
     let wwww1 = wwww1.xor(bias);
+    // Lerp the rotation after applying the bias
+    // ((1.0 - alpha) * start) + (alpha * (end ^ bias))
+    // == (start - alpha * start) + (alpha * (end ^ bias))
     [
         xxxx1.mul_add(alpha, xxxx0.neg_mul_sub(alpha, xxxx0)),
         yyyy1.mul_add(alpha, yyyy0.neg_mul_sub(alpha, yyyy0)),
@@ -247,7 +331,9 @@ pub fn quat_lerp_no_normalization_x4(
     ]
 }
 
-/// `acl_impl::quat_normalize_x4`
+/// `acl_impl::quat_normalize_x4`: as [`quat_normalize_stable`], for 4 rotations.
+///
+/// About 9 cycles with AVX on Skylake (measured with the C++ code).
 #[inline(always)]
 pub fn quat_normalize_x4(
     xxxx: &mut Vector4f,
@@ -270,7 +356,8 @@ pub fn quat_normalize_x4(
 /// `acl_impl::vector_dot_stable`: `((x0*x1 + y0*y1) + z0*z1) + w0*w1`, left to right.
 #[inline(always)]
 pub fn vector_dot_stable(input0: Vector4f, input1: Vector4f) -> f32 {
-    // NEON: `w0 * w1 + (z0 * z1 + (y0 * y1 + x0 * x1))` with `scalar_mul_add`, fused.
+    // SIMD NEON uses fused multiply-accumulate, we need to make sure to use it with the scalar
+    // version as well: `w0 * w1 + (z0 * z1 + (y0 * y1 + x0 * x1))` with `scalar_mul_add`, fused.
     #[cfg(acl_neon)]
     {
         let [x0, y0, z0, w0] = input0.to_array();
@@ -288,18 +375,25 @@ pub fn vector_dot_stable(input0: Vector4f, input1: Vector4f) -> f32 {
     }
 }
 
-/// `acl_impl::quat_from_positive_w_stable`
+/// `acl_impl::quat_from_positive_w_stable`: the scalar form of [`quat_from_positive_w_x4`].
+/// The w component of `input` is ignored.
 #[inline(always)]
 pub fn quat_from_positive_w_stable(input: Vector4f) -> Quatf {
     let [x, y, z, _] = input.to_array();
+    // 1.0 - (x * x)
     let result = scalar::neg_mul_sub(x, x, 1.0);
+    // result - (y * y)
     let result = scalar::neg_mul_sub(y, y, result);
+    // result - (z * z)
     let w_squared = scalar::neg_mul_sub(z, z, result);
+    // `w_squared` can be negative either due to rounding or due to quantization imprecision, we
+    // take the absolute value to ensure the resulting quaternion is always normalized with a
+    // positive W component
     let w = scalar::sqrt(w_squared.abs());
     Quatf::new(x, y, z, w)
 }
 
-/// `acl_impl::quat_normalize_stable`
+/// `acl_impl::quat_normalize_stable`: the scalar form of [`quat_normalize_x4`].
 #[inline(always)]
 pub fn quat_normalize_stable(input: Quatf) -> Quatf {
     let input_v = input.0;
@@ -308,37 +402,58 @@ pub fn quat_normalize_stable(input: Quatf) -> Quatf {
     Quatf(input_v.mul_scalar(inv_len))
 }
 
-/// `acl_impl::quat_lerp_stable`
+/// `acl_impl::quat_lerp_stable`: lerp on the shortest path, then normalize. The scalar form of
+/// [`quat_lerp_no_normalization_x4`] and [`quat_normalize_x4`].
 #[inline(always)]
 pub fn quat_lerp_stable(start: Quatf, end: Quatf, alpha: f32) -> Quatf {
     let start_v = start.0;
     let end_v = end.0;
     let dot = vector_dot_stable(start_v, end_v);
     let bias = if dot >= 0.0 { 1.0 } else { -1.0 };
+    // ((1.0 - alpha) * start) + (alpha * (end * bias))
+    // == (start - alpha * start) + (alpha * (end * bias))
     let interpolated = end_v
         .mul_scalar(bias)
         .mul_add_scalar(alpha, start_v.neg_mul_sub_scalar(alpha, start_v));
     quat_normalize_stable(Quatf(interpolated))
 }
 
+// The rotation formats that drop one component (`QuatfDropLargestFull` and
+// `QuatfDropLargestVariable`).
+// A packed rotation holds the three kept components in `[x, y, z]`, in their order, and the dropped
+// component in w: (kept0, kept1, kept2, dropped). The dropped component is positive or zero.
+// The compressed data stores the index of the dropped component on 2 bits: `[w, x, y, z]` is `[0,
+// 1, 2, 3]`. W has the value 0: a rotation that drops W has the same bits as with a format that
+// always drops W.
+// The functions below use the index in [x, y, z, w] = [0, 1, 2, 3].
+
 /// Bit that `quatf_drop_largest_*` sets in the x and y components to store the dropped component.
+///
+/// It is the bit of an `f32` that holds the index of the dropped component in a full precision
+/// sample. Each component is in `[-1.0, 1.0]`, thus its exponent is 127 or less and this bit is
+/// always 0. x holds the low bit of the index and y holds the high bit.
 pub const DROPPED_COMPONENT_FLOAT_BIT: u32 = 0x4000_0000;
 
-/// `acl_impl::encode_dropped_component`
+/// `acl_impl::encode_dropped_component`: returns the 2 bits that the compressed data stores for the
+/// index of a dropped component.
 #[inline(always)]
 pub const fn encode_dropped_component(component: u32) -> u32 {
     (component + 1) & 3
 }
 
-/// `acl_impl::decode_dropped_component`
+/// `acl_impl::decode_dropped_component`: returns the index of a dropped component from the 2 bits
+/// that the compressed data stores.
 #[inline(always)]
 pub const fn decode_dropped_component(encoded_component: u32) -> u32 {
     (encoded_component + 3) & 3
 }
 
-/// `acl_impl::quat_get_largest_component`
+/// `acl_impl::quat_get_largest_component`: returns the index of the component with the largest
+/// absolute value, W wins a tie.
 pub fn quat_get_largest_component(rotation: Quatf) -> u32 {
     let components = rotation.to_array();
+    // Keep the largest value in a variable: an array read with a variable index forces the array to
+    // the stack
     let mut largest_component = 3;
     let mut largest_value = components[3].abs();
     for (component, value) in components.iter().take(3).enumerate() {
@@ -351,6 +466,8 @@ pub fn quat_get_largest_component(rotation: Quatf) -> u32 {
 }
 
 /// `acl_impl::quat_drop_component`: moves the dropped component to w and makes it positive.
+///
+/// Returns (kept0, kept1, kept2, dropped) with the dropped component positive or zero.
 pub fn quat_drop_component(rotation: Quatf, component: u32) -> Vector4f {
     let value = rotation.0;
     let packed = match component {
@@ -368,11 +485,15 @@ pub fn quat_drop_component(rotation: Quatf, component: u32) -> Vector4f {
         }
         _ => value,
     };
+    // q and -q are the same rotation: flip each sign bit with the sign bit of the dropped component
     let dropped_sign = packed.dup_w().and(Vector4f::splat(-0.0));
     packed.xor(dropped_sign)
 }
 
 /// `acl_impl::quat_restore_dropped_component`: moves w back to the dropped component.
+///
+/// It moves the components of (kept0, kept1, kept2, dropped) back into `[x, y, z, w]`, the inverse
+/// of [`quat_drop_component`].
 #[inline(always)]
 pub fn quat_restore_dropped_component(rotation: Quatf, component: u32) -> Quatf {
     let [x, y, z, w] = rotation.to_array();
@@ -384,7 +505,10 @@ pub fn quat_restore_dropped_component(rotation: Quatf, component: u32) -> Quatf 
     }
 }
 
-/// `acl_impl::quat_restore_dropped_component_x4`
+/// `acl_impl::quat_restore_dropped_component_x4`: moves the components of 4 rotations
+/// (kept0, kept1, kept2, dropped) back into `[x, y, z, w]`.
+///
+/// Each mask tells which lanes drop x, y, or z, the other lanes drop w.
 #[inline(always)]
 pub fn quat_restore_dropped_component_x4(
     xxxx: &mut Vector4f,
@@ -414,10 +538,14 @@ pub fn quat_restore_dropped_component_x4(
 /// `acl_impl::get_dropped_component_masks_x4`: reads the dropped component of 4 sub-tracks from
 /// bits 5 and 6 of their format bytes.
 ///
+/// Returns the masks of the lanes that drop x, y, or z.
+///
 /// # Safety
 /// `format_per_track_data` must be valid for reads of 4 bytes.
 #[inline(always)]
 pub unsafe fn get_dropped_component_masks_x4(format_per_track_data: *const u8) -> [Mask4f; 3] {
+    // Keep the index in place: we AND with the index bits and compare with the shifted encoded
+    // values, which removes a shift
     const COMPONENT_MASK: u32 = 3 << 5;
     const DROPS_X_VALUE: u32 = encode_dropped_component(0) << 5;
     const DROPS_Y_VALUE: u32 = encode_dropped_component(1) << 5;
@@ -475,7 +603,10 @@ pub unsafe fn get_dropped_component_masks_x4(format_per_track_data: *const u8) -
     }
 }
 
-/// `acl_impl::encode_dropped_component_in_floats`
+/// `acl_impl::encode_dropped_component_in_floats`: stores the index of the dropped component in
+/// bit 30 of x and y of a packed full precision rotation.
+///
+/// Both components must be in `[-1.0, 1.0]`, thus their bit 30 is 0. The C++ code asserts this.
 pub fn encode_dropped_component_in_floats(packed_rotation: Vector4f, component: u32) -> Vector4f {
     let encoded = encode_dropped_component(component);
     let [x, y, z, w] = packed_rotation.to_array();
@@ -490,7 +621,8 @@ pub fn encode_dropped_component_in_floats(packed_rotation: Vector4f, component: 
     Vector4f::new(f32::from_bits(x_bits), f32::from_bits(y_bits), z, w)
 }
 
-/// `acl_impl::decode_dropped_component_from_floats`
+/// `acl_impl::decode_dropped_component_from_floats`: clears bit 30 of x and y of a packed full
+/// precision rotation and also returns the index of the dropped component.
 pub fn decode_dropped_component_from_floats(packed_rotation: Vector4f) -> (Vector4f, u32) {
     let [x, y, z, w] = packed_rotation.to_array();
     let mut x_bits = x.to_bits();
@@ -515,8 +647,10 @@ pub fn decode_dropped_component_from_floats_x4(
     let bit = Vector4f::splat_bits(DROPPED_COMPONENT_FLOAT_BIT);
     let clear_bit = Vector4f::splat_bits(!DROPPED_COMPONENT_FLOAT_BIT);
     let zero = Vector4f::zero();
+    // The bit alone is the float 2.0, without it the value is 0.0
     let low_bit = xxxx.and(bit).not_equal(zero);
     let high_bit = yyyy.and(bit).not_equal(zero);
+    // [w, x, y, z] = [0, 1, 2, 3]
     let drops_x = high_bit.and_not(low_bit);
     let drops_y = low_bit.and_not(high_bit);
     let drops_z = low_bit.and(high_bit);

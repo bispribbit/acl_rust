@@ -22,12 +22,15 @@ pub fn sqrt_f64(value: f64) -> f64 {
 }
 
 /// The largest integer less than or equal to `value`.
+/// `floor(1.8) = 1.0` and `floor(-1.8) = -2.0`. The sign of the input is kept:
+/// `floor(-0.0) = -0.0`.
 #[inline]
 pub fn floor(value: f32) -> f32 {
     imp::floor(value)
 }
 
 /// The smallest integer greater than or equal to `value`.
+/// `ceil(1.8) = 2.0` and `ceil(-1.8) = -1.0`. The sign of the input is kept: `ceil(-0.5) = -0.0`.
 #[inline]
 pub fn ceil(value: f32) -> f32 {
     imp::ceil(value)
@@ -97,6 +100,7 @@ pub fn mul_add(s0: f32, s1: f32, s2: f32) -> f32 {
 
 /// `rtm::scalar_neg_mul_sub(s0, s1, s2)`: `s2 - s0 * s1`. RTM writes it as one expression, which
 /// clang fuses (`acl_fp_contract`).
+/// This is mathematically equivalent to: `-((s0 * s1) - s2)`.
 #[inline]
 pub fn neg_mul_sub(s0: f32, s1: f32, s2: f32) -> f32 {
     #[cfg(acl_fp_contract)]
@@ -110,6 +114,11 @@ pub fn neg_mul_sub(s0: f32, s1: f32, s2: f32) -> f32 {
 }
 
 /// `rtm::scalar_lerp(start, end, alpha)`: `end * alpha + (start - start * alpha)`.
+///
+/// The formula used is: `((1.0 - alpha) * start) + (alpha * end)`. Interpolation is stable and will
+/// return `start` when `alpha` is 0.0 and `end` when it is 1.0. This is the same instruction count
+/// when FMA is present but it might be slightly slower due to the extra multiplication compared to:
+/// `start + (alpha * (end - start))`.
 #[inline]
 pub fn lerp(start: f32, end: f32, alpha: f32) -> f32 {
     mul_add(end, alpha, neg_mul_sub(start, alpha, start))
@@ -129,15 +138,24 @@ pub fn vector_lane_mul_add(v0: f32, v1: f32, v2: f32) -> f32 {
 }
 
 /// Rounds to the nearest integer, halfway cases away from zero, as `f32::round` does.
+/// `round(1.5) = 2.0`, `round(1.2) = 1.0`, `round(-1.5) = -2.0`, `round(-1.2) = -1.0`.
+///
+/// We do not add a bias of 0.5 and truncate because the addition rounds: 0.49999997 + 0.5 is 1.0
+/// and 8388609.0 + 0.5 is 8388610.0. Instead, we truncate and look at the fractional part, both are
+/// exact. NaN, infinities, and values without a fractional part (2^23 and above) are unchanged.
 #[inline]
 pub fn round(value: f32) -> f32 {
     let sign = value.to_bits() & 0x8000_0000;
+    // The fractional part is exact. With an infinity, it is NaN and the comparison is false.
+    // The bias is 1.0 with the sign of the input if the fractional part is a half or more,
+    // otherwise it is 0.0.
     let integer_part = trunc(value);
     let bias = if (value - integer_part).abs() >= 0.5 {
         f32::from_bits(sign | 1.0_f32.to_bits())
     } else {
         0.0
     };
+    // Keep the sign of the input when the result is zero: round(-0.0) = -0.0 and round(-0.3) = -0.0
     f32::from_bits((integer_part + bias).to_bits() | sign)
 }
 

@@ -20,8 +20,12 @@ use crate::math::scalar;
 /// Result of a search for the two samples to interpolate.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InterpolationSamples {
+    /// The sample at or before the sample time.
     pub sample_index0: u32,
+    /// The sample after it: the last sample repeats with the clamp looping policy, and the first
+    /// sample follows the last one with the wrap looping policy.
     pub sample_index1: u32,
+    /// The weight of `sample_index1`, between 0.0 and 1.0, after the rounding policy.
     pub interpolation_alpha: f32,
 }
 
@@ -29,6 +33,9 @@ pub struct InterpolationSamples {
 #[inline(always)]
 pub fn apply_rounding_policy(interpolation_alpha: f32, policy: SampleRoundingPolicy) -> f32 {
     match policy {
+        // If we don't round, we'll interpolate and we need the alpha value unchanged.
+        // If we require the value per track, we might need the alpha value unchanged as well,
+        // rounding is handled later.
         SampleRoundingPolicy::None | SampleRoundingPolicy::PerTrack => interpolation_alpha,
         SampleRoundingPolicy::Floor => 0.0,
         SampleRoundingPolicy::Ceil => 1.0,
@@ -37,6 +44,21 @@ pub fn apply_rounding_policy(interpolation_alpha: f32, policy: SampleRoundingPol
 }
 
 /// Finds the two samples to interpolate from a clip duration.
+///
+/// Calculates the sample indices and the interpolation required to linearly interpolate when the
+/// samples are uniform.
+/// If the sample rate is available, prefer using
+/// [`find_linear_interpolation_samples_with_sample_rate`] instead. It is faster and more accurate.
+///
+/// With the clamp looping policy, the returned sample indices are clamped and do not loop. If the
+/// wrap looping policy is used:
+/// - the `num_samples` value must be the actual number of samples stored in memory, it must not
+///   include the artificially repeating first sample.
+/// - the `duration` value must include the repeating first sample.
+///
+/// `num_samples` must not be 0, `duration` must be finite, `sample_time` must be between 0 and
+/// `duration`, and `looping_policy` cannot be [`SampleLoopingPolicy::AsCompressed`]. The C++ code
+/// asserts this.
 pub fn find_linear_interpolation_samples_with_duration(
     num_samples: u32,
     duration: f32,
@@ -44,6 +66,7 @@ pub fn find_linear_interpolation_samples_with_duration(
     rounding_policy: SampleRoundingPolicy,
     looping_policy: SampleLoopingPolicy,
 ) -> InterpolationSamples {
+    // Samples are evenly spaced, trivially calculate the indices that we need
     let last_sample_index = num_samples.wrapping_sub(1);
 
     let sample_rate = if duration == 0.0 {
@@ -62,6 +85,7 @@ pub fn find_linear_interpolation_samples_with_duration(
     if looping_policy == SampleLoopingPolicy::Clamp {
         sample_index1 = next_sample_index.min(last_sample_index);
     } else if sample_index0 > last_sample_index {
+        // We are sampling our repeating first sample with full weight
         sample_index = 0.0;
         sample_index0 = 0;
         sample_index1 = 0;
@@ -84,6 +108,14 @@ pub fn find_linear_interpolation_samples_with_duration(
 /// Finds the two samples to interpolate from a sample rate.
 ///
 /// This is the function that decompression calls on every seek.
+///
+/// Calculates the sample indices and the interpolation required to linearly interpolate when the
+/// samples are uniform.
+/// With the clamp looping policy, the returned sample indices are clamped and do not loop. With the
+/// wrap looping policy, `num_samples` must not include the artificially repeating first sample.
+///
+/// `num_samples` must not be 0 and `looping_policy` cannot be
+/// [`SampleLoopingPolicy::AsCompressed`]. The C++ code asserts this.
 #[inline(always)]
 pub fn find_linear_interpolation_samples_with_sample_rate(
     num_samples: u32,
@@ -92,6 +124,17 @@ pub fn find_linear_interpolation_samples_with_sample_rate(
     rounding_policy: SampleRoundingPolicy,
     looping_policy: SampleLoopingPolicy,
 ) -> InterpolationSamples {
+    // Samples are evenly spaced, trivially calculate the indices that we need
+    //
+    // TODO: Would it be faster to do the index calculation entirely with floating point?
+    // SSE4 can floor with a single instruction.
+    // We don't need the index1, there are no dependencies there, we can still convert the float
+    // index0 into an integer, do the min.
+    // This would break the dependency chains, right now the index0 depends on `sample_index` and
+    // `interpolation_alpha` depends on index0.
+    // Generating index0 is slow, and converting it back to float is slow.
+    // If we keep index0 as a float and floor it as a float, we can calculate index1 at the same
+    // time as the interpolation alpha.
     let last_sample_index = num_samples.wrapping_sub(1);
 
     let mut sample_index = sample_time * sample_rate;
@@ -102,6 +145,7 @@ pub fn find_linear_interpolation_samples_with_sample_rate(
     if looping_policy == SampleLoopingPolicy::Clamp {
         sample_index1 = next_sample_index.min(last_sample_index);
     } else if sample_index0 > last_sample_index {
+        // We are sampling our repeating first sample with full weight
         sample_index = 0.0;
         sample_index0 = 0;
         sample_index1 = 0;
@@ -122,6 +166,10 @@ pub fn find_linear_interpolation_samples_with_sample_rate(
 }
 
 /// Returns the interpolation alpha between two sample indices that are not next to each other.
+///
+/// This happens when the samples in between have been removed from the clip or moved to a database.
+/// `sample_index` is the sample time in samples (with a fractional part). `sample_index0` must be
+/// below `sample_index1`, unless `sample_index1` is 0 and the looping policy wraps.
 #[inline(always)]
 pub fn find_linear_interpolation_alpha(
     sample_index: f32,
@@ -145,6 +193,9 @@ pub fn find_linear_interpolation_alpha(
         sample_index - sample_index0 as f32
     };
 
+    // If we don't round, we'll interpolate and we need the alpha value unchanged.
+    // If we require the value per track, we might need the alpha value unchanged as well, rounding
+    // is handled later.
     if rounding_policy == SampleRoundingPolicy::None
         || rounding_policy == SampleRoundingPolicy::PerTrack
     {
@@ -157,6 +208,11 @@ pub fn find_linear_interpolation_alpha(
 
 /// `acl_impl::find_constant_interpolation_alpha`: returns 0.0 or 1.0 for a sample that uses
 /// constant interpolation.
+///
+/// A constant sample keeps its value until the next sample. The next sample is used when the
+/// rounding policy selects it (ceil or nearest), or when the policy is none (or per track) and
+/// float error at a sample time puts `sample_index` within a few ULPs below the next integer (for
+/// example `63.0 / 30.0 * 30.0 = 62.9999962`).
 pub fn find_constant_interpolation_alpha(
     sample_time: f32,
     sample_rate: f32,
@@ -170,6 +226,8 @@ pub fn find_constant_interpolation_alpha(
         return interpolation_alpha;
     }
 
+    // Guard samples far from the next integer, large indices (>= 2^21) where adjacent floats are >=
+    // 0.25 apart, and wrap end-of-clip where `sample_index0` resets to 0.
     if !(interpolation_alpha >= 0.5) {
         return 0.0;
     }

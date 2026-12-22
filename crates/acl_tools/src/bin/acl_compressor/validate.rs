@@ -30,7 +30,7 @@ type Context<'a> = DecompressionContext<'a, AllFeaturesDecompressionSettings>;
 struct Writer<const MODE: u8> {
     transforms: Vec<Vqvf>,
     values: Vec<Vector4f>,
-    /// The default values with `VARIABLE`, the default scale with `CONSTANT`.
+    /// The default values with `VARIABLE`; `CONSTANT` uses the constant defaults of `TrackWriter`.
     defaults: Vec<Vqvf>,
     /// The rounding policy with `PER_TRACK`.
     rounding_policy: SampleRoundingPolicy,
@@ -156,13 +156,20 @@ fn quat_near_equal(lhs: Quatf, rhs: Quatf, threshold: f32) -> bool {
     near_equal(lhs.to_vector(), rhs.to_vector(), 4, threshold)
 }
 
-/// `are_rotations_equal`: a rotation and its negation are the same rotation
+/// `are_rotations_equal`: rotations are equal regardless of which half of the hyper-sphere they live on, a rotation
+/// and its negation are the same rotation
 fn are_rotations_equal(lhs: Quatf, rhs: Quatf, threshold: f32) -> bool {
     quat_near_equal(lhs, rhs, threshold)
         || quat_near_equal(Quatf::from_vector(-lhs.to_vector()), rhs, threshold)
 }
 
 const QUAT_ERROR_THRESHOLD: f32 = 0.001;
+/// The full pose decompression and the single track decompression must match exactly.
+///
+/// When intrinsics aren't used with x86, C++ falls back to x87 instructions and uses 0.0001: small inaccuracies can
+/// pop up because rounding happens when we store to memory. The full pose decompression stores samples into the stack
+/// while working with them while the single track decompression does not which causes the issue. With SSE2 and NEON,
+/// there are no such rounding issues.
 const VEC3_ERROR_THRESHOLD: f32 = 0.0;
 
 /// `validate_transform_tracks`: `tracks` must match `reference`, or have the constant default values.
@@ -178,6 +185,8 @@ fn validate_transform_tracks<const MODE: u8>(
         .zip(&tracks.transforms)
         .enumerate()
     {
+        // If our default sub-track mode is skipped or variable, our lossy transform should equal the ref transform
+        // But if the constant mode is used, we must check that as well
         let rotation_ok = are_rotations_equal(
             ref_transform.rotation,
             transform.rotation,
@@ -253,9 +262,11 @@ pub fn validate_accuracy_transforms(
     tracks: CompressedTracks<'_>,
     regression_error_threshold: f64,
 ) -> anyhow::Result<()> {
+    // We use the nearest sample to accurately measure the loss that happened, if any
     let rounding_policy = SampleRoundingPolicy::Nearest;
     let mut context = new_context(tracks)?;
 
+    // We measure the error as compression does: with the base and in the transform space of the clip
     let error = calculate_compression_error(raw_tracks, &mut context, settings, transform_base)
         .map_err(|err| anyhow!("Failed to measure the error: {err:?}"))?;
     ensure!(
@@ -274,15 +285,20 @@ pub fn validate_accuracy_transforms(
     let num_tracks = tracks.num_tracks();
     let duration = tracks.finite_duration(tracks.looping_policy());
     let sample_rate = tracks.sample_rate();
+    // Calculate the number of samples from the duration to account for the repeating
+    // first frame at the end when wrapping is used
     let num_samples = calculate_num_samples(duration, sample_rate);
 
     let mut track_writer = Writer::<SKIPPED>::new(num_tracks);
     track_writer.initialize_with_defaults(raw_tracks);
+    // todo handle additive1
     let mut track_writer_constant = Writer::<CONSTANT>::new(num_tracks);
     let mut track_writer_variable = Writer::<VARIABLE>::new(num_tracks);
     let mut track_writer_per_track_rounding = Writer::<PER_TRACK>::new(num_tracks);
     track_writer_per_track_rounding.initialize_with_defaults(raw_tracks);
 
+    // A VQ clip has no scale: decompression must not write it
+    // We set the scale of each writer to a value that decompression never writes and we check it at the end
     let is_vq = tracks.track_type() == TrackType::Vqf;
     let is_vqs = tracks.track_type() == TrackType::Vqsf;
     let vq_sentinel_scale = Vector4f::splat(-123.0);
@@ -293,7 +309,8 @@ pub fn validate_accuracy_transforms(
         track_writer_per_track_rounding.set_all_scales(vq_sentinel_scale);
     }
 
-    // The variable defaults are the values of the main writer (C++ points at its buffer)
+    // The variable defaults are the values of the main writer (C++ points at its buffer):
+    // it skips default sub-tracks, thus it holds the default values and we can use them
     let decompress_all = |context: &Context,
                           track_writer: &mut Writer<SKIPPED>,
                           track_writer_constant: &mut Writer<CONSTANT>,
@@ -306,6 +323,7 @@ pub fn validate_accuracy_transforms(
         context.decompress_tracks(track_writer_variable);
     };
 
+    // Try to decompress something at 0.0, if we have no tracks or samples, it should be handled
     context.seek(0.0, rounding_policy);
     decompress_all(
         &context,
@@ -314,6 +332,7 @@ pub fn validate_accuracy_transforms(
         &mut track_writer_variable,
     );
 
+    // Basic sanity checks
     if num_samples != 0 {
         let mut track_writer_clamped = Writer::<SKIPPED>::new(num_tracks);
         track_writer_clamped.initialize_with_defaults(raw_tracks);
@@ -321,17 +340,22 @@ pub fn validate_accuracy_transforms(
             track_writer_clamped.set_all_scales(vq_sentinel_scale);
         }
 
+        // Make sure clamping works properly at the start of the clip
         context.seek(-0.2, rounding_policy);
         context.decompress_tracks(&mut track_writer_clamped);
         validate_transform_tracks(&track_writer, &track_writer_clamped, 0.0)?;
 
+        // Make sure clamping works properly at the end of the clip
         let last_sample_time = ((num_samples - 1) as f32 / sample_rate).min(duration);
+        // When using the wrap looping policy, the last sample time will yield the first sample since we
+        // completely wrap
         context.seek(last_sample_time, rounding_policy);
         context.decompress_tracks(&mut track_writer);
         context.seek(last_sample_time + 1.0, rounding_policy);
         context.decompress_tracks(&mut track_writer_clamped);
         validate_transform_tracks(&track_writer, &track_writer_clamped, last_sample_time)?;
 
+        // Test a few samples with all rounding modes per track
         let sample_times = [
             0.0,
             duration * 0.2,
@@ -341,6 +365,9 @@ pub fn validate_accuracy_transforms(
         ];
         for sample_time in sample_times {
             for policy in ROUNDING_POLICIES {
+                // When we have stripped keyframes or a partially streamed database, the floor/ceil/nearest do not
+                // behave the same way with per-track
+                // The values reconstructed may not match, no need to validate
                 if tracks.has_stripped_keyframes() && policy != SampleRoundingPolicy::None {
                     continue;
                 }
@@ -362,8 +389,10 @@ pub fn validate_accuracy_transforms(
         let [x, y, z, _] = scale.to_array();
         x == y && x == z
     };
+    // Regression test
     for sample_index in 0..num_samples {
         let sample_time = (sample_index as f32 / sample_rate).min(duration);
+        // We use the nearest sample to accurately measure the loss that happened, if any
         context.seek(sample_time, rounding_policy);
         decompress_all(
             &context,
@@ -371,12 +400,16 @@ pub fn validate_accuracy_transforms(
             &mut track_writer_constant,
             &mut track_writer_variable,
         );
+        // Make sure constant default sub-tracks match the skipped sub-tracks
         validate_transform_tracks(&track_writer, &track_writer_constant, sample_time)?;
+        // Make sure variable default sub-tracks match the skipped sub-tracks
         validate_transform_tracks(&track_writer, &track_writer_variable, sample_time)?;
 
+        // Validate `decompress_track` against `decompress_tracks`
         for track_index in 0..num_tracks {
             let ti = track_index as usize;
             let transform0 = at(&track_writer.transforms, ti);
+            // A VQS clip has a uniform scale: decompression writes the same value in [xyz]
             if is_vqs {
                 ensure!(
                     is_uniform(transform0.scale)
@@ -385,8 +418,10 @@ pub fn validate_accuracy_transforms(
                     "Decompression wrote a non-uniform scale for a VQS track"
                 );
             }
+            // Make sure single track decompression matches
             context.decompress_track(track_index, &mut track_writer);
             let transform1 = at(&track_writer.transforms, ti);
+            // Rotations can differ a bit due to how we normalize during interpolation
             ensure!(
                 are_rotations_equal(
                     transform0.rotation,
@@ -479,11 +514,14 @@ pub fn validate_accuracy_scalars(
     regression_error_threshold: f64,
 ) -> anyhow::Result<()> {
     let threshold = regression_error_threshold as f32;
+    // We use the nearest sample to accurately measure the loss that happened, if any
     let rounding_policy = SampleRoundingPolicy::Nearest;
     let duration = tracks.finite_duration(tracks.looping_policy());
     let sample_rate = tracks.sample_rate();
     let num_tracks = tracks.num_tracks();
     let track_type = raw_tracks.track_type();
+    // Calculate the number of samples from the duration to account for the repeating
+    // first frame at the end when wrapping is used
     let num_samples = calculate_num_samples(duration, sample_rate);
     ensure!(
         (duration - raw_tracks.finite_duration()).abs() <= 1.0e-7,
@@ -503,11 +541,14 @@ pub fn validate_accuracy_scalars(
     let mut lossy_track_writer = Writer::<SKIPPED>::new(num_tracks);
     let mut track_writer_per_track_rounding = Writer::<PER_TRACK>::new(num_tracks);
 
+    // Try to decompress something at 0.0, if we have no tracks or samples, it should be handled
     context.seek(0.0, rounding_policy);
     context.decompress_tracks(&mut lossy_tracks_writer);
 
+    // Basic sanity checks
     if num_samples != 0 {
         let mut track_writer_clamped = Writer::<SKIPPED>::new(num_tracks);
+        // Make sure clamping works properly at the start of the clip
         raw_tracks.sample_tracks(0.0, rounding_policy, &mut raw_tracks_writer);
         context.seek(-0.2, rounding_policy);
         context.decompress_tracks(&mut track_writer_clamped);
@@ -519,6 +560,7 @@ pub fn validate_accuracy_scalars(
             -0.2,
         )?;
 
+        // Make sure clamping works properly at the end of the clip when we clamp
         let last_sample_time = ((num_samples - 1) as f32 / sample_rate).min(duration);
         raw_tracks.sample_tracks(last_sample_time, rounding_policy, &mut raw_tracks_writer);
         context.seek(last_sample_time + 1.0, rounding_policy);
@@ -531,6 +573,7 @@ pub fn validate_accuracy_scalars(
             last_sample_time + 1.0,
         )?;
 
+        // Test a few samples with all rounding modes per track
         let sample_times = [
             0.0,
             duration * 0.2,
@@ -558,10 +601,14 @@ pub fn validate_accuracy_scalars(
     }
 
     let n = num_components(track_type);
+    // Regression test
+    // Sample every sample and in between each sample
     let num_sample_points = (num_samples * 2).saturating_sub(1);
     for sample_point in 0..num_sample_points {
         let sample_index = sample_point as f32 * 0.5;
         let sample_time = (sample_index / sample_rate).min(duration);
+        // We use the nearest sample to accurately measure the loss that happened, if any
+        // But only if we land on a sample, otherwise we interpolate
         let policy = if sample_point % 2 == 0 {
             SampleRoundingPolicy::Nearest
         } else {
@@ -570,6 +617,7 @@ pub fn validate_accuracy_scalars(
         raw_tracks.sample_tracks(sample_time, policy, &mut raw_tracks_writer);
         context.seek(sample_time, policy);
         context.decompress_tracks(&mut lossy_tracks_writer);
+        // Validate `decompress_tracks`
         validate_scalar_tracks(
             raw_tracks,
             &raw_tracks_writer,
@@ -578,6 +626,7 @@ pub fn validate_accuracy_scalars(
             sample_time,
         )?;
 
+        // Validate `decompress_track`
         for (track_index, track) in raw_tracks.tracks().iter().enumerate() {
             let output_index = track.output_index();
             if output_index == INVALID_TRACK_INDEX {
@@ -645,6 +694,7 @@ pub fn validate_metadata(
     raw_tracks: &TrackArray,
     tracks: CompressedTracks<'_>,
 ) -> anyhow::Result<()> {
+    // Validate track list name
     ensure!(
         raw_tracks.name() == tracks.name(),
         "Unexpected track list name"
@@ -652,13 +702,17 @@ pub fn validate_metadata(
     let converted = convert_to_track_array(tracks)
         .map_err(|err| anyhow!("Expected track descriptions: {err}"))?;
     let is_transform = !raw_tracks.is_empty() && raw_tracks.track_type().is_transform();
+    // Specific to transform tracks
+    // A VQ track has no scale, the compressed description has the identity scale
     let is_vq = is_transform && raw_tracks.track_type() == TrackType::Vqf;
+    // A VQS track has a uniform scale, the compressed description has the X component in [xyz]
     let is_vqs = is_transform && raw_tracks.track_type() == TrackType::Vqsf;
     for raw_track in raw_tracks.tracks() {
         let output_index = raw_track.output_index();
         if output_index == INVALID_TRACK_INDEX {
             continue; // Stripped
         }
+        // Validate track names
         ensure!(
             raw_track.name() == tracks.track_name(output_index),
             "Unexpected track name"
@@ -803,6 +857,7 @@ fn compare_raw_with_compressed(
                 "Unexpected default_value.translation"
             );
             if track_type == TrackType::Vqsf {
+                // A VQS track has a uniform scale
                 ensure!(
                     near_equal(
                         raw_desc.default_value.scale.dup_x(),
@@ -813,6 +868,7 @@ fn compare_raw_with_compressed(
                     "Unexpected default_value.scale"
                 );
             } else if track_type != TrackType::Vqf {
+                // Nothing to check for a VQ track, it has no scale
                 ensure!(
                     near_equal(
                         raw_desc.default_value.scale,
@@ -832,6 +888,7 @@ fn compare_raw_with_compressed(
     }
 
     let num_tracks = raw_tracks.num_tracks();
+    // The writer holds each transform as a `vqvf` transform
     let mut writer = Writer::<SKIPPED>::new(num_tracks);
     if is_transform {
         writer.initialize_with_defaults(raw_tracks);
@@ -843,6 +900,7 @@ fn compare_raw_with_compressed(
     let duration = raw_tracks.finite_duration();
     for sample_index in 0..num_samples {
         let sample_time = (sample_index as f32 / sample_rate).min(duration);
+        // We use the nearest sample to accurately measure the loss that happened, if any
         context.seek(sample_time, SampleRoundingPolicy::Nearest);
         context.decompress_tracks(&mut writer);
         for (track_index, raw_track) in raw_tracks.tracks().iter().enumerate() {
@@ -917,6 +975,7 @@ fn compare_raw_with_compressed(
                     4,
                     0.0,
                 ),
+                // Rotations can differ a bit due to how we normalize during interpolation, for each transform type
                 TrackSamples::Vqv(values) => {
                     let t = at(&writer.transforms, track_index);
                     quat_near_equal(at(values, si).rotation, t.rotation, 0.0001)

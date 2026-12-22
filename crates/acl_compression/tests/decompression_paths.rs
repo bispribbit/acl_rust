@@ -5,7 +5,7 @@
 //! Compresses small synthetic clips with every format, track type and feature, then decompresses them through
 //! every path: seek with each rounding policy and looping policy, `decompress_tracks`, `decompress_track`, the
 //! default and all-features settings. The clips are small so that the test also runs under Miri, which checks the
-//! `unsafe` code of decompression: `cargo +nightly miri test -p acl --test decompression_paths`.
+//! `unsafe` code of decompression: `cargo +nightly miri test -p acl_compression --test decompression_paths`.
 
 #![expect(
     clippy::tests_outside_test_module,

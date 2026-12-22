@@ -26,7 +26,12 @@ use anyhow::{anyhow, ensure};
 /// `decompression_context<debug_transform_decompression_settings_with_db>`
 type Context<'a> = DecompressionContext<'a, AllFeaturesWithDatabaseDecompressionSettings>;
 
-/// Our desired error threshold (with SSE2 and NEON, there are no x87 rounding issues)
+/// Our desired error threshold
+///
+/// When intrinsics aren't used with x86, C++ falls back to x87 instructions and uses 1.0E-3: small inaccuracies can
+/// pop up because rounding happens when we store to memory. The full pose decompression stores samples into the stack
+/// while working with them while the single track decompression does not which causes the issue. With SSE2 and NEON,
+/// there are no such rounding issues.
 const THRESHOLD: f32 = 1.0E-4;
 
 /// `rtm::scalar_near_equal`

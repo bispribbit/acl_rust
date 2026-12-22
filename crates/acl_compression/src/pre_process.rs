@@ -29,26 +29,71 @@ use acl_core::math::transform::{Vqf, Vqsf, Vqvf, quat_is_normalized};
 use acl_core::math::{Quatf, Vector4f};
 use acl_core::types::{INVALID_TRACK_INDEX, RotationFormat, SampleLoopingPolicy, TrackType};
 
-/// `pre_process_actions`: the pre-processing actions, a set of flags.
+/// `pre_process_actions`: the actions that can be executed when pre-processing raw data, a set of
+/// flags.
+///
+/// Multiple actions can be combined with binary operators. When multiple actions are used, they
+/// execute in this order: [`Self::NORMALIZE_ROTATIONS`], [`Self::SANITIZE_IDENTITY_ROTATIONS`],
+/// [`Self::ENSURE_QUAT_W_POSITIVE`], [`Self::OPTIMIZE_LOOPING`], [`Self::SANITIZE_CONSTANT_TRACKS`]
+/// with [`Self::SANITIZE_DEFAULT_TRACKS`], then [`Self::CONVERT_TRANSFORM_TYPE`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PreProcessActions(u32);
 
 impl PreProcessActions {
+    /// No action to perform.
     pub const NONE: Self = Self(0x00);
-    /// Normalizes the rotations that are not normalized (lossy).
+    /// Ensures every rotation quaternion is normalized (lossy).
+    ///
+    /// A quaternion will be normalized only if it isn't already normalized to preserve its original
+    /// value where possible. Transform tracks only.
     pub const NORMALIZE_ROTATIONS: Self = Self(0x01);
-    /// Ensures that the rotations have a positive W component (lossless).
+    /// Ensures every rotation quaternion has a positive W component (lossless).
+    ///
+    /// This forces all quaternions into the same side of the hyper-sphere to facilitate
+    /// interpolation by avoiding wrapping around. Because both halves of the hyper-sphere represent
+    /// equivalent rotations, this operation is considered lossless. Transform tracks only.
     pub const ENSURE_QUAT_W_POSITIVE: Self = Self(0x02);
-    /// Copies the first sample into the last sample when the clip loops (lossy).
+    /// Ensures that if the first and last keyframes match well enough to satisfy the precision
+    /// requirements, the last keyframe is overwritten with the first keyframe to make sure they
+    /// match perfectly (lossy).
     pub const OPTIMIZE_LOOPING: Self = Self(0x04);
-    /// Replaces the samples of constant sub-tracks with their first sample (lossy).
+    /// Sanitizes every constant track (and sub-track): replaces its samples with the first sample
+    /// (lossy).
     pub const SANITIZE_CONSTANT_TRACKS: Self = Self(0x08);
-    /// Replaces the samples of default sub-tracks with their default value (lossy).
+    /// Sanitizes every default sub-track: replaces its samples with the default value (lossy).
+    /// Transform tracks only.
     pub const SANITIZE_DEFAULT_TRACKS: Self = Self(0x10);
-    /// Converts the transform tracks into `transform_type` when the precision allows it.
+    /// Converts the transform tracks into the transform type of
+    /// [`PreProcessSettings::transform_type`]. This is lossy with the lossy policy.
+    ///
+    /// The types hold more and more scale information: vqf (no scale), vqsf (uniform scale), vqvf
+    /// (3D scale). A promotion (for example vqf -> vqsf, or vqsf -> vqvf) always succeeds and is
+    /// lossless. When the source has no scale, each new scale is the identity of the additive
+    /// format (1.0, or 0.0 with additive1).
+    ///
+    /// A demotion to vqf removes the scale. It happens only when no track needs its scale:
+    /// - With the lossless policy, each scale sample must be exactly the identity.
+    /// - With the lossy policy, the error must stay within the precision when each scale becomes
+    ///   the identity.
+    ///
+    /// A demotion from vqvf to vqsf makes each scale uniform. It happens only when no track needs a
+    /// non-uniform scale:
+    /// - With the lossless policy, the `[xyz]` components of each scale sample must be exactly
+    ///   equal.
+    /// - With the lossy policy, the error must stay within the precision when each scale becomes
+    ///   the mean of `[xyz]`.
+    ///
+    /// When a track needs its scale, the tracks keep their type. Transform tracks only.
     pub const CONVERT_TRANSFORM_TYPE: Self = Self(0x20);
-    /// Replaces the identity rotations with a W of -1.0 or 1.0 by the exact identity (lossy).
+    /// Sanitizes every rotation quaternion with a W component of exactly 1.0 or -1.0 (lossy).
+    ///
+    /// Because of float precision, such a quaternion can have small non-zero `[xyz]` components: it
+    /// has a rotation axis but no rotation around that axis. This action sets `[xyz]` to 0.0 and
+    /// keeps the sign of W. A track changes only when the error stays within its precision. Lossy
+    /// pre-processing only. Transform tracks only.
     pub const SANITIZE_IDENTITY_ROTATIONS: Self = Self(0x40);
+    /// Performs all recommended pre-process actions: each action except
+    /// [`Self::ENSURE_QUAT_W_POSITIVE`] and [`Self::CONVERT_TRANSFORM_TYPE`].
     pub const RECOMMENDED: Self = Self(0x01 | 0x40 | 0x04 | 0x08 | 0x10);
 
     pub const fn contains(self, other: Self) -> bool {
@@ -69,24 +114,41 @@ impl core::ops::BitOrAssign for PreProcessActions {
     }
 }
 
-/// `pre_process_precision_policy`
+/// `pre_process_precision_policy`: controls whether we should be lossless or lossy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum PreProcessPrecisionPolicy {
-    /// Only the actions that do not change the samples run.
+    /// Pre-processing will use binary equality and binary equivalent transformations where
+    /// possible: only the actions that do not change the value of the samples run.
     #[default]
     Lossless,
-    /// The lossy actions run as long as the error stays within the precision of each track.
+    /// Pre-processing will use the error metric and precision values provided: the lossy actions
+    /// run as long as the error stays within the precision of each track.
     Lossy,
 }
 
-/// `pre_process_settings_t`
+/// `pre_process_settings_t`: various settings to control pre-processing.
 #[derive(Clone, Copy)]
 pub struct PreProcessSettings<'a> {
+    /// The list of actions to perform.
     pub actions: PreProcessActions,
+    /// The precision policy to follow.
     pub precision_policy: PreProcessPrecisionPolicy,
+    /// The runtime transform type to use with transform tracks when lossy.
+    ///
+    /// It has the same meaning and the same default as in the compression settings, see
+    /// `CompressionSettings::transform_runtime_type`. Use the same value as for compression. Lossy
+    /// pre-processing only. Transform tracks only.
     pub transform_runtime_type: TransformRuntimeType,
-    /// The type `PreProcessActions::CONVERT_TRANSFORM_TYPE` converts the transform tracks into.
+    /// The transform type to convert the transform tracks into (vqvf, vqf, or vqsf).
+    /// [`PreProcessActions::CONVERT_TRANSFORM_TYPE`] action only. Transform tracks only.
     pub transform_type: TrackType,
+    /// The base of the track list, if any. See [`TransformBase`].
+    ///
+    /// Pre-processing uses the transform space of the track list, see
+    /// [`TrackArray::transform_space`]. Use the same value as for compression.
+    ///
+    /// Defaults to no base. Lossy pre-processing only, and the identity scale of
+    /// [`PreProcessActions::CONVERT_TRANSFORM_TYPE`]. Transform tracks only.
     pub transform_base: TransformBase<'a>,
 }
 
@@ -127,6 +189,8 @@ impl PreProcessContext<'_> {
         }))
     }
 
+    /// Creates the space context of the track list: it holds the base poses.
+    /// The pre-process actions do not change the number of samples, the sample rate, or the base.
     fn ensure_space_context(&mut self, track_list: &TrackArray) {
         if self.space_context.is_some() {
             return;
@@ -191,14 +255,20 @@ impl PreProcessContext<'_> {
     }
 }
 
-/// `pre_process_lossy_test_context_t`: tests whether a lossy version of a track keeps the error of each
-/// sample within the precision of the track.
+/// `pre_process_lossy_test_context_t`: tests whether a lossy version of a track keeps the error of
+/// each sample within the precision of the track.
+///
+/// It holds the buffers of the test, and the object space transform of the parent of the track that
+/// we test, at each sample, in the type of the error metric. The tests of the sub-tracks of a track
+/// use the same parent transforms: we compute them one time.
 struct LossyTestContext {
     shell_metadata: Rc<[RigidShellMetadata]>,
+    /// A VQ track has no scale, each of its samples uses this scale.
     vq_scale: Vector4f,
     prepared_transform_index: u32,
     parent_indices: Vec<u32>,
     chain_indices: Vec<u32>,
+    /// The error metric reads and writes each transform at its index in a full pose.
     local_pose: Vec<Vqvf>,
     local_pose_converted: Vec<Xform>,
     object_pose: Vec<Xform>,
@@ -230,7 +300,13 @@ impl LossyTestContext {
         }
     }
 
-    /// `is_lossy_track_within_precision`
+    /// `is_lossy_track_within_precision`: returns true if the object space error stays within the
+    /// dominant precision at each sample when we replace each sample of a track with a lossy
+    /// transform.
+    ///
+    /// `lossy_transform_fn` returns the lossy transform from the raw transform. When
+    /// `clamp_self_scale` is true, the scale of the tested track is clamped to its scale floor so a
+    /// zero or near-zero own scale does not hide rotation errors.
     fn is_lossy_track_within_precision(
         &mut self,
         context: &PreProcessContext,
@@ -247,6 +323,7 @@ impl LossyTestContext {
         let precision_sq = shell.precision * shell.precision;
         let dirty = [track_index];
         for sample_index in 0..track_list.num_samples_per_track() {
+            // The object space transform of our parent
             if parent_index != INVALID_TRACK_INDEX {
                 self.object_pose[parent_index as usize] =
                     self.parent_object_transforms[sample_index as usize];
@@ -264,10 +341,13 @@ impl LossyTestContext {
                 &raw_object_transform,
                 &self.object_pose[ti],
             );
+            // If our error exceeds the desired precision, we are not within tolerance
             if error_sq > precision_sq {
                 return false;
             }
         }
+        // All samples were tested against the lossy transform and the error remained within
+        // tolerance
         true
     }
 
@@ -286,6 +366,7 @@ impl LossyTestContext {
         if parent_index == INVALID_TRACK_INDEX {
             return; // The root has no parent: its local and object space transforms are equal
         }
+        // The chain from the root to our parent, the root first
         let mut chain = core::mem::take(&mut self.chain_indices);
         chain.clear();
         let mut chain_index = parent_index;
@@ -307,6 +388,12 @@ impl LossyTestContext {
         self.chain_indices = chain;
     }
 
+    /// Puts the local transforms of the dirty transforms in object space, the base applies to them.
+    ///
+    /// The parent of each dirty transform must be in the object space pose, or before it in the
+    /// list. When `clamp_scales` is true, each dirty transform scale is clamped to its scale floor
+    /// after the base applies. The error metric calls always use the variants with scale, even when
+    /// the clip has no scale.
     fn update_object_pose(
         &mut self,
         context: &PreProcessContext,
@@ -317,6 +404,7 @@ impl LossyTestContext {
         let space_context = context.space_context.as_ref().expect("initialized");
         let error_metric = &context.error_metric;
         if space_context.has_base() {
+            // The additive applies to the source transforms, before the conversion
             error_metric.apply_additive_to_base(
                 true,
                 dirty,
@@ -349,7 +437,7 @@ impl LossyTestContext {
     }
 }
 
-/// `pre_process_are_samples_constant`: whether the sub-track can be replaced by `reference`.
+/// The sub-track that [`are_samples_constant`] tests.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SubTrack {
     Rotation,
@@ -357,6 +445,8 @@ enum SubTrack {
     Scale,
 }
 
+/// `pre_process_are_samples_constant`: whether the sub-track can be replaced by `reference`, a
+/// constant sample or the default value.
 fn are_samples_constant(
     test_context: &mut LossyTestContext,
     context: &PreProcessContext,
@@ -405,7 +495,7 @@ fn for_each_rotation_mut(track: &mut Track, mut f: impl FnMut(&mut Quatf)) {
     }
 }
 
-/// `pre_process_get_sample_translation`: the translation, with the uniform scale in [w] for `vqsf`.
+/// `pre_process_get_sample_translation`: the translation, with the uniform scale in `[w]` for `vqsf`.
 fn translation_at(track: &Track, sample_index: usize) -> Vector4f {
     let translation = match track.samples() {
         TrackSamples::Vqv(v) => v.get(sample_index).map(|sample| sample.translation),
@@ -429,6 +519,7 @@ fn set_translations(track: &mut Track, translation: Vector4f) {
 }
 
 /// `pre_process_set_sample_scale` for every sample; `vqf` and non transform tracks have no scale.
+/// A VQS sample has a uniform scale: we use the X component, its value is in `[w]`.
 fn set_scales(track: &mut Track, scale: Vector4f) {
     match track.samples_mut() {
         TrackSamples::Vqv(v) => v.iter_mut().for_each(|s| s.scale = scale),
@@ -439,7 +530,9 @@ fn set_scales(track: &mut Track, scale: Vector4f) {
     }
 }
 
-/// `pre_process_sanitize_identity_rotation`
+/// `pre_process_sanitize_identity_rotation`: returns the rotation with its `[xyz]` components set
+/// to 0.0 when its W component is exactly 1.0 or -1.0. Otherwise, returns the rotation unchanged.
+/// The sign of W does not change.
 fn sanitize_identity_rotation(rotation: Quatf) -> Quatf {
     let w = rotation.to_vector().w();
     if w != 1.0 && w != -1.0 {
@@ -454,7 +547,8 @@ fn quat_equal_exact(lhs: Quatf, rhs: Quatf) -> bool {
     a.iter().zip(&b).all(|(a, b)| (a - b).abs() <= 0.0)
 }
 
-/// `pre_process_get_uniform_scale`
+/// `pre_process_get_uniform_scale`: returns the uniform value of a 3D scale. When the scale is
+/// exactly uniform, it is the X component. Otherwise, it is the mean of `[xyz]`.
 fn uniform_scale(scale: Vector4f) -> f32 {
     let [x, y, z, _] = scale.to_array();
     if x == y && x == z {
@@ -487,6 +581,7 @@ fn pre_process_sanitize_identity_rotations(
     let mut test_context = LossyTestContext::new(context, track_list);
     for track_index in 0..track_list.num_tracks() {
         let track = track_list.track(track_index);
+        // Skip the track when no sample changes
         let has_changes = (0..num_samples).any(|sample_index| {
             let rotation = rotation_at(track, sample_index);
             !quat_equal_exact(sanitize_identity_rotation(rotation), rotation)
@@ -494,6 +589,7 @@ fn pre_process_sanitize_identity_rotations(
         if !has_changes {
             continue;
         }
+        // The error metric tells if the rotation axis is visible
         let lossy_fn = |raw: &Vqvf| Vqvf {
             rotation: sanitize_identity_rotation(raw.rotation),
             ..*raw
@@ -527,6 +623,8 @@ fn all_near_equal4(lhs: Vector4f, rhs: Vector4f, threshold: f32) -> bool {
     a.iter().zip(&b).all(|(a, b)| (a - b).abs() <= threshold)
 }
 
+/// `pre_process_load_scalar_sample_value`: loads the value of a sample as a vector.
+/// With an extended track, this function loads only the value, not the sample interpolator.
 fn scalar_sample_as_vector(samples: &TrackSamples, sample_index: usize) -> Vector4f {
     let value = match samples {
         TrackSamples::Float1(values) => values
@@ -610,6 +708,8 @@ fn pre_process_optimize_looping(context: &mut PreProcessContext, track_list: &mu
     }
     let last_sample_index = num_samples as usize - 1;
     let is_looping = if track_list.track_type().is_transform() {
+        // Transform tracks are looping if replacing the last keyframe with the first satisfies the
+        // error metric.
         let shell_metadata = context.shell_metadata(track_list);
         let mut clip = context.clip_adapter(track_list);
         clip.clip_shell_metadata = shell_metadata;
@@ -619,6 +719,8 @@ fn pre_process_optimize_looping(context: &mut PreProcessContext, track_list: &mu
             &context.error_metric,
         )
     } else {
+        // Scalar tracks are looping if the first and last keyframes are within the precision
+        // threshold
         track_list.tracks().iter().all(|track| {
             let precision = track
                 .scalar_desc()
@@ -630,12 +732,17 @@ fn pre_process_optimize_looping(context: &mut PreProcessContext, track_list: &mu
         })
     };
     if is_looping {
+        // We just replace the last sample with a copy of the first to ensure that we have perfect
+        // looping. We do not change the wrapping mode of the track list.
+        // The interpolator of the last sample has no effect: when we clamp, no interval follows it,
+        // and when we wrap, compression removes the last sample. Thus we keep it.
         for track in track_list.tracks_mut() {
             copy_sample(track.samples_mut(), 0, last_sample_index);
         }
     }
 }
 
+/// Scalar tracks are constant if their range extent is less than the precision threshold.
 fn pre_process_sanitize_constant_tracks_scalar(track: &mut Track) {
     let num_samples = track.num_samples() as usize;
     let precision = track
@@ -649,27 +756,37 @@ fn pre_process_sanitize_constant_tracks_scalar(track: &mut Track) {
         min = vector_min(min, sample);
         max = vector_max(max, sample);
     }
+    // A constant sample holds the value of a sample, thus the range of the values is also the range
+    // of the output when the track has extended samples.
     let extent = max.sub(min).to_array();
     if extent.iter().all(|&e| e <= precision) {
+        // When all the values are equal, the sample interpolators have no effect. Thus we keep
+        // them.
         for sample_index in 1..num_samples {
             copy_sample(track.samples_mut(), 0, sample_index);
         }
     }
 }
 
+/// Transform tracks are default when the error metric is satisfied with the default sample, and
+/// constant when it is satisfied with the first sample.
 fn pre_process_sanitize_constant_and_default_tracks_transform(
     context: &mut PreProcessContext,
     track_list: &mut TrackArray,
     sanitize_constant: bool,
     sanitize_default: bool,
 ) {
+    // A VQ track has no scale
     let has_scale = track_list.track_type() != TrackType::Vqf;
     let mut test_context = LossyTestContext::new(context, track_list);
+    // Iterate in any order, doesn't matter
     for track_index in 0..track_list.num_tracks() {
         let ti = track_index as usize;
         let track = track_list.track(track_index);
         let desc = *track.transform_desc().expect("Expected a transform track");
 
+        // Test default before constant against the unmodified samples so a sub-track does not
+        // collapse to sample 0 and then to the default value (which can double the error).
         let mut replace_rotation = false;
         let mut new_rotation = rotation_at(track, 0);
         if sanitize_default
@@ -728,6 +845,7 @@ fn pre_process_sanitize_constant_and_default_tracks_transform(
         let mut new_scale = Vector4f::splat(1.0);
         if has_scale {
             let one = Vector4f::splat(1.0);
+            // A VQS track uses the X component of the default scale
             let default_scale = transform_track_desc(track_list, ti, one)
                 .default_value
                 .scale;
@@ -772,6 +890,12 @@ fn pre_process_sanitize_constant_and_default_tracks_transform(
     }
 }
 
+/// `pre_process_sanitize_constant_and_default_tracks`: compacts constant sub-tracks.
+///
+/// A sub-track is constant if every sample can be replaced by a single unique sample without
+/// exceeding our error threshold. Constant sub-tracks will retain the first sample. A constant
+/// sub-track is a default sub-track if its unique sample can be replaced by the default value
+/// without exceeding our error threshold.
 fn pre_process_sanitize_constant_and_default_tracks(
     context: &mut PreProcessContext,
     track_list: &mut TrackArray,
@@ -795,9 +919,11 @@ fn pre_process_sanitize_constant_and_default_tracks(
     }
 }
 
-/// `pre_process_can_remove_scale`
+/// `pre_process_can_remove_scale`: returns true if no track needs its scale: we can remove the
+/// scale of each track. The track list can contain vqvf or vqsf tracks.
 fn can_remove_scale(context: &mut PreProcessContext, track_list: &TrackArray) -> bool {
     let is_lossy = context.is_lossy();
+    // The scale of a VQ track is the identity of the additive format
     let identity_scale = Vector4f::splat(context.base_default_scale());
     let num_samples = track_list.num_samples_per_track();
     let mut test_context = None;
@@ -821,6 +947,7 @@ fn can_remove_scale(context: &mut PreProcessContext, track_list: &TrackArray) ->
         if !is_lossy {
             return false; // This track needs its scale
         }
+        // With the lossy policy, the error metric tells if the scale is visible
         let test_context =
             test_context.get_or_insert_with(|| LossyTestContext::new(context, track_list));
         if !are_samples_constant(
@@ -837,7 +964,8 @@ fn can_remove_scale(context: &mut PreProcessContext, track_list: &TrackArray) ->
     true
 }
 
-/// `pre_process_can_use_uniform_scale`
+/// `pre_process_can_use_uniform_scale`: returns true if no track needs a non-uniform scale: we can
+/// use a uniform scale for each track.
 fn can_use_uniform_scale(context: &mut PreProcessContext, track_list: &TrackArray) -> bool {
     let is_lossy = context.is_lossy();
     let mut test_context = None;
@@ -853,6 +981,7 @@ fn can_use_uniform_scale(context: &mut PreProcessContext, track_list: &TrackArra
         if !is_lossy {
             return false; // This track needs its non-uniform scale
         }
+        // With the lossy policy, the error metric tells if the non-uniform scale is visible
         let test_context =
             test_context.get_or_insert_with(|| LossyTestContext::new(context, track_list));
         let lossy_fn = |raw: &Vqvf| Vqvf {
@@ -872,7 +1001,8 @@ fn can_use_uniform_scale(context: &mut PreProcessContext, track_list: &TrackArra
     true
 }
 
-/// `pre_process_get_scale_rank`
+/// `pre_process_get_scale_rank`: returns how much scale information a transform type holds: none
+/// (vqf), uniform (vqsf), or 3D (vqvf).
 const fn scale_rank(track_type: TrackType) -> u32 {
     match track_type {
         TrackType::Vqf => 0,
@@ -891,6 +1021,8 @@ fn pre_process_convert_transform_type(
     if source_type == target_type {
         return; // Nothing to do
     }
+    // A promotion (for example vqf -> vqsf) always succeeds
+    // A demotion (for example vqvf -> vqsf) happens only when no track needs the scale it removes
     if scale_rank(target_type) < scale_rank(source_type) {
         let can_convert = if target_type == TrackType::Vqf {
             can_remove_scale(context, track_list)
@@ -902,7 +1034,9 @@ fn pre_process_convert_transform_type(
         }
     }
 
-    // pre_process_build_transform_tracks
+    // pre_process_build_transform_tracks: each sample is first a VQV transform, see
+    // `Track::transform_sample`
+    // A VQ track has no scale, its new scale is the identity of the additive format
     let identity_scale = Vector4f::splat(context.base_default_scale());
     let num_samples = track_list.num_samples_per_track();
     let sample_rate = track_list.sample_rate();
@@ -952,7 +1086,16 @@ fn pre_process_convert_transform_type(
     *track_list = new_track_list;
 }
 
-/// `pre_process_track_list`: modifies raw tracks to make them easier to compress, see `PreProcessActions`.
+/// `pre_process_track_list`: pre-processes a track array by performing various operations to
+/// improve compression, see [`PreProcessActions`].
+///
+/// ACL avoids modifying the raw data during compression to ensure that the caller can still measure
+/// the same error that the internal algorithm sees. However, this can lead to sub-optimal
+/// compression in certain cases. Rotation format conversion and constant/default sub-track
+/// collapsing can yield values that the optimizing algorithm can never fully reach, leading it to
+/// try too hard for little to no gain. To avoid this issue, the raw data can be pre-processed. This
+/// allows the caller to control everything. Raw data can be pre-processed once following import
+/// (e.g. from FBX).
 ///
 /// # Errors
 /// When the settings or the base are not valid for the track list.
@@ -960,6 +1103,7 @@ pub fn pre_process_track_list(
     settings: &PreProcessSettings,
     track_list: &mut TrackArray,
 ) -> Result<(), CompressError> {
+    // An empty track array has no type, we use vqvf
     let source_type = if track_list.is_empty() {
         TrackType::Vqvf
     } else {

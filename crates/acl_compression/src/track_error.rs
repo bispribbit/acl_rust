@@ -17,12 +17,14 @@ use acl_core::types::{INVALID_TRACK_INDEX, SampleRoundingPolicy, TrackType};
 use acl_decompression::{DecompressionContext, DecompressionSettings};
 use alloc::{vec, vec::Vec};
 
-/// `track_error`: the largest error of a track list, and where it happens.
+/// `track_error`: the track index that has the worst error, its error, and the sample time at which
+/// it happens.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrackError {
     /// The index of the track with the largest error.
     pub index: u32,
-    /// The largest error, in the units of the tracks (playback units for transforms).
+    /// The largest error, in the units of the tracks.
+    /// With transform tracks, it is in playback units, see [`TrackArray::playback_scale`].
     pub error: f32,
     /// The time of the largest error.
     pub sample_time: f32,
@@ -42,7 +44,8 @@ impl Default for TrackError {
 }
 
 impl TrackError {
-    /// `invalid_track_error`
+    /// `invalid_track_error`: the error of tracks that we cannot measure, for example with a base
+    /// that is not valid.
     const fn invalid() -> Self {
         Self {
             index: INVALID_TRACK_INDEX,
@@ -68,7 +71,7 @@ fn max_component(v: [f32; 4]) -> f32 {
     max(max(v[0], v[1]), max(v[2], v[3]))
 }
 
-/// `get_scalar_track_error`
+/// `get_scalar_track_error`: the largest error of the components that the track type uses.
 fn scalar_track_error(track_type: TrackType, raw: Vector4f, lossy: Vector4f) -> f32 {
     let [rx, ry, rz, rw] = raw.to_array();
     let [lx, ly, lz, lw] = lossy.to_array();
@@ -104,12 +107,14 @@ fn calculate_scalar_error<S: DecompressionSettings>(
     let track_type = raw_tracks.track_type();
     let mut writer0 = DebugTrackWriter::new(num_tracks);
     let mut writer1 = DebugTrackWriter::new(num_tracks);
+    // Can never have a negative error, use -1 so the first sample is used
     let mut result = TrackError {
         error: -1.0,
         ..TrackError::default()
     };
     for sample_index in 0..num_samples {
         let sample_time = (sample_index as f32 / sample_rate).min(duration);
+        // We use the nearest sample to accurately measure the loss that happened, if any
         raw_tracks.sample_tracks(sample_time, SampleRoundingPolicy::Nearest, &mut writer0);
         context.seek(sample_time, SampleRoundingPolicy::Nearest);
         context.decompress_tracks(&mut writer1);
@@ -149,6 +154,8 @@ fn calculate_transform_error<S: DecompressionSettings>(
     });
 
     // The compressed tracks give the scale of a VQ track: 0.0 with additive1, 1.0 otherwise
+    // These tell which poses come from VQ tracks: a VQ track has no scale, its sampling does not
+    // write it
     let are_tracks0_vq = raw_tracks.track_type() == TrackType::Vqf;
     let are_tracks1_vq = compressed.track_type() == TrackType::Vqf;
     let are_base_tracks_vq =
@@ -163,6 +170,8 @@ fn calculate_transform_error<S: DecompressionSettings>(
     writer1.initialize_with_defaults(raw_tracks);
     let mut writer_base = DebugTrackWriter::new(num_tracks);
     let mut lossy_pose = vec![Vqvf::identity(); n];
+    // The additive applies to the `Vqvf` source transforms, the converted poses hold the runtime
+    // type
     let mut raw_converted = vec![Xform::default(); n];
     let mut lossy_converted = vec![Xform::default(); n];
     let mut raw_object = vec![Xform::default(); n];
@@ -177,6 +186,7 @@ fn calculate_transform_error<S: DecompressionSettings>(
                 .map_or(INVALID_TRACK_INDEX, |desc| desc.parent_index)
         })
         .collect();
+    // In mesh space, a transform has no parent for the error
     let parents: Vec<u32> = hierarchy_parents
         .iter()
         .map(|&parent| space.error_parent_index(parent))
@@ -189,14 +199,19 @@ fn calculate_transform_error<S: DecompressionSettings>(
             *slot = track_index as u32;
         }
     }
+    // In mesh and mesh rotation space, we put the base in that space with the transform hierarchy
+    // of the clip
     let is_base_in_mesh_space = base_tracks.is_some() && space != TransformSpace::Local;
 
+    // Can never have a negative error, use -1 so the first sample is used
     let mut result = TrackError {
         error: -1.0,
         ..TrackError::default()
     };
     for sample_index in 0..num_samples {
         let sample_time = (sample_index as f32 / sample_rate).min(clip_duration);
+        // Sample our tracks
+        // We use the nearest sample to accurately measure the loss that happened, if any
         raw_tracks.sample_tracks(sample_time, SampleRoundingPolicy::Nearest, &mut writer0);
         context.seek(sample_time, SampleRoundingPolicy::Nearest);
         context.decompress_tracks(&mut writer1);
@@ -252,6 +267,7 @@ fn calculate_transform_error<S: DecompressionSettings>(
             );
         }
 
+        // Convert the transforms into the runtime type, then put them in object space
         error_metric.convert_transforms(has_scale, &dirty, &writer0.transforms, &mut raw_converted);
         error_metric.convert_transforms(has_scale, &dirty, &lossy_pose, &mut lossy_converted);
         error_metric.local_to_object_space(
@@ -296,12 +312,22 @@ fn calculate_transform_error<S: DecompressionSettings>(
 
 /// `calculate_compression_error(raw_tracks, context, settings, transform_base)`.
 ///
+/// Calculates the worst compression error between a raw track array and its compressed tracks.
+/// Supports scalar tracks, and transform tracks (`vqvf`, `vqf`, or `vqsf`) with a base, see
+/// [`TransformBase`].
+///
 /// The error of compressed tracks as compression measures it, with the error metric of the
 /// settings, the base and the transform space of the tracks.
 /// Scalar tracks do not use an error metric or a base.
 ///
+/// The base, if any, can have a different transform type than the raw tracks.
+/// It uses the transform space of the raw tracks, see [`TrackArray::transform_space`].
+/// In mesh space, it measures the error of each transform without its parent transform, as
+/// compression does.
+/// Returns an invalid error (-1.0) when [`TransformBase::is_valid`] rejects the base.
+///
 /// # Errors
-/// When the settings or the base are not valid for the tracks.
+/// When the error metric of the settings does not support the tracks or their base.
 pub fn calculate_compression_error<S: DecompressionSettings>(
     raw_tracks: &TrackArray,
     context: &mut DecompressionContext<'_, S>,

@@ -80,7 +80,8 @@ fn make_samples(kind: Kind, track_index: usize, values: &[f32]) -> TrackSamples 
     }
 }
 
-/// The samples with the expected values, and the interpolators that pre-processing must keep.
+/// The samples with the expected values, and the interpolators that pre-processing must keep. A
+/// linear sample has no interpolator. We compare each member of an extended sample.
 fn assert_samples(kind: Kind, track: &Track, track_index: usize, expected: &[f32; NUM_SAMPLES]) {
     let interpolators = SAMPLE_INTERPOLATORS[track_index];
     for sample_index in 0..NUM_SAMPLES {

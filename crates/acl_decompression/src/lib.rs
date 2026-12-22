@@ -120,7 +120,8 @@ impl fmt::Display for InitializeError {
 
 impl core::error::Error for InitializeError {}
 
-/// Whether the settings support any scalar track type: false makes the scalar code disappear.
+/// Whether the decompression context should support scalar tracks: false when the settings support
+/// no scalar track type, which makes the scalar code disappear.
 #[inline(always)]
 fn supports_scalar_tracks<S: DecompressionSettings>() -> bool {
     S::is_track_type_supported(TrackType::Float1f)
@@ -130,7 +131,8 @@ fn supports_scalar_tracks<S: DecompressionSettings>() -> bool {
         || S::is_track_type_supported(TrackType::Vector4f)
 }
 
-/// Whether the settings support any transform track type: false makes the transform code disappear.
+/// Whether the decompression context should support transform tracks: false when the settings
+/// support no transform track type, which makes the transform code disappear.
 #[inline(always)]
 fn supports_transform_tracks<S: DecompressionSettings>() -> bool {
     S::is_track_type_supported(TrackType::Vqvf)
@@ -140,6 +142,17 @@ fn supports_transform_tracks<S: DecompressionSettings>() -> bool {
 
 /// `acl::decompression_context`: decompresses transform tracks (`vqvf`, `vqf`, `vqsf`) or scalar
 /// tracks (`float1f` to `float4f`, `vector4f`), as the settings allow.
+///
+/// This is the decompression context for the uniformly sampled algorithm. The context allows
+/// various decompression actions to be performed on a compressed track list. It is safe to place
+/// instances of this context on the stack or as fields.
+///
+/// This compression algorithm is the simplest by far and as such it offers the fastest compression
+/// and decompression. Every sample is retained (unless keyframes are stripped or moved to a
+/// database) and every track has the same number of samples playing back at the same sample rate.
+/// This means that when we sample at a particular time within the track list, we can trivially
+/// calculate the offsets required to read the desired data. All the data is sorted in order to
+/// ensure all reads are as contiguous as possible for optimal cache locality during decompression.
 ///
 /// As in C++, the transform context comes first and its `tracks` pointer tells whether the
 /// context is initialized: seeking and decompressing touch as few cache lines as possible.
@@ -167,6 +180,7 @@ impl<S: DecompressionSettings> fmt::Debug for DecompressionContext<'_, S> {
 }
 
 impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
+    /// Constructs a context that is not bound to compressed tracks yet.
     pub fn new() -> Self {
         Self {
             context: PersistentContext::default(),
@@ -265,10 +279,12 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
         Ok(())
     }
 
+    /// Whether the context is bound to compressed tracks.
     pub const fn is_initialized(&self) -> bool {
         self.tracks.is_some()
     }
 
+    /// The compressed tracks bound to the context.
     pub const fn compressed_tracks(&self) -> Option<CompressedTracks<'a>> {
         self.tracks
     }
@@ -301,7 +317,8 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
         self.relocated_impl(tracks, Some(database))
     }
 
-    /// `relocated_v0` (the scalar `relocated_v0` ignores the database).
+    /// `relocated_v0`. Only transform tracks have a database: database decompression is not
+    /// supported for scalar tracks.
     fn relocated_impl(
         &mut self,
         tracks: CompressedTracks<'a>,
@@ -320,6 +337,7 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
             if bound_tracks.hash() != tracks.hash() {
                 return false; // Hash is different, this instance did not relocate, it is different
             }
+            // The instances are identical and might have relocated, update our metadata
             self.scalar_context.tracks = tracks.as_ptr();
             // Reset the sample time to force seek() to be called again
             self.scalar_context.sample_time = -1.0;
@@ -383,6 +401,7 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
     }
 
     /// The looping policy used when seeking.
+    /// If wrapping is not disabled, this is the policy from the compressed data by default.
     pub fn looping_policy(&self) -> SampleLoopingPolicy {
         if self.uses_scalar_path() {
             self.scalar_context.looping_policy
@@ -392,6 +411,10 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
     }
 
     /// Overrides the looping policy of the compressed clip, if the settings support wrapping.
+    ///
+    /// Should only be used when the host runtime requires overriding the default behavior.
+    /// By default, [`SampleLoopingPolicy::AsCompressed`] is used which uses
+    /// [`SampleLoopingPolicy::Clamp`] if loops were not optimized.
     pub fn set_looping_policy(&mut self, policy: SampleLoopingPolicy) {
         if let Some(tracks) = &self.tracks {
             if self.uses_scalar_path() {
@@ -402,7 +425,11 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
         }
     }
 
-    /// Seeks to a sample time in seconds.
+    /// Seeks within the compressed tracks to a particular point in time, in seconds, with the
+    /// desired rounding policy.
+    ///
+    /// `sample_time` must be within `[0, clip duration]` inclusive otherwise it will be clamped
+    /// (when [`DecompressionSettings::clamp_sample_time`] is true, the default).
     #[inline]
     pub fn seek(&mut self, sample_time: f32, rounding_policy: SampleRoundingPolicy) {
         if !self.is_bound() {
@@ -415,7 +442,9 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
         }
     }
 
-    /// `decompress_tracks`: writes every track at the sample time.
+    /// `decompress_tracks`: writes every track at the current sample time.
+    ///
+    /// The [`TrackWriter`] allows complete control over how the tracks are written out.
     #[inline]
     pub fn decompress_tracks<W: TrackWriter>(&self, writer: &mut W) {
         if !self.is_bound() {
@@ -428,7 +457,9 @@ impl<'a, S: DecompressionSettings> DecompressionContext<'a, S> {
         }
     }
 
-    /// `decompress_track`: writes a single track at the sample time.
+    /// `decompress_track`: writes a single track at the current sample time.
+    ///
+    /// The [`TrackWriter`] allows complete control over how the track is written out.
     #[inline]
     pub fn decompress_track<W: TrackWriter>(&self, track_index: u32, writer: &mut W) {
         if !self.is_bound() {
@@ -472,7 +503,99 @@ const fn sub_track_type_lists(
     ]
 }
 
-/// `decompress_tracks_v0`
+// Notes of the ACL author on prefetching, adapted from the C++ code. Here, only x86 prefetches (see
+// `context::prefetch`).
+//
+// Memory latency is around 100ns for a cache miss to DRAM. At 1.6 Ghz, that comes down to 160
+// cycles.
+// If we assume that the frontend can at least triple dispatch which is common on weaker mobile
+// processors, then that means we can dispatch around 320-480 instructions in that time. On modern
+// processors, frontends can typically dispatch up to 4-5 instructions easily per cycle, bringing us
+// to 640-800 instructions. A processor twice as fast at 3.2 Ghz would then execute twice as many in
+// that time window.
+// Conservatively, if we want to remain memory bound as much as possible, we should aim to execute
+// 450 instructions in between memory loads on weak hardware and 900 or so on newer hardware. Memory
+// latency might also be lower than this, meaning we have fewer cycles to get the job done.
+//
+// There are two limits we might hit while prefetching: the ROB (reorder buffer) window and the
+// scheduler window sizes. The scheduler is easiest to deal with: we just need to find enough
+// independent work from L1 to perform while we prefetch (aka work with what we have). The ROB
+// window is thus the bigger issue.
+//    - A Cortex-A57 (ARM64) has a ROB of 40 (up to x8) entries.
+//    - A Cortex-A72 (ARM64) has a ROB of 128 entries.
+//    - A Jaguar (x64) has a ROB of 64 entries.
+//    - A Zen2 (x64) has a ROB of 224 entries.
+//    - A Zen5 (x64) has a ROB of 448 entries.
+// As such, we can easily see that we will hit this limit long before the memory fetch or prefetch
+// is completed.
+//
+// Another limitation we can run into when prefetching is the amount of line fill buffers. We have
+// buffers that service L1 misses that get used when we load/prefetch and we miss in L1. We have
+// separate buffers in L2 if we miss there. Typically, we have 5-10 line fill buffers when we miss
+// in L1 and maybe 8-16 if we miss in L2. The line fill buffers are also shared between hyperthreads
+// and similarly when the L2 is shared, the buffers there are shared as well. As such, ideally, we
+// want to prefetch into L2 only about 6 cache lines to leave room for the neighbor thread and only
+// 3-4 cache lines into L1.
+//
+// It is thus critical to place the prefetch instructions at their optimal place within the ROB
+// window. If we do too little work between two batches of prefetches, the second one begins while
+// the first is still in flight. This would double up the number of line fill buffers we need which
+// would be precarious. In an ideal world, we'd like the next batch to land about ROB size away from
+// the previous one.
+//
+// It is also worth considering the common case where the same animation may be decompressed
+// multiple times within a short period of time. This isn't typically so short that it would be in
+// L1 but it could very well be within L2 or L3. When this occurs, our prefetch instructions will
+// complete very quickly or right away. Without stalling for memory, we'll run at full speed.
+// Although there will be the redundant cost of the prefetch, it could very well become hidden
+// behind the latency of the L2.
+// This also hints at another property we can leverage: while most of the clip data is likely to be
+// re-used in a second decompression request, some is less likely to be needed. Something like clip
+// range data will be needed regardless of which keyframes we sample but the keyframe animated data
+// is likely to be unique each time. And so we could use non-temporal prefetching for the animated
+// data.
+// However, it is not trivial to use non-temporal behavior and it might not work with prefetch with
+// write-back memory (processor dependent).
+//
+// We will assume that the output pose lives in the CPU L1 and thus writes are very cheap/free.
+//
+// When we prefetch, we have to be careful to spread out the things that can TLB miss. It is common
+// to have a single unit for the code and another for the data to resolve virtual memory addresses.
+// As such, latency can be high.
+//
+// Unpacking default sub-tracks is very cheap and requires no prefetching. The bit sets we iterate
+// are compact and will be in L1 by the time we need them. Most animation clips will only need 1-3
+// cache lines for the bit sets. This means that we can iterate over these almost for free while we
+// prefetch something useful. However, default sub-tracks can commonly be stripped entirely when the
+// bind pose is stripped and so we might not be able to leverage them to prefetch ahead.
+// Unpacking constant sub-tracks requires some prefetching, but less than is required for unpacking
+// animated sub-tracks which need multiple different parallel streams.
+//
+// Ideally, we want to be memory bound as much as possible as decompression is a glorified
+// specialized memcpy operation. Memory is slow and so we want to keep bandwidth saturated as much
+// as possible, hence the heavy emphasis on prefetching.
+//
+// Current decompression flow:
+//    - Initialize
+//    - Prefetch constant rotations/translations and segment metadata (6, potential TLB miss)
+//    - Unpack default rotations
+//    - Unpack constant rotations
+//    - Prefetch segment range and animated data (6)
+//    - Unpack default translations
+//    - Unpack constant translations
+//    - With scale
+//        - Unpack default scales
+//        - Unpack constant scales
+//    - Without scale (and not a VQ clip)
+//        - Set default scales
+//    - Prefetch segment metadata, animated data and clip range data (6)
+//    - Unpack animated rotations
+//    - Unpack animated translations
+//    - With scale
+//        - Unpack animated scales
+
+/// `decompress_tracks_v0`: writes every track, one kind of sub-track at a time (see the flow
+/// above).
 #[inline(always)]
 fn decompress_tracks_v0<S: DecompressionSettings, W: TrackWriter>(
     context: &PersistentContext,
@@ -489,13 +612,20 @@ fn decompress_tracks_v0<S: DecompressionSettings, W: TrackWriter>(
 
     let default_scale = Vector4f::splat(context.default_scale());
     let has_scale = context.has_scale;
+    // A VQ track has no scale, we do not write it
     let is_vq = context.track_type() == TrackType::Vqf as u8;
+    // A VQS track has a uniform scale, we write it with `write_uniform_scale` when the writer has
+    // it
     let is_uniform_scale =
         S::is_track_type_supported(TrackType::Vqsf) && context.has_uniform_scale();
 
     let num_sub_track_entries = num_tracks.div_ceil(NUM_SUB_TRACKS_PER_PACKED_ENTRY);
     let last_entry_index = num_sub_track_entries - 1;
 
+    // Build a mask to strip the extra sub-tracks we don't need that live in the padding
+    // They are set to 0 which means they would be 'default' sub-tracks but they don't really exist
+    // If we have no padding, we retain every sub-track
+    // Sub-tracks that are kept have their bits set to 1 to mask them with logical AND later
     let num_padded_sub_tracks =
         (num_sub_track_entries * NUM_SUB_TRACKS_PER_PACKED_ENTRY) - num_tracks;
     let padding_mask = if num_padded_sub_tracks != 0 {
@@ -512,7 +642,12 @@ fn decompress_tracks_v0<S: DecompressionSettings, W: TrackWriter>(
 
     let mut constant_track_cache = ConstantTrackCache::new::<S>(context);
 
-    // Prefetch the constant data
+    // By now, our bit sets (1-2 cache lines) and constant rotations (2 cache lines) have landed in
+    // the L2
+    // We prefetched them ahead in the seek(..) function call and due to cache misses when seeking,
+    // their latency should be fully hidden.
+    // Prefetch our 3rd constant rotation cache line to prime the hardware prefetcher and do the
+    // same for constant translations
     prefetch(
         constant_track_cache
             .constant_data_rotations
@@ -532,16 +667,37 @@ fn decompress_tracks_v0<S: DecompressionSettings, W: TrackWriter>(
 
     let mut animated_track_cache = AnimatedTrackCache::new::<S>(context);
 
-    // Prefetch our sub-track types and the per track metadata
+    // Start prefetching the per track metadata of both segments
+    // They might live in a different memory page than the clip's header and constant data and we
+    // need to prime VMEM translation and the TLB
     prefetch(context.format_per_track_data[0]);
     prefetch(context.format_per_track_data[1]);
 
+    // TODO: The first time we iterate over the sub-track types, unpack it into our output pose as a
+    // temporary buffer
+    // We can build a linked list
+    // Store on the stack the first animated rot/trans/scale
+    // For its rot/trans/scale, write instead the index of the next animated rot/trans/scale
+    // We can even unpack it first on its own
+    // Writer can expose this with something like write_rotation_index/read_rotation_index
+    // The writer can then allocate a separate buffer for this or re-use the pose buffer
+    // When the time comes to write our animated samples, we can unpack 4, grab the next 4 entries
+    // from the linked list and write our samples. We can do this until all samples are written
+    // which should be faster than iterating a bit set since it'll allow us to quickly skip entries
+    // we don't care about. The same scheme can be used for constant/default tracks.
+    // When we unpack our bitset, we can also count the number of entries for each type to help
+    // iterate
+    //
+    // Unpack our default rotation sub-tracks
+    // Default rotation sub-tracks are uncommon, this shouldn't take much more than 50 cycles
     steps::unpack_default_rotations(
         rotation_sub_track_types,
         last_entry_index,
         padding_mask,
         writer,
     );
+    // Unpack our constant rotation sub-tracks
+    // Constant rotation sub-tracks are very common, this should take at least 200 cycles
     steps::unpack_constant_rotations::<S, W>(
         rotation_sub_track_types,
         last_entry_index,
@@ -552,7 +708,13 @@ fn decompress_tracks_v0<S: DecompressionSettings, W: TrackWriter>(
 
     {
         // By now, our bit sets have landed in the L1 and we've processed them
-        // Prefetch the animated data
+        // Our constant translations (3 cache lines) have landed in L2 after our prefetching has
+        // completed
+        // We typically will do enough work above to hide the latency
+        // We do not prefetch our constant scales because scale is fairly rare
+        // Instead, we prefetch our segment range and animated data
+        // The second key frame of animated data might not live in the same memory page even if we
+        // use a single segment so this allows us to prime the TLB as well
         let [rotations0, rotations1] = &animated_track_cache.segment_sampling_context_rotations;
         prefetch(rotations0.segment_range_data);
         prefetch(rotations0.segment_range_data.wrapping_add(64));
@@ -562,12 +724,16 @@ fn decompress_tracks_v0<S: DecompressionSettings, W: TrackWriter>(
         prefetch(rotations1.frame_animated_data());
     }
 
+    // Unpack our default translation sub-tracks
+    // Default translation sub-tracks are rare, this shouldn't take much more than 50 cycles
     steps::unpack_default_translations(
         translation_sub_track_types,
         last_entry_index,
         padding_mask,
         writer,
     );
+    // Unpack our constant translation sub-tracks
+    // Constant translation sub-tracks are very common, this should take at least 200 cycles
     steps::unpack_constant_translations(
         translation_sub_track_types,
         last_entry_index,
@@ -576,6 +742,8 @@ fn decompress_tracks_v0<S: DecompressionSettings, W: TrackWriter>(
     );
 
     if has_scale {
+        // Unpack our default scale sub-tracks
+        // Scale sub-tracks are almost always default, this should take at least 200 cycles
         steps::unpack_default_scales(
             scale_sub_track_types,
             last_entry_index,
@@ -584,6 +752,8 @@ fn decompress_tracks_v0<S: DecompressionSettings, W: TrackWriter>(
             is_uniform_scale,
             writer,
         );
+        // Unpack our constant scale sub-tracks
+        // Constant scale sub-tracks are very rare, this shouldn't take much more than 50 cycles
         steps::unpack_constant_scales(
             scale_sub_track_types,
             last_entry_index,
@@ -592,11 +762,17 @@ fn decompress_tracks_v0<S: DecompressionSettings, W: TrackWriter>(
             writer,
         );
     } else if !is_vq {
+        // A VQ track has no scale, we do not write it
         steps::set_default_scales(num_tracks, default_scale, is_uniform_scale, writer);
     }
 
     {
-        // Prefetch the per track metadata, the animated data, and the clip range data
+        // By now the first few cache lines of our segment data has landed in the L2
+        // Prefetch ahead some more (the per track metadata and the animated data) to prime the
+        // hardware prefetcher
+        // We also start prefetching the clip range data since we'll need it soon and we need to
+        // prime the TLB and the hardware prefetcher
+        // TODO: Can we prefetch the translation data ahead instead to prime the TLB?
         let [rotations0, rotations1] = &animated_track_cache.segment_sampling_context_rotations;
         prefetch(rotations0.format_per_track_data.wrapping_add(64));
         prefetch(rotations1.format_per_track_data.wrapping_add(64));
@@ -610,6 +786,25 @@ fn decompress_tracks_v0<S: DecompressionSettings, W: TrackWriter>(
         );
     }
 
+    // Unpack our variable sub-tracks
+    // Sub-track data is sorted by type: rotations ... translations ... scales ...
+    // We process everything linearly in order, this should help the hardware prefetcher work with
+    // us
+    // We use quite a few memory streams:
+    //    - segment per track metadata: 1 per segment
+    //    - segment range data: 1 per segment
+    //    - animated frame data: 2 (might be in different segments or in database)
+    //    - clip range data: 1
+    // We thus need between 5 and 7 memory streams which is a lot.
+    // This is why the unpacking code uses manual software prefetching to ensure prefetching
+    // happens.
+    // Removing the manual prefetching slows down the execution on Zen2 and a Pixel 3 (measured with
+    // the C++ library).
+    // Quite a few of these memory streams might live in separate memory pages if the clip is large
+    // and might thus require TLB misses
+    //
+    // Unpack rotations first
+    // Animated rotation sub-tracks are very common, this should take at least 400 cycles
     steps::unpack_animated_rotations::<S, W>(
         rotation_sub_track_types,
         last_entry_index,
@@ -617,6 +812,8 @@ fn decompress_tracks_v0<S: DecompressionSettings, W: TrackWriter>(
         &mut animated_track_cache,
         writer,
     );
+    // Unpack translations second
+    // Animated translation sub-tracks are common, this should take at least 200 cycles
     steps::unpack_animated_vectors::<TranslationAdapter<S>, W>(
         translation_sub_track_types,
         last_entry_index,
@@ -626,6 +823,8 @@ fn decompress_tracks_v0<S: DecompressionSettings, W: TrackWriter>(
         writer,
     );
 
+    // Unpack scales last
+    // Animated scale sub-tracks are very rare, this shouldn't take much more than 100 cycles
     if has_scale {
         steps::unpack_animated_vectors::<ScaleAdapter<S>, W>(
             scale_sub_track_types,
@@ -638,7 +837,8 @@ fn decompress_tracks_v0<S: DecompressionSettings, W: TrackWriter>(
     }
 }
 
-/// `decompress_track_v0`
+/// `decompress_track_v0`: writes a single track. It counts the constant and animated sub-tracks
+/// that come before the track to find its samples, and skips over them without unpacking them.
 #[inline(always)]
 fn decompress_track_v0<S: DecompressionSettings, W: TrackWriter>(
     context: &PersistentContext,
@@ -658,6 +858,7 @@ fn decompress_track_v0<S: DecompressionSettings, W: TrackWriter>(
         return; // Invalid track index
     }
 
+    // Grab our constant default values if we have one, otherwise init with some value
     let default_rotation = if W::DEFAULT_ROTATION_MODE == DefaultSubTrackMode::Constant {
         writer.constant_default_rotation()
     } else {
@@ -675,8 +876,11 @@ fn decompress_track_v0<S: DecompressionSettings, W: TrackWriter>(
     };
 
     let has_scale = context.has_scale;
+    // A VQ track has no scale, we do not write it
     let write_default_scale = W::DEFAULT_SCALE_MODE != DefaultSubTrackMode::Skipped
         && context.track_type() != TrackType::Vqf as u8;
+    // A VQS track has a uniform scale, we write it with `write_uniform_scale` when the writer has
+    // it
     let is_uniform_scale =
         S::is_track_type_supported(TrackType::Vqsf) && context.has_uniform_scale();
 
@@ -686,10 +890,13 @@ fn decompress_track_v0<S: DecompressionSettings, W: TrackWriter>(
         translation_sub_track_types,
         mut scale_sub_track_types,
     ] = sub_track_type_lists(context, num_sub_track_entries);
+    // If we have no scale, we'll load the rotation sub-track types and mask it out to avoid
+    // branching, forcing it to be the default value
     if !has_scale {
         scale_sub_track_types = rotation_sub_track_types;
     }
 
+    // Build a mask to strip out the scale sub-track types if we have no scale present
     let scale_sub_track_mask = if has_scale { 0xFFFF_FFFF_u32 } else { 0 };
 
     let sub_track_entry_index = track_index / 16;
@@ -718,10 +925,11 @@ fn decompress_track_v0<S: DecompressionSettings, W: TrackWriter>(
     let translation_sub_track_type = (translation_types >> packed_shift) & 0x3;
     let scale_sub_track_type = scale_sub_track_mask & (scale_types >> packed_shift) & 0x3;
 
-    // If every track is a default track, we have nothing to unpack
+    // Combine all three so we can quickly test if all are default and if any are constant/animated
     let combined_sub_track_type =
         rotation_sub_track_type | translation_sub_track_type | scale_sub_track_type;
     if combined_sub_track_type == 0 {
+        // Everything is default, we have nothing to unpack
         write_default_track::<W>(
             writer,
             track_index,
@@ -745,6 +953,7 @@ fn decompress_track_v0<S: DecompressionSettings, W: TrackWriter>(
         ((last_entry_index + 1) * NUM_SUB_TRACKS_PER_PACKED_ENTRY) - track_index;
 
     // Mask out everything after our track (and our track)
+    // Sub-tracks that are kept have their bits set to 0 to mask them with logical ANDNOT later
     let padding_mask = if num_padded_sub_tracks != 0 {
         0xFFFF_FFFF_u32.wrapping_shr((NUM_SUB_TRACKS_PER_PACKED_ENTRY - num_padded_sub_tracks) * 2)
     } else {
@@ -752,6 +961,8 @@ fn decompress_track_v0<S: DecompressionSettings, W: TrackWriter>(
     };
 
     for entry_index in 0..=last_entry_index {
+        // Our last entry might contain more information than we need so we strip the padding we
+        // don't need
         let entry_padding_mask = if entry_index == last_entry_index {
             padding_mask
         } else {
@@ -774,6 +985,7 @@ fn decompress_track_v0<S: DecompressionSettings, W: TrackWriter>(
                     .read_unaligned(),
             )
         };
+        // `and_not` can load our sub-track types directly from memory on x64 with BMI
         let rotation_sub_track_type_ = and_not(entry_padding_mask, rotation_entry);
         let translation_sub_track_type_ = and_not(entry_padding_mask, translation_entry);
         let scale_sub_track_type_ = scale_sub_track_mask & and_not(entry_padding_mask, scale_entry);
@@ -790,9 +1002,14 @@ fn decompress_track_v0<S: DecompressionSettings, W: TrackWriter>(
     let mut translation_group_sample_index = 0;
     let mut scale_group_sample_index = 0;
 
+    // Skip the constant track data
+    // TODO: Can we init just what we need?
     let constant_track_cache = if combined_sub_track_type & 1 != 0 {
         let mut cache = ConstantTrackCache::new::<S>(context);
 
+        // Calculate how many constant groups of each sub-track type we need to skip
+        // Constant groups are easy to skip since they are contiguous in memory, we can just skip N
+        // trivially
         if rotation_sub_track_type & 1 != 0 {
             rotation_group_sample_index = num_constant_rotations % 4;
             let num_groups_to_skip = num_constant_rotations / 4;
@@ -822,6 +1039,8 @@ fn decompress_track_v0<S: DecompressionSettings, W: TrackWriter>(
         None
     };
 
+    // Skip the animated track data
+    // TODO: Can we init just what we need?
     let animated_track_cache = if combined_sub_track_type & 2 != 0 {
         let mut cache = AnimatedTrackCache::new::<S>(context);
 

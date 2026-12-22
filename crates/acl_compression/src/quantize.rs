@@ -53,11 +53,12 @@ use core::ops::{Add as _, Mul as _};
 
 // variable_bit_rates.h
 
-/// `k_bit_rate_num_bits`
+/// `k_bit_rate_num_bits`: the number of bits of each component at each bit rate, for ACL 2.1 and
+/// later. Bit rate 0 is reserved for tracks that are constant in a segment.
 const BIT_RATE_NUM_BITS: [u8; 25] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 32,
 ];
-/// `k_highest_bit_rate`
+/// `k_highest_bit_rate`: the raw bit rate, 3x `f32`.
 pub const HIGHEST_BIT_RATE: u8 = 24;
 
 /// `get_num_bits_at_bit_rate`
@@ -66,17 +67,21 @@ pub fn num_bits_at_bit_rate(bit_rate: u8) -> u32 {
     u32::from(BIT_RATE_NUM_BITS[bit_rate as usize])
 }
 
+/// `is_constant_bit_rate`: the track is constant, our constant sample is stored in the range
+/// information.
 #[inline(always)]
 pub const fn is_constant_bit_rate(bit_rate: u8) -> bool {
     bit_rate == 0
 }
 
+/// `is_raw_bit_rate`
 #[inline(always)]
 pub const fn is_raw_bit_rate(bit_rate: u8) -> bool {
     bit_rate == HIGHEST_BIT_RATE
 }
 
-/// `transform_bit_rates`
+/// `transform_bit_rates`: the bit rates of the sub-tracks of a transform track. `INVALID_BIT_RATE`
+/// marks a sub-track that is constant or default, or whose format is not variable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BitRates {
     pub rotation: u8,
@@ -102,28 +107,29 @@ fn load4(bytes: &[u8]) -> Vector4f {
     Vector4f::new(lane(0), lane(4), lane(8), lane(12))
 }
 
-/// `pack_vector4_128`
+/// `pack_vector4_128`: writes the four components of a vector with `f32` values (16 bytes).
 fn pack_vector4_128(vector: Vector4f, out: &mut [u8]) {
     for (lane, v) in vector.to_array().into_iter().enumerate() {
         out[lane * 4..lane * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
 }
 
-/// `pack_vector3_96`
+/// `pack_vector3_96`: writes the `x`, `y`, `z` components of a vector with `f32` values (12 bytes).
 fn pack_vector3_96(vector: Vector4f, out: &mut [u8]) {
     for (lane, v) in vector.to_array().into_iter().take(3).enumerate() {
         out[lane * 4..lane * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
 }
 
-/// `pack_scalar_unsigned`
+/// `pack_scalar_unsigned`: quantizes a value in the range `0.0..=1.0` to an unsigned integer with
+/// the given number of bits, which must be less than 31.
 #[inline(always)]
 pub fn pack_scalar_unsigned(input: f32, num_bits: u32) -> u32 {
     let max_value = (1u32 << num_bits) - 1;
     round_symmetric(input * max_value as f32) as u32
 }
 
-/// `pack_vector3_u48_unsafe`
+/// `pack_vector3_u48_unsafe`: quantizes the `x`, `y`, `z` components to 16 bits each (6 bytes).
 fn pack_vector3_u48(vector: Vector4f, out: &mut [u8]) {
     let [x, y, z, _] = vector.to_array();
     for (lane, v) in [x, y, z].into_iter().enumerate() {
@@ -132,7 +138,8 @@ fn pack_vector3_u48(vector: Vector4f, out: &mut [u8]) {
     }
 }
 
-/// `pack_vector3_uXX_unsafe`: big-endian, the components follow each other.
+/// `pack_vector3_uXX_unsafe`: big-endian, the components follow each other. `out` must hold at
+/// least 8 bytes, and every byte of the packed components.
 fn pack_vector3_uxx(vector: Vector4f, num_bits: u32, out: &mut [u8]) {
     let [x, y, z, _] = vector.to_array();
     let packed = (u128::from(pack_scalar_unsigned(x, num_bits)) << (128 - num_bits))
@@ -143,7 +150,9 @@ fn pack_vector3_uxx(vector: Vector4f, num_bits: u32, out: &mut [u8]) {
     out[..num_bytes].copy_from_slice(&packed.to_be_bytes()[..num_bytes]);
 }
 
-/// `decay_vector3_uXX` (and `decay_vector3_u48` with 16 bits)
+/// `decay_vector3_uXX` (and `decay_vector3_u48` with 16 bits): returns the components of a vector
+/// after a quantization to `num_bits` bits each, without a write to memory. The `x`, `y`, `z`
+/// components must be in the range `0.0..=1.0`.
 #[inline(always)]
 fn decay_vector3_uxx(input: Vector4f, num_bits: u32) -> Vector4f {
     let max_value = ((1u32 << num_bits) - 1) as f32;
@@ -156,7 +165,8 @@ fn decay_vector3_uxx(input: Vector4f, num_bits: u32) -> Vector4f {
 
 // sample_streams.h
 
-/// `load_rotation_sample`
+/// `load_rotation_sample`: unpacks a sample, still normalized when its stream is. The full formats
+/// and the raw bit rate load 16 bytes: with 3 components, the caller must ignore `w`.
 #[inline(always)]
 fn load_rotation_sample(bytes: &[u8], format: RotationFormat, bit_rate: u8) -> Vector4f {
     match format {
@@ -169,7 +179,7 @@ fn load_rotation_sample(bytes: &[u8], format: RotationFormat, bit_rate: u8) -> V
     }
 }
 
-/// `load_vector_sample`
+/// `load_vector_sample`: like `load_rotation_sample`, for a translation or a scale.
 #[inline(always)]
 fn load_vector_sample(bytes: &[u8], format: VectorFormat, bit_rate: u8) -> Vector4f {
     match format {
@@ -191,7 +201,8 @@ fn load_variable_sample(bytes: &[u8], bit_rate: u8) -> Vector4f {
     }
 }
 
-/// `rotation_to_quat_32`
+/// `rotation_to_quat_32`: returns a normalized rotation quaternion. With a drop largest format,
+/// `dropped_component` is the index of the dropped component, see `quat_drop_component`.
 #[inline(always)]
 fn rotation_to_quat_32(
     rotation: Vector4f,
@@ -199,11 +210,19 @@ fn rotation_to_quat_32(
     dropped_component: u32,
 ) -> Quatf {
     match format {
+        // Also used to sample the raw clip
         RotationFormat::QuatfFull => Quatf::from_vector(rotation),
         RotationFormat::QuatfDropWFull | RotationFormat::QuatfDropWVariable => {
+            // `quat_from_positive_w_stable` might not yield an accurate quaternion because the
+            // square-root instruction isn't very accurate on small inputs, we need to normalize
             quat_normalize_stable(quat_from_positive_w_stable(rotation))
         }
         RotationFormat::QuatfDropLargestFull => {
+            // A constant sample, or a sample of the `QuatfDropLargestFull` format, holds the index
+            // of its dropped component in bit 30 of [x] and [y]. Its transform stream holds W.
+            // Before the quantization, the animated samples of the `QuatfDropLargestVariable`
+            // format also have this format but hold no bits: the transform stream of the segment
+            // holds the index.
             let (packed_rotation, sample_dropped_component) =
                 decode_dropped_component_from_floats(rotation);
             let component = if sample_dropped_component != 3 {
@@ -216,6 +235,7 @@ fn rotation_to_quat_32(
                 component,
             )
         }
+        // The transform stream of the segment holds the index of the dropped component
         RotationFormat::QuatfDropLargestVariable => quat_restore_dropped_component(
             quat_normalize_stable(quat_from_positive_w_stable(rotation)),
             dropped_component,
@@ -223,7 +243,9 @@ fn rotation_to_quat_32(
     }
 }
 
-/// `convert_rotation`: from a full quaternion to the highest precision of `to`.
+/// `convert_rotation`: converts a full precision quaternion into the full precision format of the
+/// variant of `to`. With a drop largest format, `dropped_component` is the index of the dropped
+/// component, see `quat_drop_component`.
 pub fn convert_rotation(
     rotation: Vector4f,
     to: RotationFormat,
@@ -231,16 +253,20 @@ pub fn convert_rotation(
 ) -> Vector4f {
     match to.variant().highest_precision() {
         RotationFormat::QuatfDropWFull => {
+            // Drop W, we just ensure it is positive and write it back, the W component can be
+            // ignored afterwards
             quat_ensure_positive_w(Quatf::from_vector(rotation)).to_vector()
         }
         RotationFormat::QuatfDropLargestFull => {
+            // Move the dropped component into W, it is positive
             quat_drop_component(Quatf::from_vector(rotation), dropped_component)
         }
+        // Original format, nothing to do
         _ => rotation,
     }
 }
 
-/// `vector_mul_add(value, extent, min)` for a range.
+/// `vector_mul_add(value, extent, min)` for a range: undoes the normalization of a sample.
 #[inline(always)]
 fn denormalize(value: Vector4f, range: &TrackStreamRange) -> Vector4f {
     value.mul_add(range.extent, range.min)
@@ -252,7 +278,8 @@ enum VectorKind {
     Scale,
 }
 
-/// The parts of a translation or scale sub-track.
+/// The parts of a translation or scale sub-track. C++ has a copy of each function for the
+/// translations and for the scales.
 struct VectorTrack<'a> {
     stream: &'a TrackStream,
     is_constant: bool,
@@ -300,7 +327,8 @@ impl<'a> VectorTrack<'a> {
         self.segment_range.expect("normalized segments have ranges")
     }
 
-    /// `get_translation_sample(bone_streams, sample_index)`
+    /// `get_translation_sample(bone_streams, sample_index)`: gets a sample from the format/bit rate
+    /// stored.
     #[inline(always)]
     fn sample(&self, mut sample_index: u32) -> Vector4f {
         let format = self.stream.vector_format();
@@ -310,6 +338,8 @@ impl<'a> VectorTrack<'a> {
         }
         let mut packed =
             load_vector_sample(self.stream.raw_sample_bytes(sample_index), format, bit_rate);
+        // Raw samples are not normalized. Samples that are constant in the segment are only
+        // normalized over the clip.
         if !self.is_constant && self.clip_normalized && !is_raw_bit_rate(bit_rate) {
             if self.segment_normalized && !is_constant_bit_rate(bit_rate) {
                 packed = denormalize(packed, self.segment_range());
@@ -322,7 +352,9 @@ impl<'a> VectorTrack<'a> {
         packed
     }
 
-    /// `get_translation_sample(bone_streams, raw_bone_streams, sample_index, bit_rate)`
+    /// `get_translation_sample(bone_streams, raw_bone_streams, sample_index, bit_rate)`: gets a
+    /// sample at the specified bit rate. The sample index of the raw stream is relative to the
+    /// clip, the other one is relative to the segment.
     #[inline(always)]
     fn sample_at_bit_rate(
         &self,
@@ -331,6 +363,7 @@ impl<'a> VectorTrack<'a> {
         sample_index: u32,
         bit_rate: u8,
     ) -> Vector4f {
+        // Pack and unpack at our desired bit rate
         let mut packed = if is_constant_bit_rate(bit_rate) {
             decay_vector3_uxx(self.constant_value, 16)
         } else if is_raw_bit_rate(bit_rate) {
@@ -353,7 +386,8 @@ impl<'a> VectorTrack<'a> {
         packed
     }
 
-    /// `get_translation_sample(bone_streams, sample_index, desired_format)`
+    /// `get_translation_sample(bone_streams, sample_index, desired_format)`: gets a sample with the
+    /// full precision format.
     #[inline(always)]
     fn sample_full(&self, sample_index: u32) -> Vector4f {
         let format = self.stream.vector_format();
@@ -373,7 +407,8 @@ impl<'a> VectorTrack<'a> {
     }
 }
 
-/// `get_rotation_sample(bone_streams, sample_index)`
+/// `get_rotation_sample(bone_streams, sample_index)`: gets a rotation sample from the format/bit
+/// rate stored.
 #[inline(always)]
 fn rotation_sample(
     clip: &ClipContext,
@@ -388,6 +423,8 @@ fn rotation_sample(
         sample_index = 0;
     }
     let mut packed = load_rotation_sample(stream.raw_sample_bytes(sample_index), format, bit_rate);
+    // Raw samples are not normalized. Samples that are constant in the segment are only normalized
+    // over the clip.
     if !bone_stream.is_rotation_constant
         && clip.are_rotations_normalized
         && !is_raw_bit_rate(bit_rate)
@@ -405,7 +442,8 @@ fn rotation_sample(
     )
 }
 
-/// `get_rotation_sample(bone_streams, raw_bone_streams, sample_index, bit_rate)`
+/// `get_rotation_sample(bone_streams, raw_bone_streams, sample_index, bit_rate)`: gets a rotation
+/// sample at the specified bit rate.
 #[inline(always)]
 fn rotation_sample_at_bit_rate(
     clip: &ClipContext,
@@ -417,6 +455,7 @@ fn rotation_sample_at_bit_rate(
 ) -> Quatf {
     let format = bone_stream.rotations.rotation_format();
     let dropped_component = u32::from(bone_stream.rotation_dropped_component);
+    // Pack and unpack at our desired bit rate
     let mut packed = if is_constant_bit_rate(bit_rate) {
         decay_vector3_uxx(bone_stream.constant_rotation, 16)
     } else if is_raw_bit_rate(bit_rate) {
@@ -442,7 +481,8 @@ fn rotation_sample_at_bit_rate(
     rotation_to_quat_32(packed, format, dropped_component)
 }
 
-/// `get_rotation_sample(bone_streams, sample_index, desired_format)`
+/// `get_rotation_sample(bone_streams, sample_index, desired_format)`: gets a rotation sample with
+/// the desired format, which must be a full precision format.
 #[inline(always)]
 fn rotation_sample_full(
     clip: &ClipContext,
@@ -473,9 +513,12 @@ fn rotation_sample_full(
     )
 }
 
-/// `get_uniform_sample_key` with a segment.
+/// `get_uniform_sample_key` with a segment: the index in the segment of the sample nearest to
+/// `sample_time`, which is relative to the clip.
 #[inline(always)]
 fn segment_sample_key(clip: &ClipContext, segment: &SegmentContext, sample_time: f32) -> u32 {
+    // Our samples are uniform, grab the nearest samples. Never consider our clip as looping when
+    // compressing
     let samples = find_linear_interpolation_samples_with_sample_rate(
         clip.num_samples,
         clip.sample_rate,
@@ -483,6 +526,8 @@ fn segment_sample_key(clip: &ClipContext, segment: &SegmentContext, sample_time:
         SampleRoundingPolicy::Nearest,
         SampleLoopingPolicy::Clamp,
     );
+    // Offset for the current segment and clamp, a key before the segment wraps around to a large
+    // value.
     let key0 = samples
         .sample_index0
         .wrapping_sub(segment.clip_sample_offset);
@@ -499,6 +544,8 @@ fn segment_sample_key(clip: &ClipContext, segment: &SegmentContext, sample_time:
     } else {
         (key1, interpolation_alpha)
     };
+    // When we sample uniformly, we always round to the nearest sample. As such, we don't need to
+    // interpolate.
     if interpolation_alpha == 0.0 {
         key0
     } else {
@@ -506,10 +553,12 @@ fn segment_sample_key(clip: &ClipContext, segment: &SegmentContext, sample_time:
     }
 }
 
-/// `sample_streams`: the local pose of a clip with a single segment (the raw clip).
+/// `sample_streams`: samples all transforms at a point in time. This gives the local pose of a clip
+/// with a single segment (the raw clip).
 fn sample_streams(clip: &ClipContext, sample_time: f32, out_local_pose: &mut [Vqvf]) {
     let segment = &clip.segments[0];
     let has_scale = clip.has_scale;
+    // With uniform sample distributions, we do not interpolate.
     let sample_key = segment_sample_key(clip, segment, sample_time);
     for (bone_stream, out) in segment.bone_streams.iter().zip(out_local_pose.iter_mut()) {
         let rotation = if bone_stream.is_rotation_default {
@@ -567,9 +616,15 @@ fn sample_streams(clip: &ClipContext, sample_time: f32, out_local_pose: &mut [Vq
 const NUM_BIT_RATES_CACHED_PER_TRACK: u32 = 4;
 
 /// `transform_cache_entry`: the bit rates cached for each sub-track and when they were cached.
+///
+/// Each transform has a rotation/translation/scale, in this order. We cache up to 4 different bit
+/// rates for each. We also keep a generation id to determine the oldest bit rates to evict from the
+/// cache.
 #[derive(Clone, Copy)]
 struct TransformCacheEntry {
+    /// `0xFF` when the slot is not used.
     bit_rates: [[u8; 4]; 3],
+    /// 0 when the slot is not used.
     generation_ids: [[u32; 4]; 3],
 }
 
@@ -582,7 +637,8 @@ impl Default for TransformCacheEntry {
     }
 }
 
-/// The cache slots of the sub-tracks of a transform (`transform_indices`).
+/// The cache slots of the sub-tracks of a transform (`transform_indices`), see
+/// `find_cache_entries`.
 #[derive(Clone, Copy, Debug, Default)]
 struct CacheIndices {
     rotation: u32,
@@ -593,15 +649,23 @@ struct CacheIndices {
 /// The clips a database samples: the lossy clip and its current segment, and the raw clip.
 #[derive(Clone, Copy)]
 struct SampleSource<'a> {
+    /// The lossy clip.
     clip: &'a ClipContext,
+    /// The segment of the lossy clip that we optimize.
     segment: &'a SegmentContext,
+    /// The raw clip, it has a single segment.
     raw: &'a ClipContext,
 }
 
-/// `track_bit_rate_database`: caches the lossy samples of each sub-track at the bit rates tried.
+/// `track_bit_rate_database`: manages bit rate queries against tracks. It caches the lossy samples
+/// of the recently requested bit rates of each sub-track, to speed up repeating queries.
 struct BitRateDatabase {
+    /// 1 per transform, empty when the database is not used.
     transforms: Vec<TransformCacheEntry>,
+    /// Whether or not each sample of `data` is cached (a bitset per cache slot in C++).
     valid: Vec<bool>,
+    /// A single buffer with the samples of 4 bit rates for every rotation/translation/scale track
+    /// of each transform. A cache slot has `num_samples_per_track` samples.
     data: Vec<Vector4f>,
     num_samples_per_track: usize,
     num_entries_per_transform: u32,
@@ -609,10 +673,12 @@ struct BitRateDatabase {
     translation_format: VectorFormat,
     scale_format: VectorFormat,
     has_scale: bool,
+    /// The generation id of the next cache slot that we reserve.
     generation_id: u32,
 }
 
 impl BitRateDatabase {
+    /// With 0 samples per track, the database is not used: it allocates nothing and cannot sample.
     fn new(
         settings: &CompressionSettings,
         raw_clip: &ClipContext,
@@ -647,22 +713,52 @@ impl BitRateDatabase {
         }
     }
 
-    /// `set_segment`
+    /// `set_segment`: resets our cache. `find_cache_entry` invalidates the samples of a slot when
+    /// it reserves it.
     fn set_segment(&mut self) {
         self.transforms.fill(TransformCacheEntry::default());
     }
 
+    /// Invalidates all the cached samples of a cache slot.
     fn reset_validity(&mut self, cache_index: u32) {
         let start = cache_index as usize * self.num_samples_per_track;
         self.valid[start..start + self.num_samples_per_track].fill(false);
     }
 
-    /// Finds the cache slot of a sub-track at a bit rate, the oldest is evicted when it isn't cached.
+    /// Finds the cache slot of a sub-track at a bit rate, the oldest is evicted when it isn't
+    /// cached.
+    ///
+    /// Memory layout, `num_samples_per_track` samples each:
+    ///
+    /// ```text
+    /// track 0
+    ///     rotation
+    ///         entry 0     0
+    ///         entry 1     1
+    ///         entry 2     2
+    ///         entry 3     3
+    ///     translation
+    ///         entry 0     4
+    ///         entry 1     5
+    ///         entry 2     6
+    ///         entry 3     7
+    ///     scale (only when the clip has scale)
+    ///         entry 0     8
+    ///         entry 1     9
+    ///         entry 2     10
+    ///         entry 3     11
+    /// track 1
+    /// ...
+    /// ```
     fn find_cache_entry(&mut self, track_index: u32, sub_track: usize, bit_rate: u8) -> u32 {
         let base_offset = track_index * self.num_entries_per_transform
             + sub_track as u32 * NUM_BIT_RATES_CACHED_PER_TRACK;
         let entry = &mut self.transforms[track_index as usize];
+        // Constant/default tracks or tracks that do not use a variable bit rate can use a single
+        // slot
         if bit_rate == INVALID_BIT_RATE {
+            // The first time around, we invalidate all our cached samples and they will remain
+            // valid until we change segment
             if entry.generation_ids[sub_track][0] == 0 {
                 entry.generation_ids[sub_track][0] = self.generation_id;
                 self.generation_id += 1;
@@ -676,6 +772,7 @@ impl BitRateDatabase {
         {
             return base_offset + slot_index as u32;
         }
+        // Failed to find a cached entry for this track and bit rate, clear the oldest entry
         let ids = &entry.generation_ids[sub_track];
         let mut oldest_index = 0;
         for i in 1..4 {
@@ -691,7 +788,9 @@ impl BitRateDatabase {
         cache_index
     }
 
-    /// `find_cache_entries`
+    /// `find_cache_entries`: finds or reserves the cache slots of a transform at the given bit
+    /// rates. Without scale, the scale slot is `u32::MAX`: the scale is always default and never
+    /// cached.
     fn find_cache_entries(&mut self, track_index: u32, bit_rates: BitRates) -> CacheIndices {
         let rotation = self.find_cache_entry(track_index, 0, bit_rates.rotation);
         let translation = self.find_cache_entry(track_index, 1, bit_rates.translation);
@@ -725,6 +824,7 @@ impl BitRateDatabase {
         value
     }
 
+    /// `sample_rotation`: `sample_key` is relative to the segment.
     #[inline(always)]
     fn sample_rotation(
         &mut self,
@@ -736,6 +836,9 @@ impl BitRateDatabase {
     ) -> Quatf {
         let bone_stream = &src.segment.bone_streams[track_index as usize];
         let raw_bone_stream = &src.raw.segments[0].bone_streams[track_index as usize];
+        // The compressed tracks do not contain a stripped track, thus the runtime cannot decompress
+        // it. `calculate_compression_error` uses the raw value of a stripped track, thus we use it
+        // too.
         if bone_stream.output_index == INVALID_TRACK_INDEX {
             return rotation_sample(
                 src.raw,
@@ -748,6 +851,7 @@ impl BitRateDatabase {
             return bone_stream.default_value.rotation;
         }
         let format = self.rotation_format;
+        // A constant track has a single sample, the first one of its cache slot
         let rotation = if bone_stream.is_rotation_constant {
             self.cached(cache_index, 0, || {
                 if format.is_variable() {
@@ -777,6 +881,7 @@ impl BitRateDatabase {
         Quatf::from_vector(rotation)
     }
 
+    /// `sample_translation` and `sample_scale`: `sample_key` is relative to the segment.
     #[inline(always)]
     fn sample_vector(
         &mut self,
@@ -789,6 +894,9 @@ impl BitRateDatabase {
     ) -> Vector4f {
         let bone_stream = &src.segment.bone_streams[track_index as usize];
         let raw_bone_stream = &src.raw.segments[0].bone_streams[track_index as usize];
+        // The compressed tracks do not contain a stripped track, thus the runtime cannot decompress
+        // it. `calculate_compression_error` uses the raw value of a stripped track, thus we use it
+        // too.
         if bone_stream.output_index == INVALID_TRACK_INDEX {
             let raw_track = VectorTrack::new(src.raw, &src.raw.segments[0], raw_bone_stream, kind);
             return raw_track.sample(src.segment.clip_sample_offset + sample_key);
@@ -811,6 +919,8 @@ impl BitRateDatabase {
             return default_value;
         }
         let track = VectorTrack::new(src.clip, src.segment, bone_stream, kind);
+        // A constant track has a single sample, the first one of its cache slot. It has full
+        // precision.
         if is_constant {
             self.cached(cache_index, 0, || track.sample_full(0))
         } else {
@@ -833,7 +943,8 @@ impl BitRateDatabase {
         }
     }
 
-    /// `sample(single_track_query, sample_time)`
+    /// `sample(single_track_query, sample_time)`: the lossy local transform of a track at the given
+    /// bit rates. `indices` comes from `find_cache_entries` with the same bit rates.
     #[inline(always)]
     fn sample(
         &mut self,
@@ -877,7 +988,50 @@ impl BitRateDatabase {
 
 // bit_rate_policies.transform.h
 
-/// `mesh_rotation_cache_t`: caches what a transform adds to its descendants in mesh rotation space.
+/// `mesh_rotation_cache_t`: caches what a transform adds to its descendants in mesh rotation space,
+/// for VQ and VQS transforms.
+///
+/// In the mesh rotation space, the rotation of a transform is its object rotation. When the
+/// rotation of a transform X changes, its children move but they do not turn. The subtree of X is
+/// not rigid with respect to X, thus the transform of a descendant relative to X changes with the
+/// rotation of X. We cannot cache relative transforms as in local space.
+///
+/// The search optimizes the leaves first. When it optimizes X, each descendant D of X already has
+/// its final value. Let A be the child of X on the chain from X to D. With VQS transforms (a
+/// uniform scale), the mesh rotation product gives the object transform of D from the object
+/// transform of X:
+///
+/// ```text
+/// D.rotation    = q_D
+/// D.translation = X.translation + X.scale * (rotate(t_A, X.rotation) + K_D)
+/// D.scale       = X.scale * s_D
+/// ```
+///
+/// where `t_A` is the local translation of A, `q_D` is the rotation of D, and `K_D` and `s_D` use
+/// only the transforms below A. When D is A, `K_D` is zero and `s_D` is the scale of A. VQ
+/// transforms use a scale of 1.0.
+///
+/// The cached transform of a critical transform D holds:
+/// - when D is the last transform optimized in its chain (D is A): its local transform (`q_A`,
+///   `t_A`, `s_A`)
+/// - otherwise: `q_D`, `K_D` in the translation, and `s_D` in the scale
+///
+/// When the search selects the bit rate of X, it adds X into the cached transform of each
+/// descendant D, from the local transform of X (`q_X`, `t_X`, `s_X`):
+///
+/// ```text
+/// K_D' = s_X * (rotate(t_A, q_X) + K_D)
+/// s_D' = s_X * s_D
+/// ```
+///
+/// Then the cached transform of X holds its local transform: X is the new A of its descendants. The
+/// search measures each transform in constant time, as in local space.
+///
+/// VQV transforms need a 3x3 matrix for `K_D`, and the shear of VQM transforms turns with the
+/// rotations: they use the transform chains.
+///
+/// This function returns `rotate(t_A, rotation) + K_D`. With VQS transforms, the W component holds
+/// the uniform scale of the transforms, thus it returns `s_D` in the W component.
 fn mesh_rotation_offset(
     adapter: Adapter,
     rotation: Quatf,
@@ -899,6 +1053,8 @@ fn mesh_rotation_offset(
     }
 }
 
+/// Returns the object transform of the measured transform from the object transform of the
+/// transform being optimized, see `mesh_rotation_offset`.
 fn mesh_rotation_measure(
     adapter: Adapter,
     transform_object: &Xform,
@@ -914,6 +1070,7 @@ fn mesh_rotation_measure(
         is_chain_child,
     );
     if adapter == Adapter::Vqs {
+        // The translation is X.translation + X.scale * offset, the scale is X.scale * s_D
         let scale = transform_object.0[1].dup_w();
         let translation = offset.mul_add(scale, transform_object.0[1]);
         let scale_w = offset.mul(scale);
@@ -934,6 +1091,8 @@ fn mesh_rotation_measure(
     }
 }
 
+/// Returns the new cached transform of the measured transform from the local transform of the
+/// transform being optimized, see `mesh_rotation_offset`.
 fn mesh_rotation_update(
     adapter: Adapter,
     transform_local: &Xform,
@@ -996,11 +1155,30 @@ macro_rules! with_policy {
 /// A `Policy` const parameter that reads the adapter or the metric from the runtime selection.
 const DYNAMIC: u8 = u8::MAX;
 
-/// `v2_static_policy`: measures the error of a transform in object space with the cached transforms. As in C++,
-/// the adapter `A` and the metric `M` are compile time parameters (`Adapter` and `Metric` as `u8`), so that the
-/// hot loops of the bit rate search have no dispatch; `DYNAMIC` falls back to the runtime selection.
+/// `v2_static_policy`: the bit rate search composes and measures transforms through a policy. A
+/// policy holds the transform math and the error metric of a segment.
+///
+/// As in C++, the adapter `A` and the metric `M` are compile time parameters (`Adapter` and
+/// `Metric` as `u8`), so that the hot loops of the bit rate search have no dispatch; `DYNAMIC`
+/// falls back to the runtime selection.
+///
+/// When the policy uses the cache (`uses_cache()` is true), the cached transforms hold:
+/// - for a transform that is not optimized: its object space transform
+/// - for a critical transform: its transform relative to the parent of the last transform optimized
+///   in its chain
+///
+/// In the mesh rotation space, the cached transforms of the critical transforms use another form,
+/// see `mesh_rotation_offset`.
+///
+/// When the policy uses the transform chains, the cached transforms hold:
+/// - for a transform that is not optimized: its object space transform
+/// - for a transform that is optimized: its local space transform
+///
+/// See `find_optimal_bit_rates_impl` for details.
 struct Policy<const A: u8, const M: u8> {
     selection: Selection,
+    /// In mesh rotation space, the policy composes the transforms with the mesh rotation product.
+    /// VQ and VQS transforms use the mesh rotation cache, the other types use the transform chains.
     is_mesh_rotation: bool,
     identity: Xform,
 }
@@ -1047,6 +1225,9 @@ impl<const A: u8, const M: u8> Policy<A, M> {
         matches!(self.adapter(), Adapter::Vq | Adapter::Vqs)
     }
 
+    /// Returns true when the search uses the cached transforms, false when it uses the transform
+    /// chains. Outside of the mesh rotation space, the cache needs an associative product: the
+    /// product of two VQV transforms discards the shear and it is not associative.
     fn uses_cache(&self) -> bool {
         if self.is_mesh_rotation {
             self.supports_mesh_rotation_cache()
@@ -1055,6 +1236,8 @@ impl<const A: u8, const M: u8> Policy<A, M> {
         }
     }
 
+    /// Returns true when `measure_cached` and `update_cached` use the cached transform of the chain
+    /// child.
     const fn needs_chain_child(&self) -> bool {
         self.is_mesh_rotation && self.supports_mesh_rotation_cache()
     }
@@ -1064,6 +1247,7 @@ impl<const A: u8, const M: u8> Policy<A, M> {
         self.adapter().convert(transform)
     }
 
+    /// Returns the object transform of a transform from the object transform of its parent.
     #[inline(always)]
     fn mul_with_parent(&self, transform: &Xform, parent_object: &Xform) -> Xform {
         if self.is_mesh_rotation {
@@ -1073,12 +1257,13 @@ impl<const A: u8, const M: u8> Policy<A, M> {
         }
     }
 
+    /// Returns the squared error between a raw and a lossy object space transform.
     #[inline(always)]
     fn error(&self, shell_distance: f32, raw: &Xform, lossy: &Xform) -> f32 {
         self.selection().error_squared(shell_distance, raw, lossy)
     }
 
-    /// `local_to_object_space`
+    /// `local_to_object_space`: converts a local space pose and takes it into object space.
     fn local_to_object_space(
         &self,
         roots_first: &[u32],
@@ -1093,12 +1278,23 @@ impl<const A: u8, const M: u8> Policy<A, M> {
             out_object_pose[ti] = if parent_index != INVALID_TRACK_INDEX {
                 self.mul_with_parent(&local, &out_object_pose[parent_index as usize])
             } else {
+                // The root has no parent: its local and object space transforms are equal
                 local
             };
         }
     }
 
-    /// `measure_cached`
+    /// `measure_cached`: measures the error with the cached transforms.
+    ///
+    /// ```text
+    /// result = measured_to_transform * transform_being_optimized * parent_transform_to_root
+    /// ```
+    ///
+    /// Without a parent, `parent_to_root` is the identity. `measured_index` is `None` when we
+    /// measure the transform being optimized: `measured_to_transform` is then the identity. In the
+    /// mesh rotation space, `chain_child_index` is the child of the transform being optimized on
+    /// the chain to the measured transform, see `mesh_rotation_offset`. It is `None` when
+    /// `measured_index` is `None`.
     #[inline(always)]
     fn measure_cached(
         &self,
@@ -1137,7 +1333,9 @@ impl<const A: u8, const M: u8> Policy<A, M> {
         self.error(shell_distance, measured_to_root_raw, &measured_to_root)
     }
 
-    /// `measure_chain`: the chain holds the local transforms from the measured transform up.
+    /// `measure_chain`: measures the error with the transform chains. The chain holds the measured
+    /// transform first and the transform being optimized last. The cached transforms of the chain
+    /// hold local space transforms.
     #[inline(always)]
     fn measure_chain(
         &self,
@@ -1151,6 +1349,7 @@ impl<const A: u8, const M: u8> Policy<A, M> {
         let local = self.convert(local);
         let parent_to_root = parent_to_root.unwrap_or(&self.identity);
         let mut measured_to_root = self.mul_with_parent(&local, parent_to_root);
+        // Skip the transform being optimized
         for &chain_transform_index in chain[..chain.len() - 1].iter().rev() {
             measured_to_root = self.mul_with_parent(
                 &cached_pose[chain_transform_index as usize],
@@ -1160,7 +1359,13 @@ impl<const A: u8, const M: u8> Policy<A, M> {
         self.error(shell_distance, measured_to_root_raw, &measured_to_root)
     }
 
-    /// `update_cached`
+    /// `update_cached`: updates a cached transform after we optimize a transform.
+    ///
+    /// ```text
+    /// measured_to_transform = measured_to_transform * transform_being_optimized
+    /// ```
+    ///
+    /// In the mesh rotation space, see `mesh_rotation_offset` and `measure_cached`.
     #[inline(always)]
     fn update_cached(
         &self,
@@ -1197,7 +1402,8 @@ impl<const A: u8, const M: u8> Policy<A, M> {
 
 // quantize.transform.h
 
-/// `get_chain_child_index`: the child of `ancestor` on the way to `descendant`.
+/// `get_chain_child_index`: the child of `ancestor` on the way to `descendant`. Returns
+/// `INVALID_TRACK_INDEX` when the descendant is the ancestor.
 const fn chain_child_index(parents: &[u32], ancestor: u32, descendant: u32) -> u32 {
     if descendant == ancestor {
         return INVALID_TRACK_INDEX;
@@ -1211,7 +1417,8 @@ const fn chain_child_index(parents: &[u32], ancestor: u32, descendant: u32) -> u
     chain_transform_index
 }
 
-/// `get_local_bit_rate_permutation`
+/// `get_local_bit_rate_permutation`: the bit rates of a permutation, one bit rate for each degree
+/// of freedom. We try permutations from the lowest memory footprint to the highest.
 fn local_bit_rate_permutation(num_dof: u32, permutation_index: usize) -> &'static [u8] {
     match num_dof {
         1 => &LOCAL_BIT_RATE_PERMUTATIONS_1_DOF[permutation_index],
@@ -1259,15 +1466,20 @@ struct SegmentEnv<'a> {
     space_context: &'a SpaceContext<'a>,
     parents: &'a [u32],
     num_transforms: u32,
+    /// Num samples within our segment.
     num_samples: u32,
+    /// The clip relative index of the first sample of our segment.
     segment_sample_start_index: u32,
     sample_rate: f32,
+    /// The duration of the full clip, not of the segment.
     clip_duration: f32,
     has_additive_base: bool,
 }
 
 impl SegmentEnv<'_> {
-    /// The lossy local transform being optimized at a sample of the segment.
+    /// The lossy local transform being optimized at a sample of the segment. `sample_indexf` is the
+    /// clip relative sample index. With `clamp`, the scale is clamped to the scale floor of the
+    /// transform: `clamp` holds the floor, and the signed floors of the segment.
     #[inline(always)]
     fn lossy_local(
         &self,
@@ -1279,8 +1491,11 @@ impl SegmentEnv<'_> {
         sample_indexf: f32,
         clamp: Option<(Vector4f, &[Vector4f])>,
     ) -> Vqvf {
+        // The sample time is calculated from the full clip duration to be consistent with
+        // decompression
         let sample_time = scalar_min(sample_indexf / self.sample_rate, self.clip_duration);
         let mut local = database.sample(self.src, transform_index, bit_rates, indices, sample_time);
+        // Apply our additive onto our base, before the conversion
         if self.has_additive_base {
             local = self.space_context.apply_base(
                 self.segment_sample_start_index + sample_index,
@@ -1304,17 +1519,31 @@ pub struct QuantizationContext<'a> {
     error_metric: &'a ErrorMetric<'a>,
     settings: &'a CompressionSettings,
     database: BitRateDatabase,
+    /// 1 per transform, the best ones once `find_optimal_bit_rates` returns.
     bit_rates: Vec<BitRates>,
+    /// 1 per transform, per sample, in segment.
     local_raw: Vec<Vqvf>,
+    /// 1 per transform, per sample, in segment.
     local_lossy: Vec<Vqvf>,
+    /// 1 per transform, per sample, in segment. The buffers of the scale clamp are allocated on
+    /// demand when a segment has a transform with scale below its scale floor.
     local_raw_clamped: Vec<Vqvf>,
+    /// 1 per transform, per sample, in segment (allocated on demand).
     local_lossy_clamped: Vec<Vqvf>,
+    /// 1 per transform, per sample, in segment.
     object_raw: Vec<Xform>,
+    /// 1 per transform, per sample, in segment, see `Policy` for what they hold.
     cached_lossy: Vec<Xform>,
+    /// 1 per transform, per sample, in segment (allocated on demand).
     object_raw_clamped: Vec<Xform>,
+    /// 1 per transform, per sample, in segment (allocated on demand).
     cached_lossy_clamped: Vec<Xform>,
+    /// 1 per transform, per sample, in segment (allocated on demand). The scale floor with the sign
+    /// of the raw scale.
     signed_scale_floors: Vec<Vector4f>,
+    /// 1 per transform, true when the clamp changes one of its scale samples in the segment.
     transform_has_clamped_scale: Vec<bool>,
+    /// 1 per transform.
     has_clamped_ancestor_or_self: Vec<bool>,
 }
 
@@ -1326,6 +1555,8 @@ impl<'a> QuantizationContext<'a> {
         error_metric: &'a ErrorMetric<'a>,
         settings: &'a CompressionSettings,
     ) -> Self {
+        // The bit rate search and the contributing error sample the lossy tracks with the bit rate
+        // database. Without a variable format, the database has no samples.
         let is_database_used = settings.rotation_format.is_variable()
             || settings.translation_format.is_variable()
             || settings.scale_format.is_variable();
@@ -1372,7 +1603,8 @@ impl<'a> QuantizationContext<'a> {
         &self.bit_rates
     }
 
-    /// `initialize_bone_bit_rates_v2`
+    /// `initialize_bone_bit_rates_v2`: we initialize animated bit rates to the highest value
+    /// possible (3x `f32`).
     fn initialize_bone_bit_rates(&mut self, clip: &ClipContext, segment: &SegmentContext) {
         let is_rotation_variable = self.settings.rotation_format.is_variable();
         let is_translation_variable = self.settings.translation_format.is_variable();
@@ -1393,7 +1625,9 @@ impl<'a> QuantizationContext<'a> {
         }
     }
 
-    /// `find_optimal_bit_rates_v2`
+    /// `find_optimal_bit_rates_v2`: finds the bit rates of the transforms of a segment. It samples
+    /// the segment, then `find_optimal_bit_rates_impl` runs the search with the policy of the
+    /// segment.
     #[expect(
         clippy::excessive_nesting,
         reason = "hot loops of the bit rate search, kept in the shape of the C++ code they port"
@@ -1431,12 +1665,16 @@ impl<'a> QuantizationContext<'a> {
 
         let mut has_default_scale = true;
         let mut segment_needs_scale_clamp = false;
+        // Build our cached transforms by sampling everything in local space
         for sample_index in 0..num_samples {
+            // The sample time is calculated from the full clip duration to be consistent with
+            // decompression
             let sample_time = scalar_min(
                 (segment.clip_sample_offset + sample_index) as f32 / sample_rate,
                 clip_duration,
             );
             let pose = sample_index as usize * n..(sample_index as usize + 1) * n;
+            // In local space
             sample_streams(
                 self.raw_clip,
                 sample_time,
@@ -1454,6 +1692,7 @@ impl<'a> QuantizationContext<'a> {
             }
             if has_additive_base {
                 let clip_sample_index = segment.clip_sample_offset + sample_index;
+                // Apply our additives onto our base
                 for transform_index in 0..num_transforms {
                     let i = pose.start + transform_index as usize;
                     self.local_raw[i] = self.space_context.apply_base(
@@ -1468,10 +1707,12 @@ impl<'a> QuantizationContext<'a> {
                     );
                 }
             }
+            // Test if we have scale after applying our base pose since it might introduce scale
             for raw in &self.local_raw[pose.clone()] {
                 let [x, y, z, _] = raw.scale.to_array();
                 has_default_scale &= x == 1.0 && y == 1.0 && z == 1.0;
             }
+            // Test if a raw or lossy scale is below the scale floor of its transform
             if clip_needs_scale_clamp && !segment_needs_scale_clamp {
                 for transform_index in 0..n {
                     let shell = &clip_shell_metadata[transform_index];
@@ -1495,6 +1736,7 @@ impl<'a> QuantizationContext<'a> {
             }
         }
 
+        // Build a second set of poses with the clamped scale, we measure both
         if segment_needs_scale_clamp {
             let size = self.local_raw.len();
             self.local_raw_clamped.resize(size, Vqvf::identity());
@@ -1511,6 +1753,8 @@ impl<'a> QuantizationContext<'a> {
                     let shell = &clip_shell_metadata[transform_index];
                     if shell.needs_scale_clamp {
                         let floor = shell.scale_floor();
+                        // The raw and lossy scales use the same floor, it has the sign of the raw
+                        // scale
                         let signed_floor = signed_scale_floor(raw_transform.scale, floor);
                         self.signed_scale_floors[i] = signed_floor;
                         let clamped_raw_scale =
@@ -1533,6 +1777,8 @@ impl<'a> QuantizationContext<'a> {
                     self.local_lossy_clamped[i] = lossy_transform;
                 }
             }
+            // The clamped scale of a transform also changes the object space transforms of its
+            // descendants
             for transform_index in clip.topology.roots_first() {
                 let ti = transform_index as usize;
                 let parent_index = clip.topology.transforms[ti].parent_index;
@@ -1565,7 +1811,130 @@ impl<'a> QuantizationContext<'a> {
         );
     }
 
-    /// `find_optimal_bit_rates_v2_impl`
+    /// `find_optimal_bit_rates_v2_impl`: the bit rate search.
+    ///
+    /// The local space poses of the segment are in `local_raw` and `local_lossy`, see
+    /// `find_optimal_bit_rates`. The policy holds the transform math and the error metric, see
+    /// `Policy`.
+    ///
+    /// # Bit rate optimization algorithm
+    ///
+    /// In order to properly calculate the error introduced by changing the bit rate, we need to
+    /// measure the transforms most impacted by the change. These transforms form the critical
+    /// transform set: ourself and all our descendants.
+    ///
+    /// We wish to measure the error in object/world space for each critical transform when testing
+    /// a new bit rate. To that end, we need to carefully consider the best approach to avoid
+    /// algorithmic complexity exploding.
+    ///
+    /// Let us use a single bone chain as an example:
+    ///
+    /// ```text
+    /// r = (c2 * c1) * t * (p2 * p1)
+    /// ```
+    ///
+    /// Where:
+    /// - `c2`: a child transform of `c1`, also a leaf transform
+    /// - `c1`: a child transform of `t`
+    /// - `t`: the transform whose bit rate we are changing
+    /// - `p2`: parent transform of `t`
+    /// - `p1`: parent transform of `p2`, also a root transform
+    /// - `r`: resulting local to world for `c2`
+    ///
+    /// Our key insight is that when `t` changes, the other transforms do not change. This means
+    /// that we can pre-calculate `(c2 * c1)` and `(p2 * p1)` and re-use them over and over when
+    /// testing each permutation. This converts our `O(N)` evaluation where `N` is the number of
+    /// transforms into `O(1)` with just 2 multiplications to compute our final local to world
+    /// transform for `c2`.
+    ///
+    /// Another key insight is that we wish to start optimizing the leaf transforms first. A
+    /// transform has a single parent, but it can have many children. By optimizing the children
+    /// first, we force the parent to retain more precision to accommodate them but each child can
+    /// use fewer bits. If we went the other way around, a less precise parent may force its
+    /// children to retain more bits.
+    ///
+    /// Our desired algorithm is thus as such:
+    ///
+    /// ```text
+    /// for each transform X, sorted children first ...
+    ///     for each bit rate permutation, sorted smallest first ...
+    ///         for each critical transform of X ...
+    ///             for each sample in segment ...
+    ///                 Measure the error in object space, retain max error
+    ///             if max error too high, break
+    ///         if max error below precision threshold
+    ///             update bit rate for X, break
+    /// ```
+    ///
+    /// The algorithm complexity is thus as follows: `O(T*P*S*C)`. Where:
+    /// - `T`: number of transforms
+    /// - `P`: number of permutations to try
+    /// - `S`: number of samples in segment
+    /// - `C`: number of critical transforms
+    ///
+    /// # Cached transforms
+    ///
+    /// To facilitate the transform caching described above, we first compute every transform of
+    /// every sample in object space. These represent the `t * (p2 * p1)` part above for each
+    /// transform. This is reasonable because segments are fairly small and have a max of 32
+    /// samples. Our algorithm starts at the leaves. The `(c2 * c1)` portion is thus missing,
+    /// conceptually we can use the identity instead. Once we find the best bit rate for each
+    /// transform, we need to update our cached values so that our parent transforms can leverage
+    /// them. We move on from there.
+    ///
+    /// Let us walk through an example for this transform chain (child left, parent right): A, B, C,
+    /// D. A is a leaf while D is a root.
+    ///
+    /// - First we optimize A, it has no children and so only its own cached transform needs to be
+    ///   updated. We have no children and so `(c2 * c1)` is the identity while `(p2 * p1)` is B's
+    ///   cached transform. We set A's cached transform to `A * identity` (because it has no
+    ///   children).
+    /// - Next, we move to optimize B. A's cached transform represents `(c2 * c1)` above while C's
+    ///   cached transform is `(p2 * p1)`. We set A's cached transform to `A * B` (we roll B's
+    ///   transform into it).
+    /// - Next, we move to optimize C. A's cached transform represents `(c2 * c1)` while D's cached
+    ///   transform is `(p2 * p1)`. We set A's cached transform to `A * B * C`.
+    /// - Finally, we move to optimize D. It has no parent and so the `(p2 * p1)` portion is the
+    ///   identity transform. We update A similarly and the process ends.
+    ///
+    /// The cached transforms of B and C follow the same process: we also measure them when we
+    /// optimize their parents.
+    ///
+    /// # Transform chains
+    ///
+    /// The transform adapter selects the transform arithmetic. The product of some transform types
+    /// is not associative. For example, the product of two `Vqvf` transforms with non-uniform 3D
+    /// scale discards the shear. As such, the multiplication order is important and we cannot
+    /// leverage caching as effectively. We have to calculate the object space transforms by
+    /// traversing the transform chains manually. This is quite a bit slower, but thankfully,
+    /// non-uniform 3D scale is uncommon. When the product is not associative, we take a slower
+    /// path. Instead, the cached transforms will contain local space values once they have been
+    /// optimized. We then multiply them one by one using transform chains as needed.
+    ///
+    /// In the mesh rotation space, the rotation of a parent moves its children but does not rotate
+    /// them. The transform of a descendant relative to the transform being optimized changes with
+    /// its rotation, thus the cache above does not apply. With VQ and VQS transforms, the cached
+    /// transforms use another form that also measures each critical transform in constant time, see
+    /// `mesh_rotation_offset`. It needs the child of the transform being optimized on the chain to
+    /// each critical transform. The other transform types use the transform chains.
+    ///
+    /// Each segment selects its transform adapter and its transform metric: a segment without 3D
+    /// scale uses VQ transforms when the metric supports them. With the built-in transform adapters
+    /// and metrics, the compiler knows the policy code.
+    ///
+    /// # Potential improvements
+    ///
+    /// Track max error per critical transform. We stop iterating once we find a valid permutation
+    /// that meets our precision thresholds but if we fail to find one, we use the best permutation.
+    /// To find the best permutation, we should use the remaining optimization room instead of the
+    /// best/lowest error. The optimization room is: `precision - error`. Ideally, we want our
+    /// permutation error to be as close as possible to the allowed precision without exceeding it.
+    /// If we exceed it, we want to minimize the amount of room left.
+    ///
+    /// Measure fewer transforms: we could use the dominant transforms and the leaves to trim down
+    /// on the number of descendants we measure. It doesn't quite work at the moment as when bit
+    /// rates change, it impacts dominance and we can't account for it easily if we calculate
+    /// dominance up-front. We'd have to update the dominance as bit rates change.
     fn find_optimal_bit_rates_impl<const A: u8, const M: u8>(
         &mut self,
         clip: &ClipContext,
@@ -1584,6 +1953,7 @@ impl<'a> QuantizationContext<'a> {
         let segment = env.src.segment;
         let roots_first: Vec<u32> = topology.roots_first().collect();
 
+        // Convert our poses into the runtime transform type and then to object space
         for sample_index in 0..num_samples {
             let pose = sample_index * n..(sample_index + 1) * n;
             policy.local_to_object_space(
@@ -1614,6 +1984,7 @@ impl<'a> QuantizationContext<'a> {
             }
         }
 
+        // Without the cache, we multiply the transform chains manually
         let use_transform_chains = !policy.uses_cache();
         let needs_chain_child = policy.needs_chain_child();
         let rotation_supports_constant_tracks = segment.are_rotations_normalized;
@@ -1634,12 +2005,20 @@ impl<'a> QuantizationContext<'a> {
         for transform_index in topology.leaves_first() {
             let ti = transform_index as usize;
             let transform_topology = &topology.transforms[ti];
+            // Find our critical transform set: ourself + descendants. Critical transforms must be
+            // sorted leaf first to ensure we update our cached transforms in the correct order.
+            // Another important property is that if a transform has a descendant as its critical
+            // transform, then each parent along the chain must also include the same critical
+            // transform.
             critical_transform_indices.clear();
             critical_transform_indices.push(transform_index);
             critical_transform_indices.extend_from_slice(&transform_topology.descendants);
+            // Sort leaf first
             critical_transform_indices.reverse();
             let num_critical_transforms = critical_transform_indices.len();
 
+            // Find the child of the transform being optimized on the chain to each critical
+            // transform
             critical_chain_child_indices.clear();
             critical_chain_child_indices.extend(critical_transform_indices.iter().map(
                 |&critical| {
@@ -1650,9 +2029,12 @@ impl<'a> QuantizationContext<'a> {
                     }
                 },
             ));
+            // We measure the critical transforms in this order, see the permutation loop below
             critical_measure_order.clear();
             critical_measure_order.extend(0..num_critical_transforms as u32);
 
+            // Without the cache, we need slower full chain processing: build our critical transform
+            // chains up to the transform we are optimizing
             if use_transform_chains {
                 transform_chains.resize(
                     num_critical_transforms.max(transform_chains.len()),
@@ -1666,6 +2048,7 @@ impl<'a> QuantizationContext<'a> {
                     let mut chain_transform_index = critical_transform_index;
                     chain.push(chain_transform_index);
                     while chain_transform_index != transform_index {
+                        // If we haven't reached our optimizing transform, add the next one
                         chain_transform_index = parents[chain_transform_index as usize];
                         chain.push(chain_transform_index);
                     }
@@ -1683,11 +2066,15 @@ impl<'a> QuantizationContext<'a> {
             let transform_has_clamped_scale =
                 segment_needs_scale_clamp && self.transform_has_clamped_scale[ti];
 
+            // Bit rates at this point are the highest bit rate when the track is variable, or
+            // `INVALID_BIT_RATE` when the track is constant/default for the whole clip or its
+            // format is not variable
             let bone_bit_rates = self.bit_rates[ti];
             if bone_bit_rates.rotation == INVALID_BIT_RATE
                 && bone_bit_rates.translation == INVALID_BIT_RATE
                 && bone_bit_rates.scale == INVALID_BIT_RATE
             {
+                // Update our cached transforms using our existing bit rate
                 self.update_cached_transforms(
                     &env,
                     policy,
@@ -1713,14 +2100,18 @@ impl<'a> QuantizationContext<'a> {
 
             let mut best_bit_rates = bone_bit_rates;
             let mut best_error = 1.0e10_f32;
+            // In bits
             let mut prev_transform_size = u32::MAX;
             let mut is_error_good_enough = false;
 
+            // Determine how many degrees of freedom we have to optimize our bit rates
             let num_dof = u32::from(bone_bit_rates.rotation != INVALID_BIT_RATE)
                 + u32::from(bone_bit_rates.translation != INVALID_BIT_RATE)
                 + u32::from(bone_bit_rates.scale != INVALID_BIT_RATE);
             let num_bit_rate_permutations = num_local_bit_rate_permutations(num_dof);
 
+            // If a bit rate is variable, grab a permutation for it. We'll only consume as many bit
+            // rates as we have degrees of freedom. Also returns the size of the transform in bits.
             let apply_permutation = |permutation: &[u8]| {
                 let mut bit_rates = bone_bit_rates;
                 let mut dof_index = 0;
@@ -1742,7 +2133,14 @@ impl<'a> QuantizationContext<'a> {
                 (bit_rates, transform_size)
             };
 
-            // Measures the error of the critical transforms, stops at the first above `reject_error`
+            // Measures the error of the critical transforms, stops at the first above
+            // `reject_error`.
+            //
+            // A permutation is rejected when one critical transform reaches the best error, in any
+            // order. When a permutation fails, the next permutations measure the critical transform
+            // that failed first: the permutations of a transform are similar, and that critical
+            // transform is likely to fail again. The order does not change the result, only the
+            // number of critical transforms that we measure.
             let measure_critical = |this: &mut Self,
                                     bit_rates: BitRates,
                                     reject_error: f32,
@@ -1771,6 +2169,8 @@ impl<'a> QuantizationContext<'a> {
                         reject_error,
                         None,
                     );
+                    // A clamped scale changes this critical transform, also measure it with the
+                    // clamped poses
                     if segment_needs_scale_clamp
                         && this.has_clamped_ancestor_or_self[critical_transform_index as usize]
                         && critical_transform_error < reject_error
@@ -1795,6 +2195,8 @@ impl<'a> QuantizationContext<'a> {
                         on_error(critical_transform_index, critical_transform_error);
                     }
                     if critical_transform_error >= reject_error {
+                        // The error of this transform is too high, this permutation will not be
+                        // selected. We move this critical transform to the front of the order
                         order[..=measure_index].rotate_right(1);
                         return false;
                     }
@@ -1802,6 +2204,19 @@ impl<'a> QuantizationContext<'a> {
                 true
             };
 
+            // The search rejects a permutation when one critical transform reaches the best error.
+            // Before the search finds a permutation that is good enough, the best error is too
+            // large to reject the permutations quickly. Thus, we measure the last permutation (raw)
+            // first. If its error is not above the largest precision of the critical transforms, we
+            // also reject each permutation with an error above that precision. The result does not
+            // change:
+            // - The search ends when the best permutation is good enough. Its error is then not
+            //   above the largest precision.
+            // - Otherwise, the search measures each permutation and selects the lowest error. The
+            //   last permutation gives an upper bound for that error.
+            //
+            // Thus, a permutation with an error above the largest precision is never the best
+            // permutation at the end of a size group, and is never selected.
             let mut search_threshold = 1.0e10_f32;
             {
                 let max_critical_precision = critical_transform_indices
@@ -1809,6 +2224,7 @@ impl<'a> QuantizationContext<'a> {
                     .fold(0.0_f32, |acc, &critical| {
                         scalar_max(acc, clip.metadata[critical as usize].precision)
                     });
+                // The smallest error that is above the largest precision
                 let precision_threshold = next_float_up(max_critical_precision);
                 let (last_bit_rates, _) = apply_permutation(local_bit_rate_permutation(
                     num_dof,
@@ -1827,30 +2243,41 @@ impl<'a> QuantizationContext<'a> {
                 }
             }
 
+            // We try permutations from the lowest memory footprint to the highest
             for permutation_index in 0..num_bit_rate_permutations {
                 let (desired_bit_rates, transform_size) =
                     apply_permutation(local_bit_rate_permutation(num_dof, permutation_index));
+                // If our inputs aren't normalized per segment, we can't store them on 0 bits
+                // because we'll have no segment range information. This occurs when we have a
+                // single segment. Skip those permutations.
                 if (!rotation_supports_constant_tracks && desired_bit_rates.rotation == 0)
                     || (!translation_supports_constant_tracks && desired_bit_rates.translation == 0)
                     || (!scale_supports_constant_tracks && desired_bit_rates.scale == 0)
                 {
                     continue;
                 }
+                // If we already found a permutation that is good enough, we test all the others
+                // that have the same size. Once the size changes, we stop.
                 if is_error_good_enough && transform_size != prev_transform_size {
                     break;
                 }
                 prev_transform_size = transform_size;
                 self.bit_rates[ti] = desired_bit_rates;
 
+                // Calculate the error for each critical transform and find the least precise one
                 let mut worst_critical_transform_error = 0.0_f32;
                 let mut is_permutation_good_enough = true;
+                // We reject this permutation when one critical transform reaches this error, see
+                // above
                 let reject_error = scalar_min(best_error, search_threshold);
                 let mut on_error =
                     |critical_transform_index: u32, critical_transform_error: f32| {
+                        // Each critical transform must stay within its own precision
                         let critical_transform_precision =
                             clip.metadata[critical_transform_index as usize].precision;
                         is_permutation_good_enough &=
                             critical_transform_error <= critical_transform_precision;
+                        // We are only as precise as our least precise critical transform
                         worst_critical_transform_error =
                             scalar_max(critical_transform_error, worst_critical_transform_error);
                     };
@@ -1870,6 +2297,7 @@ impl<'a> QuantizationContext<'a> {
             }
 
             self.bit_rates[ti] = best_bit_rates;
+            // Update our cached transforms using our new bit rate
             self.update_cached_transforms(
                 &env,
                 policy,
@@ -1899,7 +2327,17 @@ impl<'a> QuantizationContext<'a> {
         self.signed_scale_floors = signed_scale_floors;
     }
 
-    /// `calculate_max_error_at_bit_rate_object_v2`
+    /// `calculate_max_error_at_bit_rate_object_v2`: measures the object space error of a critical
+    /// transform when we change the bit rate of the transform being optimized.
+    ///
+    /// When the policy uses the cache, we use the cached transforms: see
+    /// `find_optimal_bit_rates_impl`. Otherwise, we multiply the transforms of the `chain`: from
+    /// the critical transform up to the transform being optimized. `chain_child_index` is the child
+    /// of the transform being optimized on the chain to the critical transform, or
+    /// `INVALID_TRACK_INDEX` when the policy does not need it, see `mesh_rotation_offset`.
+    ///
+    /// Stops at the first sample whose error reaches `max_allowed_error`: the result is then only a
+    /// lower bound of the error.
     #[expect(clippy::too_many_arguments)]
     fn max_error<const A: u8, const M: u8>(
         &mut self,
@@ -1923,6 +2361,7 @@ impl<'a> QuantizationContext<'a> {
         let indices = self
             .database
             .find_cache_entries(transform_index_being_optimized, bit_rates);
+        // `None` is the identity
         let measured_index = (transform_index_being_optimized != transform_index_to_measure)
             .then_some(transform_index_to_measure);
         let chain_child = (chain_child_index != INVALID_TRACK_INDEX).then_some(chain_child_index);
@@ -1931,6 +2370,7 @@ impl<'a> QuantizationContext<'a> {
         let mut max_error_sq = 0.0_f32;
         let max_allowed_error_sq = max_allowed_error * max_allowed_error;
         for sample_index in 0..env.num_samples {
+            // Sample our streams and calculate the error
             let local = env.lossy_local(
                 &mut self.database,
                 transform_index_being_optimized,
@@ -1942,6 +2382,9 @@ impl<'a> QuantizationContext<'a> {
             );
             let pose = sample_index as usize * n..(sample_index as usize + 1) * n;
             let cached_pose = &cached_lossy[pose.clone()];
+            // Use our local transform being optimized and convert the transform to measure into
+            // object space
+            // result = measured_to_transform * transform_being_optimized * transform_to_root
             let measured_to_root_raw =
                 &object_raw[pose.start + transform_index_to_measure as usize];
             let parent_to_root =
@@ -1957,6 +2400,8 @@ impl<'a> QuantizationContext<'a> {
                     measured_to_root_raw,
                 )
             } else {
+                // The cached transforms of the chain hold local space transforms, we multiply them
+                // one by one
                 policy.measure_chain(
                     shell_distance,
                     &local,
@@ -1975,7 +2420,13 @@ impl<'a> QuantizationContext<'a> {
         scalar::sqrt(max_error_sq)
     }
 
-    /// `update_cached_transforms_v2`
+    /// `update_cached_transforms_v2`: updates the cached transforms after we select the bit rate of
+    /// the transform being optimized.
+    ///
+    /// When the policy uses the cache, we combine the transform being optimized with the cached
+    /// transform of each critical transform. Otherwise, the cached transform of the transform being
+    /// optimized holds its local space transform. `critical_chain_child_indices` holds the chain
+    /// child of each critical transform when the policy needs it, see `mesh_rotation_offset`.
     #[expect(clippy::too_many_arguments)]
     #[expect(
         clippy::excessive_nesting,
@@ -2013,6 +2464,9 @@ impl<'a> QuantizationContext<'a> {
                 &mut cached_lossy[sample_index as usize * n..(sample_index as usize + 1) * n];
             let local = policy.convert(&local);
             if needs_chain_child {
+                // The new cached transform of a critical transform uses the cached transform of its
+                // chain child. We update the chain children last: the children of the transform
+                // being optimized, then the transform itself
                 for pass_index in 0..3 {
                     for (&critical_transform_index, &chain_child_index) in
                         critical_transform_indices
@@ -2042,6 +2496,8 @@ impl<'a> QuantizationContext<'a> {
                     }
                 }
             } else if uses_cache {
+                // Our cached transforms contain the combined measured_to_transform from some parent
+                // transform in the chain up to the transform we measure (e.g. leaf)
                 for &critical_transform_index in critical_transform_indices {
                     policy.update_cached(
                         &local,
@@ -2052,13 +2508,16 @@ impl<'a> QuantizationContext<'a> {
                     );
                 }
             } else {
+                // Without the cache, our cached transforms after optimization contain the local
+                // space transform
                 cached_pose[transform_index_being_optimized as usize] = local;
             }
             sample_indexf += 1.0;
         }
     }
 
-    /// `quantize_all_streams`
+    /// `quantize_all_streams`: quantizes the streams of a segment with the bit rates of
+    /// `find_optimal_bit_rates`. Default tracks aren't quantized.
     pub fn quantize_all_streams(&self, clip: &mut ClipContext, segment_index: usize) {
         let settings = self.settings;
         let has_scale = clip.has_scale;
@@ -2072,6 +2531,8 @@ impl<'a> QuantizationContext<'a> {
             if !bone_stream.is_rotation_default {
                 if settings.rotation_format.is_variable() {
                     bone_stream.rotations = if bone_stream.is_rotation_constant {
+                        // If our format is variable, we keep them fixed at the highest bit rate in
+                        // the variant
                         let highest = settings.rotation_format.variant().highest_precision();
                         quantize_fixed_rotation_stream(&bone_stream.rotations, highest)
                     } else {
@@ -2104,6 +2565,8 @@ impl<'a> QuantizationContext<'a> {
                     )
                 } else {
                     let format = if bone_stream.is_translation_constant {
+                        // Constant translation tracks store the remaining sample with full
+                        // precision
                         VectorFormat::Vector3fFull
                     } else {
                         settings.translation_format
@@ -2124,6 +2587,7 @@ impl<'a> QuantizationContext<'a> {
                         )
                     } else {
                         let format = if bone_stream.is_scale_constant {
+                            // Constant scale tracks store the remaining sample with full precision
                             VectorFormat::Vector3fFull
                         } else {
                             settings.scale_format
@@ -2143,7 +2607,8 @@ const fn packed_rotation_size(format: RotationFormat) -> u32 {
     }
 }
 
-/// `quantize_fixed_rotation_stream`
+/// `quantize_fixed_rotation_stream`: packs a stream with a full precision format. We expect all our
+/// samples to have the same width of 16 bytes.
 fn quantize_fixed_rotation_stream(
     raw_stream: &TrackStream,
     rotation_format: RotationFormat,
@@ -2161,6 +2626,8 @@ fn quantize_fixed_rotation_stream(
         let out = quantized.raw_sample_bytes_mut(sample_index);
         match rotation_format {
             RotationFormat::QuatfFull => pack_vector4_128(rotation, out),
+            // With `QuatfDropLargestFull`, the sample holds the index of its dropped component in
+            // bit 30 of [x] and [y]
             RotationFormat::QuatfDropWFull | RotationFormat::QuatfDropLargestFull => {
                 pack_vector3_96(rotation, out);
             }
@@ -2170,7 +2637,9 @@ fn quantize_fixed_rotation_stream(
     quantized
 }
 
-/// `quantize_variable_rotation_stream`
+/// `quantize_variable_rotation_stream`: packs a stream at a bit rate. The samples of the lossy
+/// track are normalized and relative to the segment, the raw track has the samples of the whole
+/// clip.
 fn quantize_variable_rotation_stream(
     lossy_track: &TransformStreams,
     raw_track: &TransformStreams,
@@ -2222,7 +2691,8 @@ fn quantize_variable_rotation_stream(
     quantized
 }
 
-/// `quantize_fixed_translation_stream` and `quantize_fixed_scale_stream`
+/// `quantize_fixed_translation_stream` and `quantize_fixed_scale_stream`: like
+/// `quantize_fixed_rotation_stream`.
 fn quantize_fixed_vector_stream(raw_stream: &TrackStream, format: VectorFormat) -> TrackStream {
     let num_samples = raw_stream.num_samples;
     let sample_size = if format == VectorFormat::Vector3fFull {
@@ -2246,7 +2716,8 @@ fn quantize_fixed_vector_stream(raw_stream: &TrackStream, format: VectorFormat) 
     quantized
 }
 
-/// `quantize_variable_translation_stream` and `quantize_variable_scale_stream`
+/// `quantize_variable_translation_stream` and `quantize_variable_scale_stream`: like
+/// `quantize_variable_rotation_stream`.
 fn quantize_variable_vector_stream(
     lossy_stream: &TrackStream,
     raw_stream: &TrackStream,
@@ -2305,6 +2776,8 @@ pub fn quantize_streams(
     let mut context =
         QuantizationContext::new(clip, raw_clip, space_context, error_metric, settings);
     for segment_index in 0..clip.segments.len() {
+        // If we use a variable bit rate, run our optimization algorithm to find the optimal bit
+        // rates
         if is_any_variable {
             context.find_optimal_bit_rates(clip, segment_index);
         }
@@ -2313,6 +2786,7 @@ pub fn quantize_streams(
             let contributing_error = context.find_contributing_error(clip, segment_index);
             clip.segments[segment_index].contributing_error = contributing_error;
         }
+        // Quantize our streams now that we found the optimal bit rates
         context.quantize_all_streams(clip, segment_index);
         bit_rates_per_segment.push(context.bit_rates().to_vec());
     }
@@ -2324,11 +2798,55 @@ pub fn quantize_streams(
 }
 
 // Contributing error: `find_contributing_error_impl`, `contributing_error_v2_t` and `sort_contributing_error`
+//
+// Partitioning is done in two phases: calculating the error contribution for every frame and a
+// global optimization pass.
+//
+// Phase 1:
+//
+// For every clip we compress, when requested, we calculate the contributing error of every frame
+// and store it in optional metadata. Later this metadata is used to create a database.
+//
+// To calculate the contributing error, we iterate over every segment. For every frame we can remove
+// (e.g. not first/last of clip/segment), calculate the resulting error of every frame between the
+// remaining frames. For example, say we have frame 0, 1, 2, 3, and 4. We first try removing frame 1
+// and calculate the error. We repeat this for frame 2 and 3 individually. The frame with the lowest
+// error is the least important one and can be removed first. Suppose it is frame 1, we'll append in
+// the metadata for that segment that the first frame to remove is frame 1 and the contributing
+// error we just calculated.
+//
+// We then loop again over every frame we can remove. We'll try removing frame 2 by measuring the
+// error at frame 1 and 2 once it is removed (by interpolating between frame 0 and 3). The resulting
+// error is the largest error of every frame we test. And we then try removing frame 3 on its own.
+// Once we have a contributing error for frame 2 and 3, we again pick the lowest and append it to
+// our segment metadata. We repeat this until every frame has been sorted. Each segment is processed
+// individually.
+//
+// This metadata is stored at the end of the clip.
+//
+// Phase 2:
+//
+// `build_database` takes a list of compressed clips as inputs and outputs a list of compressed
+// clips as well as a new database. Every input clip must contain the metadata from phase 1.
+//
+// Using our tier distribution information, we can calculate how many frames we have that can be
+// moved to the database and how many each tier will contain. We then start with the highest tier
+// (tier 2) which will contain the least important frames. These frames contribute the least to our
+// accuracy (they have the lowest contributing error as calculated in phase 1). For every tier, we
+// iterate over every clip/segment and find the lowest contributing error. Once we found it, we
+// assign it to our tier until the tier is full. Repeat for every tier.
+//
+// This is thus a globally optimal process. If we wish to retain the 20% most important frames in
+// tier 0 (our compressed clips) and 80% in the database, we can. Some clips might see more than 80%
+// of their frames moved to the database while others might see less.
 
 impl QuantizationContext<'_> {
-    /// `find_contributing_error_v2`: the order in which we strip the keyframes of a segment, and the error that
-    /// each keyframe contributes. We always measure with the policy with scale, to ensure that when we strip
-    /// keyframes based on the measured error the resulting clip error remains consistent.
+    /// `find_contributing_error_v2`: the order in which we strip the keyframes of a segment, and
+    /// the error that each keyframe contributes.
+    ///
+    /// We always measure with the policy with scale, to ensure that when we strip keyframes based
+    /// on the measured error the resulting clip error remains consistent. Without scale in the clip
+    /// and in the additive base, the runtime error metric selects the policy without scale.
     pub fn find_contributing_error(
         &mut self,
         clip: &ClipContext,
@@ -2342,6 +2860,9 @@ impl QuantizationContext<'_> {
         )
     }
 
+    /// `find_contributing_error_impl`, with the pose error of `contributing_error_v2_t`: it
+    /// measures the error of the interpolated lossy poses with a policy of the bit rate search. A
+    /// segment has no more than 32 samples.
     #[expect(
         clippy::excessive_nesting,
         reason = "hot loops of the bit rate search, kept in the shape of the C++ code they port"
@@ -2374,14 +2895,18 @@ impl QuantizationContext<'_> {
         let mut segment_needs_scale_clamp = false;
         for sample_index in 0..num_frames {
             let clip_sample_index = segment_sample_start_index + sample_index;
+            // The sample time is calculated from the full clip duration to be consistent with
+            // decompression
             let sample_time = scalar_min(clip_sample_index as f32 / sample_rate, clip_duration);
             let pose = sample_index as usize * n..(sample_index as usize + 1) * n;
+            // In local space
             sample_streams(
                 self.raw_clip,
                 sample_time,
                 &mut self.local_raw[pose.clone()],
             );
             if has_additive_base {
+                // Apply our additives onto our base, before the conversion
                 for transform_index in 0..num_transforms {
                     let i = pose.start + transform_index as usize;
                     self.local_raw[i] = self.space_context.apply_base(
@@ -2391,6 +2916,7 @@ impl QuantizationContext<'_> {
                     );
                 }
             }
+            // Test if a raw scale is below the scale floor of its transform
             if clip_needs_scale_clamp && !segment_needs_scale_clamp {
                 for transform_index in 0..n {
                     let shell = &clip_shell_metadata[transform_index];
@@ -2469,9 +2995,12 @@ impl QuantizationContext<'_> {
             vec![KeyframeStrippingMetadata::default(); num_frames as usize];
         let segment_index_u32 = segment.segment_index;
         let mut frames_retained = u32::MAX; // By default, every frame is present
+        // A frame is retained when its bit is set, the first frame is the most significant bit
         let is_retained = |frames: u32, frame_index: u32| (frames & (1 << (31 - frame_index))) != 0;
 
         // First and last frame of the segment cannot be removed and thus contribute infinite error
+        // We could retain only the first/last frames of the clip instead but it would mean
+        // interpolating with a frame from the previous/next segments
         contributing_error[0] =
             KeyframeStrippingMetadata::new(0, segment_index_u32, u32::MAX, f32::INFINITY, false);
         contributing_error[num_frames as usize - 1] = KeyframeStrippingMetadata::new(
@@ -2511,14 +3040,20 @@ impl QuantizationContext<'_> {
             );
 
             // Calculate how much error each frame contributes as we remove them, skip the first and last
+            // We could cache the contributing error and only invalidate it when we remove a frame
             for frame_index in 1..num_frames - 1 {
+                // We'll attempt to remove the current frame if it hasn't been removed already
                 if !is_retained(frames_retained, frame_index) {
                     continue; // This frame has already been removed, skip it
                 }
+                // Find the first frame before the current one that is retained, it'll be our
+                // interpolation start point
                 let mut interp_start_frame_index = frame_index - 1;
                 while !is_retained(frames_retained, interp_start_frame_index) {
                     interp_start_frame_index -= 1;
                 }
+                // Find the first frame after the current one that is retained, it'll be our
+                // interpolation end point
                 let mut interp_end_frame_index = frame_index + 1;
                 while !is_retained(frames_retained, interp_end_frame_index) {
                     interp_end_frame_index += 1;
@@ -2533,6 +3068,8 @@ impl QuantizationContext<'_> {
                     (interp_end_frame_index + segment_sample_start_index) as f32 / sample_rate,
                     clip_duration,
                 );
+                // We'll calculate the resulting error on every frame already removed that lives in
+                // between the remaining two interpolation frames
                 for transform_index in 0..num_transforms {
                     let ti = transform_index as usize;
                     lossy_transforms_start[ti] = self.database.sample(
@@ -2587,6 +3124,7 @@ impl QuantizationContext<'_> {
 
                     // contributing_error_v2_t::measure
                     let clip_sample_index = segment_sample_start_index + interp_frame_index;
+                    // Apply our additives onto our base, before the conversion
                     if has_additive_base {
                         for transform_index in 0..num_transforms {
                             let ti = transform_index as usize;
@@ -2654,6 +3192,10 @@ impl QuantizationContext<'_> {
                     scalar::sqrt(max_contributing_error_sq) * playback_scale;
 
                 // If our current frame's contributing error is lowest, it is the best candidate for removal
+                // If our best error is infinite, we assign it anyway in case we cannot remove any
+                // more keyframes. A later keyframe may end up replacing us but if it isn't the
+                // case, the keyframe will be retained as is the case for those with infinite error
+                // (such as the first/last of a segment) are never removed.
                 if max_contributing_errorf < best_error.stripping_error
                     || best_error.keyframe_index == u32::MAX
                 {
@@ -2672,14 +3214,17 @@ impl QuantizationContext<'_> {
             frames_retained &= !(1 << (31 - best_error.keyframe_index));
         }
 
-        // Sort them by the order they should be stripped from this segment
+        // We found the contributing error for every keyframe, sort them by the order they should be
+        // stripped from this segment
         // `std::sort` uses an insertion sort with 32 entries or less: it is stable, like `sort_by_key`
         contributing_error.sort_by_key(|entry| entry.stripping_index);
         contributing_error
     }
 }
 
-/// `sort_contributing_error`: the stripping order relative to the whole clip.
+/// `sort_contributing_error`: the stripping order relative to the whole clip. Now that every
+/// segment has been populated, the stripping order is relative to each segment, we need it to be
+/// relative to the whole clip.
 fn sort_contributing_error(clip: &mut ClipContext) {
     let num_samples = clip.num_samples;
     let num_segments = clip.segments.len();
@@ -2692,8 +3237,9 @@ fn sort_contributing_error(clip: &mut ClipContext) {
             if segment_strip_index >= segment.num_samples {
                 continue; // We've stripped every keyframe from this segment
             }
-            // We use <= because if the stripping error is the same, the order in which we remove keyframes
-            // doesn't matter
+            // We use <= because if the stripping error is the same, the order in which we remove
+            // keyframes doesn't matter and once all keyframes that can be stripped have been
+            // removed, only the boundary keyframes will remain and we'll match here with infinity.
             if segment.contributing_error[segment_strip_index as usize].stripping_error
                 <= best_error.stripping_error
             {
@@ -2942,11 +3488,16 @@ mod tests {
         }
     }
 
+    /// Test is slow, split it into two parts, second highest bit rate on its own. Highest bit rate
+    /// is full precision `f32`, it uses a different function.
+    ///
+    /// Tests every possible input up to second highest bit rate.
     #[test]
     fn unpack_scalarf_uxx_unsafe_part0() {
         test_unpack_scalarf_uxx_unsafe(1..HIGHEST_BIT_RATE - 1);
     }
 
+    /// Tests every possible input for second highest bit rate.
     #[test]
     fn unpack_scalarf_uxx_unsafe_part1() {
         test_unpack_scalarf_uxx_unsafe(HIGHEST_BIT_RATE - 1..HIGHEST_BIT_RATE);
@@ -3060,11 +3611,16 @@ mod tests {
         }
     }
 
+    /// Test is slow, split it into two parts, second highest bit rate on its own. Highest bit rate
+    /// is full precision `f32`, it uses a different function.
+    ///
+    /// Tests every possible input up to second highest bit rate.
     #[test]
     fn pack_vector3_xx_part0() {
         test_pack_vector3_xx(1..HIGHEST_BIT_RATE - 1);
     }
 
+    /// Tests every possible input for second highest bit rate.
     #[test]
     fn pack_vector3_xx_part1() {
         test_pack_vector3_xx(HIGHEST_BIT_RATE - 1..HIGHEST_BIT_RATE);
@@ -3124,11 +3680,16 @@ mod tests {
         }
     }
 
+    /// Test is slow, split it into two parts, the two highest bit rates on their own.
+    ///
+    /// Tests every possible input up to second highest bit rate.
     #[test]
     fn unpack_vector3_mixed_part0() {
         test_unpack_vector3_mixed(1..HIGHEST_BIT_RATE - 1);
     }
 
+    /// Tests every possible input for the second highest bit rate, and the same values with the
+    /// highest one.
     #[test]
     fn unpack_vector3_mixed_part1() {
         test_unpack_vector3_mixed(HIGHEST_BIT_RATE - 1..HIGHEST_BIT_RATE + 1);
@@ -3160,11 +3721,16 @@ mod tests {
         }
     }
 
+    /// Test is slow, split it into two parts, second highest bit rate on its own. Highest bit rate
+    /// is full precision `f32`, it uses a different function.
+    ///
+    /// Tests every possible input up to second highest bit rate.
     #[test]
     fn pack_vector4_xx_part0() {
         test_pack_vector4_xx(1..HIGHEST_BIT_RATE - 1);
     }
 
+    /// Tests every possible input for second highest bit rate.
     #[test]
     fn pack_vector4_xx_part1() {
         test_pack_vector4_xx(HIGHEST_BIT_RATE - 1..HIGHEST_BIT_RATE);
@@ -3212,11 +3778,16 @@ mod tests {
         }
     }
 
+    /// Test is slow, split it into two parts, second highest bit rate on its own. Highest bit rate
+    /// is full precision `f32`, it uses a different function.
+    ///
+    /// Tests every possible input up to second highest bit rate.
     #[test]
     fn pack_vector2_xx_part0() {
         test_pack_vector2_xx(1..HIGHEST_BIT_RATE - 1);
     }
 
+    /// Tests every possible input for second highest bit rate.
     #[test]
     fn pack_vector2_xx_part1() {
         test_pack_vector2_xx(HIGHEST_BIT_RATE - 1..HIGHEST_BIT_RATE);

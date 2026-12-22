@@ -38,7 +38,18 @@ impl core::fmt::Display for CompressError {
 
 impl core::error::Error for CompressError {}
 
-/// `compress_track_list`: compresses raw tracks into the bytes of `compressed_tracks`.
+/// `compress_track_list`: compresses raw tracks with uniform sampling into the bytes of
+/// `compressed_tracks`.
+///
+/// This compression algorithm is the simplest by far and as such it offers the fastest compression
+/// and decompression. Every sample is retained, unless the settings strip keyframes or optimize
+/// loops, and every track has the same number of samples playing back at the same sample rate. This
+/// means that when we sample at a particular time within the clip, we can trivially calculate the
+/// offsets required to read the desired data. All the data is sorted in order to ensure all reads
+/// are as contiguous as possible for optimal cache locality during decompression.
+///
+/// Compression measures the error of transform tracks in their transform space, see
+/// [`TrackArray::transform_space`].
 ///
 /// # Errors
 /// When the track list or settings are invalid, or when some samples are not finite.
@@ -57,6 +68,10 @@ pub fn compress_track_list(
 
 /// `compress_track_list` with a `transform_base_desc_t`: compresses transform tracks with the base
 /// of an additive clip, or a clip in mesh space.
+///
+/// Compression combines each sample with the base, in the transform space of the track array (see
+/// [`TrackArray::transform_space`]), then it measures the error in object space. See
+/// [`TransformBase`]. [`compress_track_list`] compresses transform tracks without a base.
 ///
 /// # Errors
 /// When the track list, the base or the settings are invalid, or when some samples are not finite.

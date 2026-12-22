@@ -5,57 +5,68 @@
 //! Port of `acl/core/bit_manip_utils.h`.
 //!
 //! The Rust intrinsics compile to `popcnt`, `lzcnt`/`bsr`, `tzcnt`/`bsf`, and `andn` when the
-//! target supports them, as the C++ code does.
+//! target supports them, as the C++ code does. x86-64-v2 (SSE4.2) has `popcnt`, but only x86-64-v3
+//! (AVX2) has `lzcnt`, `tzcnt` and `andn`.
 #![expect(
     clippy::inline_always,
     reason = "hot path: mirrors the C++ forced inlining; without it the compiler may not inline across the decompression and bit rate search loops"
 )]
 
+/// Counts the number of `1` bits (aka: pop-count).
 #[inline(always)]
 pub const fn count_set_bits_u8(value: u8) -> u8 {
     value.count_ones() as u8
 }
 
+/// Counts the number of `1` bits (aka: pop-count).
 #[inline(always)]
 pub const fn count_set_bits_u16(value: u16) -> u16 {
     value.count_ones() as u16
 }
 
+/// Counts the number of `1` bits (aka: pop-count).
 #[inline(always)]
 pub const fn count_set_bits(value: u32) -> u32 {
     value.count_ones()
 }
 
+/// Counts the number of `1` bits (aka: pop-count).
 #[inline(always)]
 pub const fn count_set_bits_u64(value: u64) -> u64 {
     value.count_ones() as u64
 }
 
+/// Starting at the MSB, counts the number of leading zeros. The result is 32 when `value` is 0.
 #[inline(always)]
 pub const fn count_leading_zeros(value: u32) -> u32 {
     value.leading_zeros()
 }
 
+/// Starting at the MSB, counts the number of leading zeros. The result is 64 when `value` is 0.
 #[inline(always)]
 pub const fn count_leading_zeros_u64(value: u64) -> u64 {
     value.leading_zeros() as u64
 }
 
+/// Starting at the LSB, counts the number of trailing zeros. The result is 32 when `value` is 0.
 #[inline(always)]
 pub const fn count_trailing_zeros(value: u32) -> u32 {
     value.trailing_zeros()
 }
 
+/// Starting at the LSB, counts the number of trailing zeros. The result is 64 when `value` is 0.
 #[inline(always)]
 pub const fn count_trailing_zeros_u64(value: u64) -> u64 {
     value.trailing_zeros() as u64
 }
 
+/// Rotates the bits left by some amount. The C++ code asserts that `num_bits` is below 32.
 #[inline(always)]
 pub const fn rotate_bits_left(value: u32, num_bits: u32) -> u32 {
     value.rotate_left(num_bits)
 }
 
+/// Rotates the bits right by some amount. The C++ code asserts that `num_bits` is below 32.
 #[inline(always)]
 pub const fn rotate_bits_right(value: u32, num_bits: u32) -> u32 {
     value.rotate_right(num_bits)

@@ -72,7 +72,8 @@ fn memcpy_bits(
     }
 }
 
-/// `create_output_track_mapping`: the input index of each output track.
+/// `create_output_track_mapping`: the input index of each output track. The tracks without an
+/// output index are stripped from the output.
 fn create_output_track_mapping(track_list: &TrackArray) -> Vec<u32> {
     let num_output_tracks = track_list
         .tracks()
@@ -89,10 +90,12 @@ fn create_output_track_mapping(track_list: &TrackArray) -> Vec<u32> {
     output_indices
 }
 
-/// `has_trivial_default_values`
+/// `has_trivial_default_values`: whether the default value of each sub-track is the identity.
 fn has_trivial_default_values(track_list: &TrackArray, clip: &ClipContext) -> bool {
     let default_scale = clip.default_scale;
+    // A VQ track has no scale, its default value uses this scale
     let vq_scale = Vector4f::splat(default_scale);
+    // Additive clips and regular clips can have zero/one scale and be trivial
     let mut all_scales_zero = true;
     let mut all_scales_one = true;
     let near_equal3 = |v: Vector4f, value: f32| {
@@ -105,9 +108,11 @@ fn has_trivial_default_values(track_list: &TrackArray, clip: &ClipContext) -> bo
         // positive below it, and min(NaN, 1) is 1, so this is |w| >= 1 or NaN.
         let abs_w = desc.default_value.rotation.to_vector().w().abs();
         if abs_w < 1.0 {
+            // Not the identity
             return false;
         }
         if !near_equal3(desc.default_value.translation, 0.0) {
+            // Not zero
             return false;
         }
         all_scales_zero &= near_equal3(desc.default_value.scale, 0.0);
@@ -131,6 +136,11 @@ fn packed_sample_size(stream: &TrackStream, is_rotation: bool) -> u32 {
     }
 }
 
+/// `get_scale_packed_sample_size`: returns the size in bytes of a constant or full precision scale
+/// sample in the compressed tracks.
+///
+/// A uniform scale (vqsf) stores only its X component. The compressor keeps the same value in
+/// `[xyz]`.
 fn scale_packed_sample_size(clip: &ClipContext, stream: &TrackStream) -> u32 {
     if clip.has_uniform_scale {
         4
@@ -142,8 +152,10 @@ fn scale_packed_sample_size(clip: &ClipContext, stream: &TrackStream) -> u32 {
 /// `get_constant_data_size`
 fn constant_data_size(clip: &ClipContext) -> u32 {
     let mut size = 0;
+    // Only use the first segment, it contains the necessary information
     for bone_stream in &clip.segments[0].bone_streams {
         if bone_stream.output_index == INVALID_TRACK_INDEX {
+            // Stripped
             continue;
         }
         if !bone_stream.is_rotation_default && bone_stream.is_rotation_constant {
@@ -162,8 +174,10 @@ fn constant_data_size(clip: &ClipContext) -> u32 {
 /// `get_num_constant_samples`
 fn num_constant_samples(clip: &ClipContext) -> [u32; 3] {
     let mut counts = [0; 3];
+    // Only use the first segment, it contains the necessary information
     for bone_stream in &clip.segments[0].bone_streams {
         if bone_stream.output_index == INVALID_TRACK_INDEX {
+            // Stripped
             continue;
         }
         counts[0] +=
@@ -191,13 +205,15 @@ fn num_animated_sub_tracks(segment: &SegmentContext) -> [u32; 3] {
     counts
 }
 
-/// `get_format_per_track_data_size`: also the number of animated variable sub-tracks, padded.
+/// `get_format_per_track_data_size`: also the number of animated variable sub-tracks, padded (1
+/// byte per sub-track).
 fn format_per_track_data_size(clip: &ClipContext, settings: &CompressionSettings) -> u32 {
     let is_rotation_variable = settings.rotation_format.is_variable();
     let is_translation_variable = settings.translation_format.is_variable();
     let is_scale_variable = settings.scale_format.is_variable();
     let mut size = 0;
     let mut num_animated_variable_rotations = 0;
+    // Only use the first segment, it contains the necessary information
     for bone_stream in &clip.segments[0].bone_streams {
         if bone_stream.is_stripped_from_output() {
             continue;
@@ -209,6 +225,7 @@ fn format_per_track_data_size(clip: &ClipContext, settings: &CompressionSettings
         size += u32::from(!bone_stream.is_translation_constant && is_translation_variable);
         size += u32::from(!bone_stream.is_scale_constant && is_scale_variable);
     }
+    // Rotations are padded for alignment
     let num_partial_rotations = num_animated_variable_rotations % 4;
     if num_partial_rotations != 0 {
         size += 4 - num_partial_rotations;
@@ -225,6 +242,11 @@ enum SubTrackType {
 }
 
 /// `animated_group_writer`: the animated sub-tracks that pass the filter, in groups of up to 4.
+///
+/// Data is ordered in groups of 4 animated sub-tracks (e.g rot0, rot1, rot2, rot3). Groups are
+/// sorted per sub-track type. All rotation groups come first followed by translations then scales.
+/// The last group of each sub-track may or may not have padding. The last group might be less than
+/// 4 sub-tracks.
 fn animated_groups(
     segment: &SegmentContext,
     has_scale: bool,
@@ -255,7 +277,10 @@ fn animated_groups(
     groups
 }
 
-/// `calculate_animated_data_size`
+/// `calculate_animated_data_size`: the size of an animated pose and of the animated data of each
+/// segment.
+///
+/// The number of components is 3 with a vector3 or a rotation, or 1 with a uniform scale.
 fn calculate_animated_data_size(clip: &mut ClipContext, output_bone_mapping: &[u32]) {
     let num_scale_components = if clip.has_uniform_scale { 1 } else { 3 };
     let stream_bits = |stream: &TrackStream, num_components: u32, is_rotation: bool| {
@@ -291,12 +316,16 @@ fn calculate_animated_data_size(clip: &mut ClipContext, output_bone_mapping: &[u
     }
 }
 
-/// `write_packed_sub_track_types`
+/// `write_packed_sub_track_types`: each sub-track is 2 bits packed within a 32 bit entry.
+///
+/// All rotation types come first, followed by all translation types, and with scale types at the
+/// end when present. A sub-track type never shares its last entry with the next type.
 fn write_packed_sub_track_types(
     clip: &ClipContext,
     out: &mut [u8],
     output_bone_mapping: &[u32],
 ) -> u32 {
+    // Only use the first segment, it contains the necessary information
     let segment = &clip.segments[0];
     let mut entries: Vec<u32> = Vec::new();
     let mut write_types = |packed_type: &dyn Fn(u32) -> u32| {
@@ -310,22 +339,28 @@ fn write_packed_sub_track_types(
     };
     let classify = |is_default: bool, is_constant: bool| {
         if is_default {
+            // Default
             0
         } else if is_constant {
+            // Constant
             1
         } else {
+            // Animated
             2
         }
     };
+    // Write rotations
     write_types(&|bone| {
         let s = &segment.bone_streams[bone as usize];
         classify(s.is_rotation_default, s.is_rotation_constant)
     });
+    // Write translations
     write_types(&|bone| {
         let s = &segment.bone_streams[bone as usize];
         classify(s.is_translation_default, s.is_translation_constant)
     });
     if clip.has_scale {
+        // Write scales
         write_types(&|bone| {
             let s = &segment.bone_streams[bone as usize];
             classify(s.is_scale_default, s.is_scale_constant)
@@ -344,12 +379,16 @@ fn write_constant_track_data(
     out: &mut [u8],
     output_bone_mapping: &[u32],
 ) -> u32 {
+    // Only use the first segment, it contains the necessary information
     let segment = &clip.segments[0];
     let mut offset = 0;
     let mut write = |out: &mut [u8], bytes: &[u8]| {
         out[offset..offset + bytes.len()].copy_from_slice(bytes);
         offset += bytes.len();
     };
+    // If our rotation format drops a component, we swizzle the data to store XXXX, YYYY, ZZZZ
+    // With a drop largest format, bit 30 of [x] and [y] holds the index of the dropped component,
+    // see `encode_dropped_component_in_floats`
     let swizzle_rotations = rotation_format.variant() != RotationVariant::Quat;
     let mut swizzle: Vec<[f32; 3]> = Vec::with_capacity(4);
     let flush =
@@ -361,6 +400,7 @@ fn write_constant_track_data(
             }
             swizzle.clear();
         };
+    // Write rotations first
     for &bone_index in output_bone_mapping {
         let bone_stream = &segment.bone_streams[bone_index as usize];
         if bone_stream.is_rotation_default || !bone_stream.is_rotation_constant {
@@ -380,6 +420,7 @@ fn write_constant_track_data(
     if swizzle_rotations && !swizzle.is_empty() {
         flush(out, &mut swizzle, &mut write);
     }
+    // Next, write translations
     for &bone_index in output_bone_mapping {
         let bone_stream = &segment.bone_streams[bone_index as usize];
         if !bone_stream.is_translation_default && bone_stream.is_translation_constant {
@@ -387,11 +428,13 @@ fn write_constant_track_data(
             write(out, &bone_stream.translations.raw_sample_bytes(0)[..size]);
         }
     }
+    // Finally, write scales
     if clip.has_scale {
         for &bone_index in output_bone_mapping {
             let bone_stream = &segment.bone_streams[bone_index as usize];
             if !bone_stream.is_scale_default && bone_stream.is_scale_constant {
                 let size = if clip.has_uniform_scale {
+                    // A uniform scale stores only its X component
                     4
                 } else {
                     bone_stream.scales.sample_size as usize
@@ -410,13 +453,15 @@ fn put_f32s(out: &mut [u8], offset: &mut usize, values: impl IntoIterator<Item =
     }
 }
 
-/// `write_clip_range_data`
+/// `write_clip_range_data`: the minimum and the extent of each animated sub-track, in the order of
+/// [`animated_groups`].
 fn write_clip_range_data(
     clip: &ClipContext,
     range_reduction: RangeReduction,
     out: &mut [u8],
     output_bone_mapping: &[u32],
 ) -> u32 {
+    // Only use the first segment, it contains the necessary information
     let segment = &clip.segments[0];
     // The same for every track; without tracks, nothing is written (C++ reads past the end and ignores it)
     let rotation_format = segment
@@ -448,6 +493,9 @@ fn write_clip_range_data(
         };
         match group_type {
             SubTrackType::Rotation => {
+                // 2x float3f or float4f, we swizzle into SOA form:
+                // min.xxxx, min.yyyy, min.zzzz, (min.wwww), extent.xxxx, extent.yyyy, extent.zzzz,
+                // (extent.wwww)
                 let num_components = if rotation_format == RotationFormat::QuatfFull {
                     4
                 } else {
@@ -469,12 +517,14 @@ fn write_clip_range_data(
                 }
             }
             SubTrackType::Scale if clip.has_uniform_scale => {
+                // 2x float, a uniform scale stores only its X component
                 for &bone in &bones {
                     let (min, extent) = range(bone);
                     put_f32s(out, &mut offset, [min[0], extent[0]]);
                 }
             }
             _ => {
+                // 2x float3f
                 for &bone in &bones {
                     let (min, extent) = range(bone);
                     put_f32s(
@@ -499,7 +549,14 @@ fn pack_vector3_u24(vector: Vector4f) -> [u8; 3] {
     ]
 }
 
-/// `write_segment_range_data`
+/// `write_segment_range_data`: the range of each animated sub-track, quantized on 8 bits, in the
+/// order of [`animated_groups`].
+///
+/// ```text
+/// normalized value is between [0.0 .. 1.0]
+/// value = (normalized value * range extent) + range min
+/// normalized value = (value - range min) / range extent
+/// ```
 fn write_segment_range_data(
     segment: &SegmentContext,
     clip: &ClipContext,
@@ -507,6 +564,7 @@ fn write_segment_range_data(
     out: &mut [u8],
     output_bone_mapping: &[u32],
 ) -> u32 {
+    // A uniform scale stores only its X component
     let has_uniform_scale = clip.has_uniform_scale;
     let scale_range_entry_size = if has_uniform_scale { 2 } else { 6 };
     let groups = animated_groups(
@@ -521,6 +579,14 @@ fn write_segment_range_data(
     );
     let mut offset = 0;
     for (group_type, bones) in groups {
+        // For rotations contains: min.xxxx, min.yyyy, min.zzzz, extent.xxxx, extent.yyyy,
+        // extent.zzzz
+        // For trans/scale: min0.xyz, extent0.xyz, min1.xyz, extent1.xyz, min2.xyz, extent2.xyz,
+        // min3.xyz, extent3.xyz
+        // For a uniform scale: min0.x, extent0.x, min1.x, extent1.x, min2.x, extent2.x, min3.x,
+        // extent3.x
+        // To keep decompression simpler, rotations are padded to 4 elements even if the last group
+        // is partial
         let mut group = [0_u8; 24];
         for (group_size, &bone_index) in bones.iter().enumerate() {
             let bone_stream = &segment.bone_streams[bone_index as usize];
@@ -528,11 +594,16 @@ fn write_segment_range_data(
             match group_type {
                 SubTrackType::Rotation => {
                     if is_constant_bit_rate(bone_stream.rotations.bit_rate) {
+                        // The range holds the constant sample, 16 bits per component. Swizzle into
+                        // SOA form:
+                        // sample.x top 8 bits, sample.x bottom 8 bits, then the same for sample.y
+                        // and sample.z
                         let sample = bone_stream.rotations.raw_sample_bytes(0);
                         for (k, byte) in [1, 0, 3, 2, 5, 4].into_iter().enumerate() {
                             group[group_size + k * 4] = sample[byte];
                         }
                     } else {
+                        // Swizzle into SOA form
                         let range = &bone_range.expect("segment range").rotation;
                         let min = pack_vector3_u24(range.min);
                         let extent = pack_vector3_u24(range.extent);
@@ -545,6 +616,7 @@ fn write_segment_range_data(
                 SubTrackType::Scale if has_uniform_scale => {
                     let entry = &mut group[group_size * 2..group_size * 2 + 2];
                     if is_constant_bit_rate(bone_stream.scales.bit_rate) {
+                        // The sample has 16 bits per component, X comes first
                         entry.copy_from_slice(&bone_stream.scales.raw_sample_bytes(0)[..2]);
                     } else {
                         let range = &bone_range.expect("segment range").scale;
@@ -591,7 +663,8 @@ fn write_segment_range_data(
     offset as u32
 }
 
-/// `write_format_per_track_data`
+/// `write_format_per_track_data`: 1 byte per animated variable sub-track, in the order of
+/// [`animated_groups`].
 fn write_format_per_track_data(
     segment: &SegmentContext,
     clip: &ClipContext,
@@ -613,12 +686,16 @@ fn write_format_per_track_data(
     );
     let mut offset = 0;
     for (group_type, bones) in groups {
+        // To keep decompression simpler, rotations are padded to 4 elements even if the last group
+        // is partial
         let mut group = [0_u8; 4];
         for (group_size, &bone_index) in bones.iter().enumerate() {
             let bone_stream = &segment.bone_streams[bone_index as usize];
             let mut encoded_dropped_component = 0;
             let bit_rate = match group_type {
                 SubTrackType::Rotation => {
+                    // With the quatf_drop_largest_variable format, bits [5, 6] hold the index of
+                    // the rotation component that the segment drops
                     if bone_stream.rotations.rotation_format()
                         == RotationFormat::QuatfDropLargestVariable
                     {
@@ -630,6 +707,17 @@ fn write_format_per_track_data(
                 SubTrackType::Translation => bone_stream.translations.bit_rate,
                 SubTrackType::Scale => bone_stream.scales.bit_rate,
             };
+            // We only have 25 bit rates and the largest number of bits is 32 (highest bit rate).
+            // This would require 6 bits to store in the per sub-track metadata but it would leave
+            // most of the entries unused.
+            // Instead, we store the number of bits on 5 bits which has a max value of 31. To do so,
+            // we remap 32 to 31 since that value is unused.
+            // This leaves 3 unused bits in our per sub-track metadata. They are used as follows:
+            //    - Bits [5, 6]: with the quatf_drop_largest_variable format, the index of the
+            //      rotation component that the segment drops, see `encode_dropped_component`. W has
+            //      the value 0.
+            //    - Bit 7: unused, later it can tell if a rotation contains 3 or 4 components (to
+            //      allow mixing full quats in with packed quats)
             let num_bits_value = if bit_rate == HIGHEST_BIT_RATE {
                 31
             } else {
@@ -649,6 +737,11 @@ fn write_format_per_track_data(
 }
 
 /// `write_animated_sample`
+///
+/// `num_components` is 3 with a vector3 or a rotation, or 1 with a uniform scale. A uniform scale
+/// writes only its X component: the X bits come first in a packed sample.
+/// The sample must be animated: with a constant bit rate, our constant sample is stored in the
+/// range information.
 fn write_animated_sample(
     stream: &TrackStream,
     sample_index: u32,
@@ -696,6 +789,10 @@ fn write_animated_sample(
 }
 
 /// `write_animated_track_data`
+///
+/// Data is sorted first by time, second by bone. This ensures that all bones are contiguous in
+/// memory when we sample a particular time. The samples at a particular time are in the order of
+/// [`animated_groups`].
 fn write_animated_track_data(
     segment: &SegmentContext,
     clip: &ClipContext,
@@ -704,6 +801,9 @@ fn write_animated_track_data(
 ) -> u32 {
     let has_stripped_keyframes = clip.has_stripped_keyframes;
     let num_scale_components = if clip.has_uniform_scale { 1 } else { 3 };
+    // We want a group of every animated track
+    // For animated samples, when we have a constant bit rate (bit rate 0), we do not store samples
+    // and as such the group that contains that sub-track won't contain 4 samples
     let groups = animated_groups(segment, clip.has_scale, output_bone_mapping, |_, _| true);
     let mut bit_offset = 0_u64;
     for sample_index in 0..segment.num_samples {
@@ -764,6 +864,7 @@ pub fn compress_transform_track_list(
     transform_base: TransformBase,
 ) -> Result<Vec<u8>, CompressError> {
     let space = track_list.transform_space();
+    // An empty track array has no type, we use vqvf
     let track_type = if track_list.is_empty() {
         TrackType::Vqvf
     } else {
@@ -775,6 +876,7 @@ pub fn compress_transform_track_list(
         .map_err(CompressError::InvalidSettings)?;
 
     let mut transform_base = transform_base;
+    // If we have no additive base, our additive format is always none
     if transform_base.tracks.is_none_or(TrackArray::is_empty) {
         transform_base.format = AdditiveClipFormat::None;
     }
@@ -788,6 +890,7 @@ pub fn compress_transform_track_list(
     // whether the clip has scale, the functions with scale use the selection with scale
     error_metric.set_clip_has_scale(true);
 
+    // Segmenting settings are an implementation detail
     let mut segmenting_settings = SegmentingSettings::default();
     // If we enable database support or keyframe stripping, include the metadata we need
     let mut remove_contributing_error = false;
@@ -798,6 +901,7 @@ pub fn compress_transform_track_list(
         remove_contributing_error = !settings.metadata.include_contributing_error;
         settings.metadata.include_contributing_error = true;
     }
+    // If every track retains full precision, we disable segmenting since it provides no benefit
     let is_any_variable = settings.rotation_format.is_variable()
         || settings.translation_format.is_variable()
         || settings.scale_format.is_variable();
@@ -810,9 +914,12 @@ pub fn compress_transform_track_list(
         segmenting_settings.ideal_num_samples = u32::MAX;
         segmenting_settings.max_num_samples = u32::MAX;
     }
+    // If we want the optional track descriptions, make sure to include the parent track indices
     if settings.metadata.include_track_descriptions {
         settings.metadata.include_parent_track_indices = true;
     }
+    // Variable bit rate tracks need range reduction
+    // Full precision tracks do not need range reduction since samples are stored raw
     let range_reduction = RangeReduction {
         rotations: settings.rotation_format.is_variable(),
         translations: settings.translation_format.is_variable(),
@@ -820,6 +927,9 @@ pub fn compress_transform_track_list(
     };
 
     let additive_format = transform_base.format;
+    // Our default scale is 1.0 if we have no additive base or if we don't use `additive1`,
+    // otherwise it is 0.0
+    // With the `custom` format, the base adapter gives it
     let default_scale = transform_base.default_scale();
     let (mut raw_clip, are_samples_valid) = ClipContext::new(
         track_list,
@@ -857,6 +967,7 @@ pub fn compress_transform_track_list(
     } else {
         None
     };
+    // Sample the base one time, compression reads the base poses from the space context
     let space_context = SpaceContext::new(
         space,
         &transform_base,
@@ -867,17 +978,23 @@ pub fn compress_transform_track_list(
         raw_clip.duration,
     );
 
+    // Clip topology metadata, not specific to clip context
     let topology = Rc::new(ClipTopology::build(track_list, space));
     raw_clip.topology = Rc::clone(&topology);
     lossy_clip.topology = Rc::clone(&topology);
+    // Topology dependent data, not specific to clip context
     let clip_shell_metadata: Rc<[_]> =
         compute_clip_shell_distances(&raw_clip, &space_context).into();
     raw_clip.clip_shell_metadata = Rc::clone(&clip_shell_metadata);
     lossy_clip.clip_shell_metadata = Rc::clone(&clip_shell_metadata);
 
+    // Wrap instead of clamp if we loop
     optimize_looping(&mut lossy_clip, &space_context, &settings, &error_metric);
+    // Convert our rotations if we need to
     convert_rotation_streams(&mut lossy_clip, settings.rotation_format);
+    // Extract our clip ranges now, we need it for compacting the constant streams
     extract_clip_bone_ranges(&mut lossy_clip);
+    // Compact and collapse the constant streams
     compact_constant_streams(
         &mut lossy_clip,
         &space_context,
@@ -885,25 +1002,32 @@ pub fn compress_transform_track_list(
         &settings,
         &error_metric,
     );
+    // With a drop largest rotation format, select the rotation component that each segment drops
     select_dropped_rotation_components(
         &mut lossy_clip,
         segmenting_settings,
         settings.rotation_format,
     );
+    // We now know whether the clip has scale
     error_metric.set_clip_has_scale(lossy_clip.has_scale);
 
     let clip_range_data_size_ = if range_reduction.any() {
+        // Normalize our samples into the clip wide ranges per bone
         normalize_clip_streams(&mut lossy_clip, range_reduction);
         clip_range_data_size(&lossy_clip, range_reduction, settings.rotation_format)
     } else {
         0
     };
     segment_streams(&mut lossy_clip, segmenting_settings);
+    // If we have a single segment, skip segment range reduction since it won't help
     if range_reduction.any() && lossy_clip.segments.len() > 1 {
+        // Extract and fixup our segment wide ranges per bone
         extract_segment_bone_ranges(&mut lossy_clip);
+        // Normalize our samples into the segment wide ranges per bone
         normalize_segment_streams(&mut lossy_clip, range_reduction);
     }
 
+    // Find how many bits we need per sub-track and quantize everything
     quantize_streams(
         &mut lossy_clip,
         &settings,
@@ -914,6 +1038,7 @@ pub fn compress_transform_track_list(
 
     let output_bone_mapping = create_output_track_mapping(track_list);
     let num_output_bones = output_bone_mapping.len() as u32;
+    // Calculate the pose size, we need it to estimate savings when stripping keyframes
     calculate_animated_data_size(&mut lossy_clip, &output_bone_mapping);
 
     // Remove whole keyframes as needed
@@ -922,6 +1047,7 @@ pub fn compress_transform_track_list(
         settings.metadata.include_contributing_error = false;
     }
 
+    // Compression is done! Time to pack things.
     Ok(write_transform_buffer(
         track_list,
         &lossy_clip,
@@ -953,9 +1079,17 @@ fn write_transform_buffer(
     let constant_data_size = constant_data_size(clip);
     let format_per_track_data_size = format_per_track_data_size(clip, settings);
     let num_animated_variable_sub_tracks_padded = format_per_track_data_size;
+    // Calculate how many sub-track packed entries we have
+    // Each sub-track is 2 bits packed within a 32 bit entry
+    // For each sub-track type, we round up to simplify bookkeeping
+    // For example, if we have 3 tracks made up of rotation/translation we'll have one entry for
+    // each with unused padding
+    // All rotation types come first, followed by all translation types, and with scale types at the
+    // end when present
     let num_sub_tracks_per_bone = if clip.has_scale { 3 } else { 2 };
     let num_sub_track_entries = num_output_bones.div_ceil(16) * num_sub_tracks_per_bone;
     let packed_sub_track_buffer_size = num_sub_track_entries * 4;
+    // Adding an extra index at the end to delimit things, the index is always invalid: 0xFFFFFFFF
     let segment_start_indices_size = if num_segments > 1 {
         4 * (num_segments + 1)
     } else {
@@ -968,6 +1102,9 @@ fn write_transform_buffer(
     } as u32;
     let segment_headers_size = segment_header_type_size * num_segments;
 
+    // Per clip data: the headers, the segment start indices, the segment headers, the packed
+    // sub-track types sorted by type, the constant track data and the range data, each aligned to 4
+    // bytes
     let mut buffer_size =
         RAW_BUFFER_HEADER_SIZE + TRACKS_HEADER_SIZE + TRANSFORM_TRACKS_HEADER_SIZE as u32;
     buffer_size = align_to(buffer_size, 4) + segment_start_indices_size;
@@ -975,12 +1112,15 @@ fn write_transform_buffer(
     buffer_size = align_to(buffer_size, 4) + packed_sub_track_buffer_size;
     buffer_size = align_to(buffer_size, 4) + constant_data_size;
     buffer_size = align_to(buffer_size, 4) + clip_range_data_size;
+    // Per segment data: the format per track data, the range data (aligned to 2 bytes) and the
+    // animated track data (aligned to 4 bytes)
     for segment in &clip.segments {
         buffer_size += format_per_track_data_size;
         buffer_size = align_to(buffer_size, 2) + segment.range_data_size;
         buffer_size = align_to(buffer_size, 4) + segment.animated_data_size;
     }
 
+    // Optional metadata
     let metadata = settings.metadata;
     let metadata_start_offset = align_to(buffer_size, 4);
     let list_name = metadata
@@ -1004,6 +1144,7 @@ fn write_transform_buffer(
     metadata_size = align_to(metadata_size, 4) + len(&parents);
     metadata_size = align_to(metadata_size, 4) + len(&descriptions);
     metadata_size = align_to(metadata_size, 4) + len(&contributing_error);
+    // The optional metadata header is last
     if metadata_size != 0 {
         buffer_size = align_to(align_to(buffer_size, 4) + metadata_size, 4)
             + OPTIONAL_METADATA_HEADER_SIZE as u32;
@@ -1012,7 +1153,7 @@ fn write_transform_buffer(
     }
 
     let mut buffer = vec![0_u8; buffer_size as usize];
-    // tracks_header
+    // Write our primary header (tracks_header)
     put_u32(&mut buffer, 8, BufferTag::CompressedTracks as u32);
     buffer[12..14].copy_from_slice(&CompressedTracksVersion::LATEST.0.to_le_bytes());
     buffer[14] = 0; // uniformly sampled
@@ -1047,7 +1188,7 @@ fn write_transform_buffer(
         | (u32::from(metadata_size != 0) << 31);
     put_u32(&mut buffer, 28, misc_packed);
 
-    // transform_tracks_header: the offsets are relative to it
+    // Write our transform tracks header (transform_tracks_header): the offsets are relative to it
     let header = TRANSFORM_HEADER_OFFSET;
     let [
         num_constant_rotations,
@@ -1093,6 +1234,7 @@ fn write_transform_buffer(
             put_u32(&mut buffer, offset, segment.clip_sample_offset);
             offset += 4;
         }
+        // Write our sentinel value
         put_u32(&mut buffer, offset, u32::MAX);
     }
 
@@ -1186,6 +1328,8 @@ fn write_transform_buffer(
         }
     }
 
+    // The optional metadata header is last, its offsets are relative to the start of the compressed
+    // tracks
     if metadata_size != 0 {
         let metadata_header = buffer_size - OPTIONAL_METADATA_HEADER_SIZE as u32;
         let mut offset = metadata_start_offset;
@@ -1215,7 +1359,9 @@ fn write_transform_buffer(
         }
     }
 
+    // Finish the compressed tracks raw buffer header
     put_u32(&mut buffer, 0, buffer_size);
+    // Hash everything but the raw buffer header
     let hash = hash32(&buffer[RAW_BUFFER_HEADER_SIZE as usize..]);
     put_u32(&mut buffer, 4, hash);
     buffer
@@ -1241,6 +1387,7 @@ fn strip_keyframes(clip: &mut ClipContext, settings: &CompressionSettings) {
     }
     let num_keyframes = clip.num_samples;
     let num_segments = clip.segments.len() as u32;
+    // Initialize which keyframes are retained, we'll strip them later
     for segment in &mut clip.segments {
         // `bitset_set_range(0, num_samples, true)`: the most significant bit is the first sample
         segment.hard_keyframes = if segment.num_samples >= 32 {
@@ -1250,6 +1397,12 @@ fn strip_keyframes(clip: &mut ClipContext, settings: &CompressionSettings) {
         };
     }
 
+    // First determine how many we wish to strip based on proportion
+    // A frame is movable if it isn't the first or last frame of a segment
+    // If we have more than 1 frame, we can remove 2 frames per segment
+    // We know that the only way to get a segment with 1 frame is if the whole clip contains a
+    // single frame and thus has one segment
+    // If we have 0 or 1 frame, none are movable
     let num_movable_frames = if num_keyframes >= 2 {
         num_keyframes - num_segments * 2
     } else {
@@ -1257,7 +1410,11 @@ fn strip_keyframes(clip: &mut ClipContext, settings: &CompressionSettings) {
     };
     let contributing_error = &clip.contributing_error;
     let mut num_keyframes_to_strip = 0;
+    // First, we strip the trivial keyframes
     if settings.keyframe_stripping.strip_trivial {
+        // We only strip the ones that have the lowest error
+        // Since the error depends on the order in which keyframes are removed, a trivial keyframe
+        // might only become trivial after another keyframe that isn't trivial is removed.
         while num_keyframes_to_strip < num_movable_frames {
             if !contributing_error[num_keyframes_to_strip as usize].is_keyframe_trivial {
                 break; // Found the first non-trivial keyframe
@@ -1265,6 +1422,11 @@ fn strip_keyframes(clip: &mut ClipContext, settings: &CompressionSettings) {
             num_keyframes_to_strip += 1;
         }
     }
+    // Then scan starting until we find our threshold if its above the proportion
+    // We removed trivial keyframes above, meaning the error should be below our desired threshold
+    // or it's low enough not to matter
+    // Since the error depends on the order in which keyframes are removed, we process the threshold
+    // first as it could decrease
     while num_keyframes_to_strip < num_movable_frames {
         if contributing_error[num_keyframes_to_strip as usize].stripping_error
             > settings.keyframe_stripping.threshold
@@ -1273,10 +1435,13 @@ fn strip_keyframes(clip: &mut ClipContext, settings: &CompressionSettings) {
         }
         num_keyframes_to_strip += 1;
     }
+    // Make sure to at least remove as many as the proportion we want
     let num_proportion_keyframes_to_strip = num_movable_frames
         .min((settings.keyframe_stripping.proportion * num_keyframes as f32) as u32);
     num_keyframes_to_strip = num_keyframes_to_strip.max(num_proportion_keyframes_to_strip);
 
+    // Check if stripping our keyframes actually saves any memory
+    // Stripping requires us to add a small header per segment, we need to offset that cost
     let num_bits_saved: u32 = contributing_error[..num_keyframes_to_strip as usize]
         .iter()
         .map(|entry| clip.segments[entry.segment_index as usize].animated_pose_bit_size)
@@ -1284,15 +1449,18 @@ fn strip_keyframes(clip: &mut ClipContext, settings: &CompressionSettings) {
     let num_bytes_segment_overhead = (STRIPPED_SEGMENT_HEADER_SIZE - SEGMENT_HEADER_SIZE) as u32;
     let num_bytes_stripping_overhead = num_segments * num_bytes_segment_overhead;
     let num_bytes_saved = num_bits_saved / 8; // Round down to a full byte to be conservative
+    // If we don't save enough memory, don't strip anything
     if num_bytes_saved <= num_bytes_stripping_overhead {
         num_keyframes_to_strip = 0;
     }
 
+    // Now that we know how many keyframes to strip, remove them
     for index in 0..num_keyframes_to_strip as usize {
         let entry = clip.contributing_error[index];
         let segment = &mut clip.segments[entry.segment_index as usize];
         let segment_keyframe_index = entry.keyframe_index - segment.clip_sample_offset;
         segment.hard_keyframes &= !(1 << (31 - segment_keyframe_index));
+        // Update how much animated data we have
         let num_stored_samples = segment.hard_keyframes.count_ones();
         let num_animated_data_bits = segment.animated_pose_bit_size * num_stored_samples;
         segment.animated_data_size = align_to(num_animated_data_bits, 8) / 8;

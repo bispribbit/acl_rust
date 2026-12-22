@@ -27,7 +27,7 @@ use acl_core::math::transform::{
 use acl_core::math::{Quatf, Vector4f};
 use acl_core::types::{INVALID_TRACK_INDEX, TrackType};
 
-/// What an SJSON ACL file contains (`sjson_file_type`).
+/// Each type of raw content that an SJSON ACL file might contain (`sjson_file_type`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SjsonFileType {
     Unknown,
@@ -36,8 +36,11 @@ pub enum SjsonFileType {
 }
 
 /// The reasons reading a clip can fail (`clip_reader_error`).
+///
+/// It extends the errors of the SJSON parser.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClipReaderErrorKind {
+    /// An error of the SJSON parser, the other variants are those that the clip reader adds.
     Parser(ParserErrorKind),
     UnsupportedVersion,
     NoParentBoneWithThatName,
@@ -52,6 +55,7 @@ pub enum ClipReaderErrorKind {
 }
 
 impl ClipReaderErrorKind {
+    /// A description of the error.
     pub const fn description(self) -> &'static str {
         match self {
             Self::Parser(kind) => kind.description(),
@@ -116,11 +120,11 @@ impl core::error::Error for ClipReaderError {}
 /// Raw transform tracks (`sjson_raw_clip`).
 #[derive(Clone, Debug, Default)]
 pub struct RawClip {
-    /// The transform tracks of the clip, with their transform space.
+    /// The transform tracks of the clip, they hold the transform space of the clip.
     pub track_list: TrackArray,
     /// The additive base, always in local space; empty without a base.
     pub additive_base_track_list: TrackArray,
-    /// `None` when the clip has no additive base.
+    /// The additive format of the clip, `None` when the clip has no additive base.
     pub additive_format: AdditiveClipFormat,
     /// The compression settings of the file, when it has some.
     pub settings: Option<CompressionSettings>,
@@ -129,6 +133,7 @@ pub struct RawClip {
 /// Raw scalar or transform tracks (`sjson_raw_track_list`).
 #[derive(Clone, Debug, Default)]
 pub struct RawTrackList {
+    /// The tracks of the track list.
     pub track_list: TrackArray,
     /// The compression settings of the file, when it has some.
     pub settings: Option<CompressionSettings>,
@@ -156,6 +161,8 @@ pub struct ClipReader<'a> {
 
 impl<'a> ClipReader<'a> {
     /// A reader of the SJSON text in `input`.
+    ///
+    /// The reader does not copy the buffer, it borrows it.
     pub fn new(input: &'a [u8]) -> Self {
         Self {
             parser: Parser::new(input),
@@ -303,8 +310,10 @@ impl<'a> ClipReader<'a> {
             return Err(self.parser_error());
         }
 
+        // Optional value
         self.is_binary_exact = self.parser.try_read_bool("is_binary_exact", false).0;
 
+        // Optional value
         let additive_format = self.parser.try_read_str("additive_format", b"none").0;
         self.additive_format = AdditiveClipFormat::from_name(additive_format)
             .ok_or_else(|| self.error(ClipReaderErrorKind::InvalidAdditiveClipFormat))?;
@@ -342,7 +351,7 @@ impl<'a> ClipReader<'a> {
         self.transform_space = TransformSpace::from_name(transform_space)
             .ok_or_else(|| self.error(ClipReaderErrorKind::InvalidTransformSpace))?;
 
-        // The comparison is false with NaN
+        // See `TrackArray::playback_scale`, the comparison is false with NaN
         self.playback_scale = self.read_optional_float("playback_scale", 1.0);
         if !(self.playback_scale.is_finite() && self.playback_scale > 0.0) {
             return Err(self.error(ClipReaderErrorKind::PositiveValueExpected));
@@ -355,6 +364,7 @@ impl<'a> ClipReader<'a> {
         self.check(ok)?;
         self.clip_name = self.parser.try_read_str("name", b"").0;
         self.read_num_samples_and_sample_rate()?;
+        // Optional values
         self.is_binary_exact = self.parser.try_read_bool("is_binary_exact", false).0;
         self.read_transform_space_and_playback_scale()?;
         let ok = self.parser.object_ends();
@@ -364,7 +374,7 @@ impl<'a> ClipReader<'a> {
     fn read_settings(&mut self) -> ReadResult<Option<CompressionSettings>> {
         self.has_settings = false;
         if !self.parser.try_object_begins("settings") {
-            // Settings are optional
+            // Settings are optional, all good
             return Ok(None);
         }
 
@@ -408,10 +418,11 @@ impl<'a> ClipReader<'a> {
             }
         }
 
-        // Deprecated values
+        // Skip deprecated values
         p.try_read_f64("constant_rotation_threshold_angle", 0.00284714461);
         p.try_read_f64("constant_translation_threshold", 0.001);
         p.try_read_f64("constant_scale_threshold", 0.00001);
+        // The precision of every bone of a raw clip, see `process_each_bone`
         let error_threshold = p.try_read_f64("error_threshold", 0.01).0;
 
         if !p.is_valid() || !p.object_ends() {
@@ -607,7 +618,7 @@ impl<'a> ClipReader<'a> {
     }
 
     /// A transform sample of a track list: `[ rotation ], [ translation ], [ scale ]`, where the
-    /// scale has 3 values (vqvf), 1 value (vqsf) or is absent (vqf).
+    /// scale has 3 values (vqvf), 1 value (vqsf) or is absent (vqf). Returns `None` on error.
     fn read_transform_sample(&mut self, num_scale_components: u32) -> Option<Vqvf> {
         let mut sample = Vqvf::identity();
         if !self.parser.array_begins() {
@@ -655,13 +666,14 @@ impl<'a> ClipReader<'a> {
     }
 
     /// A scalar sample: `[ values ]`, or `{ interpolator = "...", value = [ values ] }` for the
-    /// extended interpolator.
+    /// extended interpolator. Returns `None` on error.
     fn read_scalar_sample(
         &mut self,
         extended: bool,
         num_components: usize,
     ) -> Option<([f32; 4], SampleInterpolator)> {
         if !extended {
+            // sample array
             if !self.parser.array_begins() {
                 return None;
             }
@@ -671,6 +683,7 @@ impl<'a> ClipReader<'a> {
                 .array_ends()
                 .then_some((value, SampleInterpolator::Linear));
         }
+        // sample object
         if !self.parser.object_begins() {
             return None;
         }
@@ -680,13 +693,14 @@ impl<'a> ClipReader<'a> {
             return None;
         }
         let value = self.read_float_values(num_components)?;
+        // value array, then sample object
         if !self.parser.array_ends() || !self.parser.object_ends() {
             return None;
         }
         Some((value, interpolator))
     }
 
-    /// Reads the samples of a track of the track list.
+    /// Reads the samples of a track of the track list. Returns `None` on error.
     fn read_track_samples(
         &mut self,
         track_type: TrackType,
@@ -790,15 +804,17 @@ impl<'a> ClipReader<'a> {
                 })?;
 
             if num_tracks == 0 {
-                // The first track gives the type of every track
+                // Found our first track, this is the type we'll use for every track
                 track_list_type = track_type;
                 track_list_interpolator = track_interpolator;
             } else if track_type != track_list_type {
+                // Track type doesn't match the type of the first track
                 return Err(ClipReaderError {
                     kind: ClipReaderErrorKind::InvalidTrackType,
                     ..self.parser_error()
                 });
             } else if track_interpolator != track_list_interpolator {
+                // Track interpolator doesn't match the interpolator of the first track
                 return Err(ClipReaderError {
                     kind: ClipReaderErrorKind::InvalidTrackInterpolator,
                     ..self.parser_error()
@@ -959,7 +975,7 @@ impl<'a> ClipReader<'a> {
     ) -> ReadResult<()> {
         let num_transforms = track_list.num_tracks();
         if self.parser.try_array_begins("base_tracks") {
-            // The base uses the descriptions of the clip
+            // Copy our metadata from the actual clip: the base uses its descriptions
             *additive_base_track_list = TrackArray::new(num_transforms);
             additive_base_track_list.set_name("additive base");
             for (base, track) in additive_base_track_list
@@ -1008,6 +1024,7 @@ impl<'a> ClipReader<'a> {
             return Err(self.error(ClipReaderErrorKind::NoBoneWithThatName));
         }
 
+        // Copy our description
         let mut desc = tracks
             .track(bone_index)
             .transform_desc()

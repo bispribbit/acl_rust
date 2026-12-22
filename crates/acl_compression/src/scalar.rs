@@ -29,19 +29,27 @@ use acl_core::types::{
 };
 use alloc::{vec, vec::Vec};
 
-/// `k_bit_rate_num_bits`
+/// `k_bit_rate_num_bits`: the number of bits of each component at each bit rate, for ACL 2.1 and
+/// later. Bit rate 0 is reserved for constant tracks.
 const BIT_RATE_NUM_BITS: [u8; 25] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 32,
 ];
 /// `k_highest_bit_rate`: the raw bit rate.
 const HIGHEST_BIT_RATE: u8 = 24;
 
-/// `sample_interpolation_mode_t`
+/// `sample_interpolation_mode_t`: how the samples of a scalar track interpolate. These values are
+/// serialized, do not change them once assigned.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum InterpolationMode {
+    /// Each sample uses linear interpolation. The animated data does not store the sample
+    /// interpolators.
     Linear = 0,
+    /// The samples use different interpolators. The animated data stores the interpolator of each
+    /// sample.
     Mixed = 1,
+    /// Every sample interpolator that has an effect is constant. The animated data does not store
+    /// the sample interpolators.
     Constant = 2,
 }
 
@@ -130,13 +138,18 @@ pub fn round_symmetric(value: f32) -> f32 {
 
 /// The state of a compression (`track_list_context`).
 struct Context<'a> {
+    /// Original track list provided to compression (raw).
     reference_list: &'a TrackArray,
-    /// The promoted tracks (`track_vector4f_ex`) with their precision.
+    /// Mutable tracks we operate on (lossy): the promoted tracks (`track_vector4f_ex`) with their
+    /// precision. We promote scalar tracks to 4 component vectors with padding.
     tracks: Vec<(f32, Vec<Sample>)>,
     /// Range min and extent per track.
     ranges: Vec<(V4, V4)>,
+    /// Whether or not each track is constant (a bitset in C++).
     constant: Vec<bool>,
+    /// The bit rate of each track, `u8::MAX` when the track is constant.
     bit_rates: Vec<u8>,
+    /// The track index of each output track (`track_output_indices`), without the stripped tracks.
     output_indices: Vec<u32>,
     modes: Vec<InterpolationMode>,
     num_samples: u32,
@@ -145,7 +158,8 @@ struct Context<'a> {
 }
 
 impl<'a> Context<'a> {
-    /// `initialize_context`: `None` when some samples are not finite.
+    /// `initialize_context`: also returns whether or not all samples are valid. Like C++, it tests
+    /// only the first component of each sample.
     fn new(track_list: &'a TrackArray) -> (Self, bool) {
         let num_samples = track_list.num_samples_per_track();
         let mut are_samples_valid = true;
@@ -165,7 +179,8 @@ impl<'a> Context<'a> {
             })
             .collect();
 
-        // `create_output_track_mapping`
+        // `create_output_track_mapping`, the tracks with an invalid output index are stripped from
+        // the output
         let num_output_tracks = track_list
             .tracks()
             .iter()
@@ -208,19 +223,23 @@ impl<'a> Context<'a> {
             .unwrap_or(InterpolationMode::Linear)
     }
 
+    /// Returns true if an output track does not use the linear sample interpolation mode.
     fn has_extended_samples(&self) -> bool {
         self.output_indices
             .iter()
             .any(|&track_index| self.mode(track_index as usize) != InterpolationMode::Linear)
     }
 
-    /// `optimize_looping`
+    /// `optimize_looping`: detects if our last sample matches the first, if it does we are looping
+    /// and we can remove the last sample and wrap instead of clamping.
     fn optimize_looping(&mut self, settings: &CompressionSettings) {
         if !settings.optimize_loops
             || self.looping_policy == SampleLoopingPolicy::Wrap
             || self.num_samples <= 1
             || self.tracks.is_empty()
         {
+            // Nothing to do: we don't want to optimize loops, they are already optimized, we have 1
+            // or fewer samples and can't wrap, or there is no data
             return;
         }
         let last = self.num_samples as usize - 1;
@@ -229,6 +248,7 @@ impl<'a> Context<'a> {
             (0..4).all(|i| (first[i] - last[i]).abs() <= *precision)
         });
         if is_wrapping {
+            // Our last sample matches the first, we can wrap
             self.num_samples -= 1;
             self.looping_policy = SampleLoopingPolicy::Wrap;
             for (_, samples) in &mut self.tracks {
@@ -253,7 +273,8 @@ impl<'a> Context<'a> {
             .collect();
     }
 
-    /// `extract_constant_tracks`
+    /// `extract_constant_tracks`: a track is constant when the extent of each component is below
+    /// the precision.
     fn extract_constant_tracks(&mut self) {
         self.constant = self
             .tracks
@@ -263,7 +284,7 @@ impl<'a> Context<'a> {
             .collect();
     }
 
-    /// `normalize_tracks`
+    /// `normalize_tracks`: normalizes our samples into the track wide ranges per track.
     fn normalize_tracks(&mut self) {
         for ((samples, (min, extent)), &constant) in self
             .tracks
@@ -273,11 +294,16 @@ impl<'a> Context<'a> {
             .zip(&self.constant)
         {
             if constant {
+                // Constant tracks don't need to be modified
                 continue;
             }
             for sample in samples.iter_mut() {
                 sample.value = core::array::from_fn(|i| {
+                    // normalized value is between [0.0 .. 1.0]
+                    // value = (normalized value * range extent) + range min
+                    // normalized value = (value - range min) / range extent
                     let normalized = (sample.value[i] - min[i]) / extent[i];
+                    // Clamp because the division might be imprecise
                     let normalized = if normalized < 1.0 { normalized } else { 1.0 };
                     if extent[i] < 0.000_000_001 {
                         0.0
@@ -289,7 +315,7 @@ impl<'a> Context<'a> {
         }
     }
 
-    /// `quantize_tracks`
+    /// `quantize_tracks`: finds how many bits we need per track and quantizes everything.
     #[expect(
         clippy::excessive_nesting,
         reason = "hot loop of the scalar bit rate search, kept in the shape of the C++ code it ports"
@@ -298,6 +324,7 @@ impl<'a> Context<'a> {
         self.bit_rates = vec![u8::MAX; self.num_tracks()];
         for track_index in 0..self.num_tracks() {
             if self.constant[track_index] {
+                // Constant tracks don't need to be modified
                 continue;
             }
             let num_components = self
@@ -312,8 +339,12 @@ impl<'a> Context<'a> {
                 .collect();
             let samples = &mut self.tracks[track_index].1;
 
+            // Default to raw if we fail to find something better
             let mut best_bit_rate = HIGHEST_BIT_RATE;
+            // First we look for the best bit rate possible that keeps us within our precision
+            // target. With the full precision format, we keep the raw bit rate and we do not search
             if scalar_format == ScalarFormat::ScalarfVariable {
+                // Skip the raw bit rate and the constant bit rate
                 for bit_rate in (1..HIGHEST_BIT_RATE).rev() {
                     let max_value =
                         ((1_u32 << BIT_RATE_NUM_BITS[usize::from(bit_rate)]) - 1) as f32;
@@ -321,8 +352,11 @@ impl<'a> Context<'a> {
                     let is_error_too_high =
                         samples.iter().zip(&raw_samples).any(|(sample, raw)| {
                             (0..num_components).any(|i| {
+                                // Decay our value through quantization: pack and unpack the
+                                // normalized value
                                 let decayed =
                                     round_symmetric(sample.value[i] * max_value) * inv_max_value;
+                                // Undo normalization
                                 let decayed =
                                     scalar::vector_lane_mul_add(decayed, extent[i], min[i]);
                                 let delta = (raw[i] - decayed).abs();
@@ -331,18 +365,24 @@ impl<'a> Context<'a> {
                             })
                         });
                     if is_error_too_high {
+                        // Our error is too high, use the previous bit rate
                         break;
                     }
+                    // We were accurate enough, this is the best bit rate so far
                     best_bit_rate = bit_rate;
                 }
             }
             self.bit_rates[track_index] = best_bit_rate;
 
+            // Done, update our track with the final result
             if best_bit_rate == HIGHEST_BIT_RATE {
+                // We can't quantize this track, keep it raw
                 for (sample, raw) in samples.iter_mut().zip(&raw_samples) {
                     sample.value[..num_components].copy_from_slice(&raw[..num_components]);
                 }
             } else {
+                // Use the selected bit rate to quantize our track, the packed values are still
+                // floats
                 let max_value =
                     ((1_u32 << BIT_RATE_NUM_BITS[usize::from(best_bit_rate)]) - 1) as f32;
                 for sample in samples.iter_mut() {
@@ -352,11 +392,14 @@ impl<'a> Context<'a> {
         }
     }
 
-    /// `extract_sample_interpolation_modes`
+    /// `extract_sample_interpolation_modes`: finds the sample interpolation mode of each track.
+    /// Call this function after the constant tracks are known and after the looping optimization.
     fn extract_sample_interpolation_modes(&mut self) {
         self.modes = (0..self.num_tracks())
             .map(|track_index| {
                 if self.constant[track_index] {
+                    // A constant track has no animated data, thus it does not need sample
+                    // interpolators
                     InterpolationMode::Linear
                 } else {
                     self.sample_interpolation_mode(track_index)
@@ -365,7 +408,9 @@ impl<'a> Context<'a> {
             .collect();
     }
 
-    /// `get_sample_interpolation_mode`
+    /// `get_sample_interpolation_mode`: how the samples of a mutable track interpolate. The mode
+    /// ignores each interpolator that has no effect on the output. Call this function after the
+    /// looping optimization, because it uses the final number of samples.
     fn sample_interpolation_mode(&self, track_index: usize) -> InterpolationMode {
         let reference = self.reference(track_index);
         let num_components = reference.track_type().num_scalar_components() as usize;
@@ -377,12 +422,20 @@ impl<'a> Context<'a> {
             .enumerate()
             .take(num_samples)
         {
-            // `is_sample_interpolator_used`: the interpolator matters when the next value differs
+            // `is_sample_interpolator_used`: does the interpolator of the sample have an effect on
+            // the output? The interpolator of a sample controls the interval from that sample to
+            // the next sample. Two kinds of interpolators have no effect:
+            // - The interpolator of the last sample, when we do not wrap: no interval follows it.
+            // - The interpolator of a sample with the same value as the next sample: each
+            //   interpolator gives that value. The linear interpolation can give a value that is 1
+            //   ulp from it.
             let is_last_sample = sample_index == num_samples - 1;
             if is_last_sample && self.looping_policy != SampleLoopingPolicy::Wrap {
                 continue;
             }
+            // When we wrap, the last sample interpolates to the first sample
             let next_index = if is_last_sample { 0 } else { sample_index + 1 };
+            // Equal raw values give equal quantized values, thus we compare the raw values
             let value = reference_sample(reference, sample_index).value;
             let next_value = reference_sample(reference, next_index).value;
             let differs =
@@ -400,6 +453,7 @@ impl<'a> Context<'a> {
         } else if has_constant {
             InterpolationMode::Constant
         } else {
+            // A track without a used interpolator is linear, it is the default mode
             InterpolationMode::Linear
         }
     }
@@ -412,7 +466,10 @@ impl<'a> Context<'a> {
         self.reference_list.track_type().num_scalar_components() as usize
     }
 
-    /// `write_track_metadata`
+    /// `write_track_metadata`: one byte per output track. Packing (listed from LSB):
+    /// - Bits `[0, 5)`: bit rate
+    /// - Bits `[5, 7)`: sample interpolation mode, see `InterpolationMode`
+    /// - Bit 7: unused
     fn write_track_metadata(&self, out: &mut Vec<u8>) {
         for &track_index in &self.output_indices {
             let track_index = track_index as usize;
@@ -425,7 +482,7 @@ impl<'a> Context<'a> {
         }
     }
 
-    /// `write_track_constant_values`
+    /// `write_track_constant_values`: the first raw sample of each constant track.
     fn write_track_constant_values(&self, out: &mut Vec<u8>) {
         let num_components = self.num_components();
         for &track_index in &self.output_indices {
@@ -440,7 +497,8 @@ impl<'a> Context<'a> {
         }
     }
 
-    /// `write_track_range_values`
+    /// `write_track_range_values`: the range min then the range extent of each quantized track.
+    /// Constant and raw tracks have no range.
     fn write_track_range_values(&self, out: &mut Vec<u8>) {
         let num_components = self.num_components();
         for &track_index in &self.output_indices {
@@ -458,7 +516,8 @@ impl<'a> Context<'a> {
         }
     }
 
-    /// `write_track_animated_values`: returns the number of bits written.
+    /// `write_track_animated_values`: the components of each animated track, sample by sample. The
+    /// number of bits written is in `out`.
     fn write_track_animated_values(&self, out: &mut BitWriter) {
         let num_components = self.num_components();
         for sample_index in 0..self.num_samples as usize {
@@ -471,6 +530,7 @@ impl<'a> Context<'a> {
                 let num_bits = u32::from(BIT_RATE_NUM_BITS[usize::from(bit_rate)]);
                 let sample = self.tracks[track_index].1[sample_index];
                 if self.mode(track_index) == InterpolationMode::Mixed {
+                    // The interpolator precedes the value, on a single bit
                     out.write(sample.interpolator as u32, 1);
                 }
                 if bit_rate == HIGHEST_BIT_RATE {
@@ -481,6 +541,7 @@ impl<'a> Context<'a> {
                 } else {
                     sample.value[..num_components]
                         .iter()
+                        // Our values are still floats, cast to int
                         .for_each(|&v| out.write(v as u32, num_bits));
                 }
             }
@@ -528,13 +589,20 @@ pub fn compress_scalar_track_list(
     if !are_samples_valid {
         return Err(CompressError::NonFiniteSamples);
     }
+    // Wrap instead of clamp if we loop
     context.optimize_looping(settings);
+    // Extract our ranges now, we need it for compacting the constant tracks
     context.extract_track_ranges();
+    // Compact and collapse the constant tracks
     context.extract_constant_tracks();
+    // Normalize our samples into the track wide ranges per track
     context.normalize_tracks();
+    // Find how many bits we need per track and quantize everything
     context.quantize_tracks(settings.scalar_format);
+    // Find how each track interpolates its samples
     context.extract_sample_interpolation_modes();
 
+    // Done transforming our input tracks, time to pack them into their final form
     let mut per_track_metadata = Vec::new();
     context.write_track_metadata(&mut per_track_metadata);
     let mut constant_values = Vec::new();
@@ -543,6 +611,7 @@ pub fn compress_scalar_track_list(
     context.write_track_range_values(&mut range_values);
     let mut animated = BitWriter::default();
     context.write_track_animated_values(&mut animated);
+    // Round up to nearest byte
     let animated_values_size = animated.num_bits.div_ceil(8) as usize;
     let num_bits_per_frame = if context.num_samples != 0 {
         (animated.num_bits / u64::from(context.num_samples)) as u32
@@ -553,6 +622,13 @@ pub fn compress_scalar_track_list(
     const RAW_HEADER_SIZE: usize = 8;
     const TRACKS_HEADER_SIZE: usize = 24;
     const SCALAR_HEADER_SIZE: usize = 20;
+    // Buffer layout:
+    // - Raw buffer header, tracks header, scalar tracks header
+    // - Per track metadata
+    // - Constant values, aligned to 4 bytes
+    // - Range values
+    // - Animated values
+    // - Optional metadata, then its header, both aligned to 4 bytes
     let scalar_header_offset = RAW_HEADER_SIZE + TRACKS_HEADER_SIZE;
     let metadata_per_track_offset = scalar_header_offset + SCALAR_HEADER_SIZE;
     let constant_values_offset = align4(metadata_per_track_offset + per_track_metadata.len());
@@ -586,7 +662,7 @@ pub fn compress_scalar_track_list(
     let num_output_tracks = output_indices.len() as u32;
     let has_tracks = num_output_tracks != 0;
 
-    // tracks_header
+    // Write our primary header (`tracks_header`)
     put_u32(&mut buffer, 8, BufferTag::CompressedTracks as u32);
     buffer[12..14].copy_from_slice(&CompressedTracksVersion::LATEST.0.to_le_bytes());
     buffer[14] = 0; // uniformly sampled
@@ -606,12 +682,16 @@ pub fn compress_scalar_track_list(
             0
         },
     );
+    // - Bit 29: has extended samples? True when a track does not use the linear sample
+    //   interpolation mode
+    // - Bit 30: is wrap optimized? See `SampleLoopingPolicy` for details
+    // - Bit 31: has metadata?
     let misc_packed = (u32::from(context.has_extended_samples()) << 29)
         | (u32::from(context.looping_policy == SampleLoopingPolicy::Wrap) << 30)
         | (u32::from(metadata_size != 0) << 31);
     put_u32(&mut buffer, 28, misc_packed);
 
-    // scalar_tracks_header: offsets are relative to it
+    // Write our scalar tracks header (`scalar_tracks_header`): offsets are relative to it
     let relative = |offset: usize| (offset - scalar_header_offset) as u32;
     put_u32(&mut buffer, scalar_header_offset, num_bits_per_frame);
     put_u32(
@@ -638,11 +718,13 @@ pub fn compress_scalar_track_list(
     fn copy(buffer: &mut [u8], offset: usize, bytes: &[u8]) {
         buffer[offset..offset + bytes.len()].copy_from_slice(bytes);
     }
+    // Write our compressed data
     copy(&mut buffer, metadata_per_track_offset, &per_track_metadata);
     copy(&mut buffer, constant_values_offset, &constant_values);
     copy(&mut buffer, range_values_offset, &range_values);
     copy(&mut buffer, animated_values_offset, &animated.bytes);
 
+    // Optional metadata header is last
     if metadata_size != 0 {
         let header = buffer_size - OPTIONAL_METADATA_HEADER_SIZE;
         let mut offset = metadata_start_offset;
@@ -670,6 +752,7 @@ pub fn compress_scalar_track_list(
         }
     }
 
+    // Finish the raw buffer header, hash everything but the raw buffer header
     put_u32(&mut buffer, 0, buffer_size as u32);
     let hash = hash32(&buffer[RAW_HEADER_SIZE..]);
     put_u32(&mut buffer, 4, hash);

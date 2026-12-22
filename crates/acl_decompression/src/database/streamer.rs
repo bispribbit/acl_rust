@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use super::DatabaseContext;
 use acl_core::types::{NUM_DATABASE_TIERS, QualityTier};
 
-/// `streaming_action`
+/// `streaming_action`: enum representing a streaming action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamingAction {
     /// Load the chunks of a tier into memory
@@ -27,7 +27,7 @@ pub enum StreamingAction {
     StreamOut,
 }
 
-/// `streaming_request`
+/// `streaming_request`: a streaming request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamingRequest {
     /// The action to do
@@ -59,7 +59,7 @@ pub struct StreamingRequestId {
 }
 
 impl StreamingRequestId {
-    /// `k_invalid_streamer_request_id`
+    /// `k_invalid_streamer_request_id`: an invalid streaming request ID.
     pub const INVALID: Self = Self { value: !0 };
 
     /// Returns true if the ID is not the invalid ID.
@@ -67,7 +67,7 @@ impl StreamingRequestId {
         self.value != !0
     }
 
-    /// `make_request_id`
+    /// `make_request_id`: the generation ID in the high 32 bits, the request index in the low 32.
     const fn new(request_index: u32, generation_id: u32) -> Self {
         Self {
             value: ((generation_id as u64) << 32) | request_index as u64,
@@ -130,7 +130,9 @@ impl RequestSlot {
 /// `database_streamer` base class (`m_requests`, `m_generation_id`, `m_next_request_index`).
 pub struct StreamingRequests {
     requests: Vec<RequestSlot>,
+    /// The generation ID of the next request
     generation_id: AtomicU32,
+    /// The request to use next: requests are recycled in order
     next_request_index: AtomicU32,
 }
 
@@ -143,7 +145,8 @@ impl fmt::Debug for StreamingRequests {
 }
 
 impl StreamingRequests {
-    /// The `database_streamer` constructor: a pool of `num_requests` requests (at least one).
+    /// The `database_streamer` constructor: a pool of `num_requests` requests (at least one). They
+    /// will be used and recycled internally when we stream in/out.
     pub fn new(num_requests: u32) -> Self {
         debug_assert!(num_requests != 0, "Must have at least one request");
         let mut requests = Vec::with_capacity(num_requests as usize);
@@ -242,7 +245,8 @@ impl StreamingRequests {
     }
 }
 
-/// `database_streamer`: allocates and frees the bulk data and streams it in and out.
+/// `database_streamer`: streamer implementations are responsible for allocating/freeing the bulk
+/// data as well as streaming the data in/out.
 ///
 /// Streaming in is safe from any thread but streaming out cannot happen while decompression is
 /// in progress otherwise the behavior is undefined. A single streamer instance can be shared
@@ -266,10 +270,15 @@ pub trait DatabaseStreamer: Sync {
     fn bulk_data(&self, tier: QualityTier) -> *const u8;
 
     /// Called when we request some data to be streamed in. Only one stream in/out request can be
-    /// in flight at a time per quality tier.
+    /// in flight at a time per quality tier. Streaming in animation data can be done while
+    /// animations are decompressing (async).
     ///
+    /// The offset into the bulk data and the size in bytes to stream in are provided as arguments.
     /// On the first stream in request, the bulk data can be allocated but its pointer cannot
     /// change with subsequent stream in requests until everything has been streamed out.
+    ///
+    /// Once the streaming request has been fulfilled (sync or async), call
+    /// [`DatabaseContext::complete`] or [`DatabaseContext::cancel`] with the provided request ID.
     fn stream_in(
         &self,
         context: &DatabaseContext<'_>,
@@ -282,10 +291,16 @@ pub trait DatabaseStreamer: Sync {
 
     /// Called when we request some data to be streamed out. Only one stream in/out request can
     /// be in flight at a time per quality tier. Streaming out animation data cannot be done
-    /// while animations are decompressing.
+    /// while animations are decompressing. Doing so will result in undefined behavior as the data
+    /// could be in use while we stream it out.
     ///
+    /// The offset into the bulk data and the size in bytes to stream out are provided as arguments.
     /// On the last stream out request, the bulk data can be deallocated. It will be allocated
     /// again if the data streams back in.
+    ///
+    /// Once the streaming request has been fulfilled (sync or async), call
+    /// [`DatabaseContext::complete`] with the provided request ID. A stream out request CANNOT be
+    /// canceled!
     fn stream_out(
         &self,
         context: &DatabaseContext<'_>,
@@ -298,7 +313,10 @@ pub trait DatabaseStreamer: Sync {
 }
 
 /// `null_database_streamer`: uses the provided bulk data buffer and performs no operations on
-/// it as everything is already streamed in. It cannot be shared between multiple tiers.
+/// it as everything is already streamed in.
+///
+/// This streamer is the default in-memory streaming implementation. It cannot be shared between
+/// multiple tiers.
 pub struct NullDatabaseStreamer<'a> {
     bulk_data: &'a [u8],
     /// Everything is synchronous, we only need one request
@@ -472,6 +490,7 @@ impl DatabaseStreamer for DebugDatabaseStreamer<'_> {
                 self.streamed_bulk_data.load(Ordering::Relaxed).is_null(),
                 "Bulk data already allocated"
             );
+            // The data that is not streamed in yet is set to `0xCD`, as streamed out data is
             let buffer: Box<[u8]> = vec![0xCD_u8; self.bulk_data_size()].into_boxed_slice();
             let ptr = Box::into_raw(buffer).cast::<u8>();
             self.streamed_bulk_data.store(ptr, Ordering::Relaxed);

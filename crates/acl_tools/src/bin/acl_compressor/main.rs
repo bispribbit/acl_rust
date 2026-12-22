@@ -51,6 +51,7 @@ struct Options {
     is_mesh_space: bool,
     is_mesh_rotation_space: bool,
     use_custom_base_format: bool,
+    /// The uniform scale of the clip at playback, see `TrackArray::playback_scale`
     playback_scale: Option<f32>,
     use_matrix_error_metric: bool,
     use_precise_error_metric: bool,
@@ -365,7 +366,7 @@ impl TransformBaseAdapter for BuiltinBaseAdapter {
     }
 }
 
-/// A sample of a transform track as a `vqvf`: a VQ track has a scale of 1.0, a VQS track its uniform scale in [xyz].
+/// A sample of a transform track as a `vqvf`: a VQ track has a scale of 1.0, a VQS track its uniform scale in `[xyz]`.
 fn read_vqv(samples: &TrackSamples, sample_index: usize) -> Vqvf {
     let sample = match samples {
         TrackSamples::Vqv(v) => v.get(sample_index).copied(),
@@ -384,7 +385,7 @@ fn read_vqv(samples: &TrackSamples, sample_index: usize) -> Vqvf {
     sample.expect("a sample of a transform track")
 }
 
-/// Writes a `vqvf` into a sample: a VQ track drops the scale, a VQS track keeps the [x] scale.
+/// Writes a `vqvf` into a sample: a VQ track drops the scale, a VQS track keeps the `[x]` scale.
 fn write_vqv(samples: &mut TrackSamples, sample_index: usize, transform: &Vqvf) {
     let [x, y, z, _] = transform.translation.to_array();
     let written = match samples {
@@ -418,7 +419,11 @@ fn bind_transform(track_type: TrackType, desc: &TrackDescTransform) -> Vqvf {
 }
 
 /// `convert_clip_to_space`: converts a local space clip and its default values into `space`. Returns the local
-/// space bind pose.
+/// space bind pose: the default values before the conversion.
+///
+/// A VQ track has no scale, we convert through a `vqvf` transform with a scale of 1.0. A VQS track has a uniform
+/// scale, we convert through a `vqvf` transform with the scale in `[xyz]`. The product of transforms without scale
+/// has no scale, the product of uniform scales is uniform.
 fn convert_clip_to_space(clip: &mut TrackArray, space: TransformSpace) -> Vec<Vqvf> {
     let track_type = clip.track_type();
     let num_samples = clip.num_samples_per_track() as usize;
@@ -459,6 +464,10 @@ fn convert_clip_to_space(clip: &mut TrackArray, space: TransformSpace) -> Vec<Vq
 /// `create_additive_base_clip`: converts the clip to be relative to the bind pose (its default values).
 /// With `local_bind_pose`, the clip is in mesh or mesh rotation space: its default values hold the bind pose in
 /// that space, and `local_bind_pose` holds it in local space. The base is always in local space.
+///
+/// A VQ track has no scale, we convert through a `vqvf` transform with a scale of 1.0. The scale of the result is
+/// the identity of the additive format, thus we can drop it. A VQS track has a uniform scale, we convert through a
+/// `vqvf` transform with the scale in `[xyz]`. The scale of the result stays uniform.
 fn create_additive_base_clip(
     options: &Options,
     clip: &mut TrackArray,
@@ -607,6 +616,7 @@ fn run(mut options: Options) -> anyhow::Result<()> {
             settings
         }
         (None, Some(settings)) => settings,
+        // Use default settings if we aren't using external config
         (None, None) => CompressionSettings::default_settings(),
     };
 
@@ -623,15 +633,18 @@ fn run(mut options: Options) -> anyhow::Result<()> {
 
     // The option and the config replace the playback scale of the clip file, scalar tracks do not use it
     if let Some(playback_scale) = options.playback_scale {
+        // The comparison is false with NaN
         if !(playback_scale.is_finite() && playback_scale > 0.0) {
             bail!("The playback scale must be positive and finite");
         }
         transform_tracks.set_playback_scale(playback_scale);
     }
 
+    // The runtime transform type that compression uses
     let mut transform_runtime_type = TransformRuntimeType::Automatic;
     if is_transform {
         // Convert a local space clip without a base into mesh or mesh rotation space
+        // Keep its local space bind pose
         let local_bind_pose = if (options.is_mesh_space || options.is_mesh_rotation_space)
             && transform_tracks.transform_space() == TransformSpace::Local
             && base_clip.is_empty()
@@ -653,6 +666,7 @@ fn run(mut options: Options) -> anyhow::Result<()> {
             );
         }
 
+        // The legacy precise error metric does not support additive clips, those use the default runtime transform type
         if options.use_vqv_error_metric {
             transform_runtime_type = TransformRuntimeType::Vqvf;
         } else if options.use_matrix_error_metric {
@@ -665,6 +679,7 @@ fn run(mut options: Options) -> anyhow::Result<()> {
         }
     }
 
+    // Allow command line argument to override compression level
     if let Some(level) = options.compression_level {
         settings.level = level;
     }
@@ -685,6 +700,7 @@ fn run(mut options: Options) -> anyhow::Result<()> {
     }
 
     // Pre-process
+    // If we retain full precision, use lossless pre-processing
     let is_lossless = settings.rotation_format == RotationFormat::QuatfFull
         && settings.translation_format == VectorFormat::Vector3fFull
         && settings.scale_format == VectorFormat::Vector3fFull;
@@ -717,6 +733,7 @@ fn run(mut options: Options) -> anyhow::Result<()> {
     let compressed = if is_transform {
         compress_track_list_with_base(&transform_tracks, &settings, transform_base)
     } else {
+        // Scalar tracks use only some of the settings
         compress_track_list(&scalar_tracks, &settings)
     }
     .map_err(|err| anyhow!("Failed to compress: {err:?}"))?;

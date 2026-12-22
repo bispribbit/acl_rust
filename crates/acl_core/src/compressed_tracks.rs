@@ -8,6 +8,12 @@
 //! A [`CompressedTracks`] is a view over a 16 byte aligned buffer that holds the same bytes as the
 //! C++ `compressed_tracks`. The headers are read in place with unaligned-safe little endian reads
 //! for the cold accessors, and with raw pointers on the decompression hot path.
+//!
+//! The buffer holds a raw buffer header (total size, hash), which isn't included in the hash, then:
+//! - the tracks header
+//! - the header of the scalar or transform tracks
+//! - the compressed data
+//! - the optional metadata, when it is stored: its header is at the very end of the buffer
 #![expect(
     clippy::inline_always,
     reason = "hot path: mirrors the C++ forced inlining; without it the compiler may not inline across the decompression and bit rate search loops"
@@ -25,28 +31,77 @@ use super::types::{
 /// Alignment that the C++ library requires for a `compressed_tracks` buffer.
 pub const COMPRESSED_TRACKS_ALIGNMENT: usize = 16;
 
-/// `sizeof(raw_buffer_header)`
+/// `sizeof(raw_buffer_header)`: the common header to all binary formats.
+/// Two `u32`: the total size in bytes of the raw buffer, and the hash of the raw buffer.
 pub const RAW_BUFFER_HEADER_SIZE: usize = 8;
 /// `sizeof(tracks_header)`
+///
+/// The fields, with their offset in this header:
+/// - 0: `u32`, serialization tag used to distinguish raw buffer types
+/// - 4: `u16`, serialization version used to compress the tracks
+/// - 6: `u8`, algorithm type used to compress the tracks
+/// - 7: `u8`, type of the tracks contained in this compressed stream
+/// - 8: `u32`, the total number of tracks
+/// - 12: `u32`, the total number of samples per track
+/// - 16: `f32`, the sample rate our tracks use
+/// - 20: `u32`, miscellaneous packed values
 pub const TRACKS_HEADER_SIZE: usize = 24;
 /// Offset of `transform_tracks_header` (and `scalar_tracks_header`) from the start of the buffer.
 pub const SUB_HEADER_OFFSET: usize = RAW_BUFFER_HEADER_SIZE + TRACKS_HEADER_SIZE;
 /// `sizeof(transform_tracks_header)`
+///
+/// It holds 13 `u32` fields. The offsets are relative to the start of this header:
+/// - 0: the number of segments contained
+/// - 1: the number of animated variable sub-tracks, might be padded with dummy tracks for alignment
+/// - 2, 3, 4: the number of animated rotation, translation, and scale sub-tracks
+/// - 5, 6, 7: the number of constant rotation, translation, and scale samples stored, does not
+///   include default samples
+/// - 8: offset to the database metadata header, [`INVALID_PTR_OFFSET`] without a database
+/// - 9: offset to the segment headers
+/// - 10: offset to the packed sub-track types
+/// - 11: offset to the constant tracks data
+/// - 12: offset to the clip range data
+///
+/// When there is more than one segment, the segment start indices follow this header.
 pub const TRANSFORM_TRACKS_HEADER_SIZE: usize = 13 * 4;
-/// `sizeof(optional_metadata_header)`
+/// `sizeof(optional_metadata_header)`, the header for optional track metadata.
+/// See [`CompressedTracks::metadata_field`] for its fields.
 pub const OPTIONAL_METADATA_HEADER_SIZE: usize = 5 * 4;
 /// `sizeof(segment_header)`
+///
+/// Each segment is built from a uniform number of samples per track. A clip is split into one or
+/// more segments. The fields of this header are:
+/// - the number of bits used by a fully animated pose (excludes default/constant tracks)
+/// - the same number for the rotation sub-tracks only, then for the translation sub-tracks only
+/// - the offset to the animated segment data, relative to the start of the transform tracks header
+///
+/// Segment data is partitioned as follows:
+/// - format per variable track (no alignment)
+/// - range data per variable track (only when more than one segment) (2 byte alignment)
+/// - track data sorted per sample then per track (4 byte alignment)
 pub const SEGMENT_HEADER_SIZE: usize = 16;
 /// `sizeof(stripped_segment_header_t)`
+///
+/// Only used when a clip is split into a database or when keyframe stripping is enabled. The fields
+/// of the segment header are followed by a bit set of which sample indices are stored in this clip
+/// (database tier 0).
 pub const STRIPPED_SEGMENT_HEADER_SIZE: usize = 20;
 /// `k_num_sub_tracks_per_packed_entry`
+///
+/// 2 bits each within a 32 bit entry. Each sub-track type is packed starting with the MSB: 0 =
+/// default/padding, 1 = constant, 2 = animated.
 pub const NUM_SUB_TRACKS_PER_PACKED_ENTRY: u32 = 16;
 /// `k_segment_range_reduction_num_bytes_per_component`
+///
+/// The number of bytes that segment range reduction uses for each component of a range value.
 pub const SEGMENT_RANGE_REDUCTION_NUM_BYTES_PER_COMPONENT: u32 = 1;
 /// `ptr_offset32` value that marks an invalid offset.
 pub const INVALID_PTR_OFFSET: u32 = 0xFFFF_FFFF;
 
 /// The 32 bit FNV-1a hash (`acl::hash32`).
+///
+/// The accumulator starts with the offset basis. Each byte is combined with an exclusive or, then
+/// the accumulator is multiplied by the FNV prime.
 pub fn hash32(bytes: &[u8]) -> u32 {
     let mut acc: u32 = 2_166_136_261;
     for &byte in bytes {
@@ -146,6 +201,9 @@ impl AlignedBuffer {
 }
 
 /// A view over a compressed track list (`acl::compressed_tracks`).
+///
+/// The compressed data immediately follows the headers in memory. The total size of the buffer can
+/// be queried with [`CompressedTracks::size`].
 #[derive(Clone, Copy)]
 pub struct CompressedTracks<'a> {
     bytes: &'a [u8],
@@ -170,6 +228,9 @@ impl<'a> CompressedTracks<'a> {
     }
 
     /// `make_compressed_tracks` followed by `is_valid(check_hash)`.
+    ///
+    /// This mainly validates some invariants as well as ensuring that the memory has not been
+    /// corrupted. If `check_hash` is true, the hash of the compressed tracks will also be compared.
     ///
     /// # Errors
     /// When the buffer is too small, has the wrong tag or version, or fails the hash check.
@@ -235,17 +296,20 @@ impl<'a> CompressedTracks<'a> {
     }
 
     /// Total size in bytes of the buffer.
+    /// It includes the headers.
     #[inline(always)]
     pub fn size(&self) -> u32 {
         read_u32(self.bytes, 0)
     }
 
     /// FNV-1a hash of the buffer after the raw buffer header.
+    /// This is only used for sanity checking in case of memory corruption.
     #[inline(always)]
     pub fn hash(&self) -> u32 {
         read_u32(self.bytes, 4)
     }
 
+    /// Returns the binary format version.
     #[inline(always)]
     pub fn version(&self) -> CompressedTracksVersion {
         CompressedTracksVersion(read_u16(self.bytes, RAW_BUFFER_HEADER_SIZE + 4))
@@ -265,16 +329,22 @@ impl<'a> CompressedTracks<'a> {
         TrackType::from_u8(self.raw_track_type()).unwrap_or(TrackType::Float1f)
     }
 
+    /// Returns the number of tracks contained.
     #[inline(always)]
     pub fn num_tracks(&self) -> u32 {
         read_u32(self.bytes, RAW_BUFFER_HEADER_SIZE + 8)
     }
 
+    /// Returns the number of samples each track contains.
+    ///
+    /// This does not account for the repeating first sample when the wrap looping policy is used.
+    /// See [`SampleLoopingPolicy`] for details.
     #[inline(always)]
     pub fn num_samples_per_track(&self) -> u32 {
         read_u32(self.bytes, RAW_BUFFER_HEADER_SIZE + 12)
     }
 
+    /// Returns the sample rate used by each track.
     #[inline(always)]
     pub fn sample_rate(&self) -> f32 {
         f32::from_bits(read_u32(self.bytes, RAW_BUFFER_HEADER_SIZE + 16))
@@ -286,70 +356,95 @@ impl<'a> CompressedTracks<'a> {
         read_u32(self.bytes, RAW_BUFFER_HEADER_SIZE + 20)
     }
 
+    // Scalar tracks use `misc_packed` like this (listed from LSB):
+    // Bits [0, 29): unused (29 bits)
+    // Bit 29: has extended samples? True when a track does not use the linear sample interpolation
+    //         mode.
+    // Bit 30: is wrap optimized? See `SampleLoopingPolicy` for details.
+    // Bit 31: has metadata?
+    //
     // Transform tracks use `misc_packed` like this (listed from LSB):
     // Bit 0: has scale?
     // Bit 1: default scale: 0,0,0 or 1,1,1
     // Bit 2: scale format
     // Bit 3: translation format
-    // Bits [4, 8): rotation format
+    // Bits [4, 8): rotation format (4 bits)
     // Bit 8: has database?
-    // Bit 9: has trivial default values?
+    // Bit 9: has trivial default values? Non-trivial default values indicate that extra data beyond
+    //        the clip will be needed at decompression (e.g. bind pose)
     // Bit 10: has stripped keyframes?
-    // Bit 29: has extended samples? (scalar tracks only)
-    // Bit 30: is wrap optimized?
+    // Bits [11, 30): unused (19 bits), bit 29 has a meaning for scalar tracks only
+    // Bit 30: is wrap optimized? See `SampleLoopingPolicy` for details.
     // Bit 31: has metadata?
 
+    /// Returns whether or not a transform has scale. Only meaningful for transform tracks.
     #[inline(always)]
     pub fn has_scale(&self) -> bool {
         self.misc_packed() & 1 != 0
     }
 
+    /// Returns the default scale value used during compression.
+    /// Depending on the additive type, this value will either be 0 or 1. Only meaningful for
+    /// transform tracks.
     #[inline(always)]
     pub fn default_scale(&self) -> i32 {
         ((self.misc_packed() >> 1) & 1) as i32
     }
 
+    /// Returns the format of the scale sub-tracks. Only meaningful for transform tracks.
     #[inline(always)]
     pub fn scale_format(&self) -> VectorFormat {
         VectorFormat::from_u8(((self.misc_packed() >> 2) & 1) as u8)
     }
 
+    /// Returns the format of the translation sub-tracks. Only meaningful for transform tracks.
     #[inline(always)]
     pub fn translation_format(&self) -> VectorFormat {
         VectorFormat::from_u8(((self.misc_packed() >> 3) & 1) as u8)
     }
 
+    /// Returns the format of the rotation sub-tracks. Only meaningful for transform tracks.
     #[inline(always)]
     pub fn rotation_format(&self) -> RotationFormat {
         RotationFormat::from_u8(((self.misc_packed() >> 4) & 15) as u8)
             .unwrap_or(RotationFormat::QuatfFull)
     }
 
+    /// Returns whether or not this clip is split into a compressed database instance. Always false
+    /// for scalar tracks.
     #[inline(always)]
     pub fn has_database(&self) -> bool {
         self.track_type().is_transform() && self.misc_packed() & (1 << 8) != 0
     }
 
+    /// Returns whether or not every sub-track's default value is trivial (aka the identity).
+    /// Non-trivial default values indicate that extra data beyond the clip will be needed at
+    /// decompression (e.g. bind pose). Only meaningful for transform tracks.
     #[inline(always)]
     pub fn has_trivial_default_values(&self) -> bool {
         self.misc_packed() & (1 << 9) != 0
     }
 
+    /// Returns whether or not this clip has had keyframes stripped. Always false for scalar tracks.
     #[inline(always)]
     pub fn has_stripped_keyframes(&self) -> bool {
         self.track_type().is_transform() && self.misc_packed() & (1 << 10) != 0
     }
 
+    /// Returns true if a scalar track uses an extended sample interpolator, false otherwise. Always
+    /// false for transform tracks.
     #[inline(always)]
     pub fn has_extended_samples(&self) -> bool {
         !self.track_type().is_transform() && self.misc_packed() & (1 << 29) != 0
     }
 
+    /// Returns true if the clip was compressed with the wrap looping policy.
     #[inline(always)]
     pub fn is_wrap_optimized(&self) -> bool {
         self.misc_packed() & (1 << 30) != 0
     }
 
+    /// Returns true if the optional metadata is stored at the end of the buffer.
     #[inline(always)]
     pub fn has_metadata(&self) -> bool {
         self.misc_packed() >> 31 != 0
@@ -367,6 +462,8 @@ impl<'a> CompressedTracks<'a> {
         }
     }
 
+    /// Replaces [`SampleLoopingPolicy::AsCompressed`] with the policy that the clip was compressed
+    /// with.
     fn resolve_looping_policy(&self, looping_policy: SampleLoopingPolicy) -> SampleLoopingPolicy {
         if looping_policy == SampleLoopingPolicy::AsCompressed {
             self.looping_policy()
@@ -376,7 +473,14 @@ impl<'a> CompressedTracks<'a> {
     }
 
     /// Duration of the clip; a single sample has an infinite duration.
+    ///
+    /// Note that when the wrap policy is used, an extra repeating first sample is artificially
+    /// inserted at the end of the clip. This artificial sample maps to the first sample, it only
+    /// lives once in memory. This allows us to interpolate from the last sample back to the first
+    /// sample when looping and wrapping during playback. See [`SampleLoopingPolicy`] for details.
     pub fn duration(&self, looping_policy: SampleLoopingPolicy) -> f32 {
+        // When we wrap, we artificially insert a repeating first sample at the end of non-empty
+        // clips
         let mut num_samples = self.num_samples_per_track();
         if self.resolve_looping_policy(looping_policy) == SampleLoopingPolicy::Wrap
             && num_samples != 0
@@ -387,7 +491,14 @@ impl<'a> CompressedTracks<'a> {
     }
 
     /// Duration of the clip; a single sample has a duration of zero.
+    ///
+    /// Note that when the wrap policy is used, an extra repeating first sample is artificially
+    /// inserted at the end of the clip. This artificial sample maps to the first sample, it only
+    /// lives once in memory. This allows us to interpolate from the last sample back to the first
+    /// sample when looping and wrapping during playback. See [`SampleLoopingPolicy`] for details.
     pub fn finite_duration(&self, looping_policy: SampleLoopingPolicy) -> f32 {
+        // When we wrap, we artificially insert a repeating first sample at the end of non-empty
+        // clips
         let mut num_samples = self.num_samples_per_track();
         if self.resolve_looping_policy(looping_policy) == SampleLoopingPolicy::Wrap
             && num_samples != 0
@@ -397,10 +508,23 @@ impl<'a> CompressedTracks<'a> {
         calculate_finite_duration(num_samples, self.sample_rate())
     }
 
+    /// The metadata header is at the end of the buffer.
     const fn optional_metadata_offset(&self) -> usize {
         self.bytes.len() - OPTIONAL_METADATA_HEADER_SIZE
     }
 
+    /// Returns an offset of the optional metadata header, or `None` when it is not stored. The
+    /// offsets are relative to the start of the buffer:
+    /// - 0: track list name
+    /// - 1: track name offsets, one `u32` per track, relative to the start of these offsets
+    /// - 2: parent track indices, one `u32` per track
+    /// - 3: track descriptions
+    /// - 4: contributing error
+    ///
+    /// In ACL 2.0, the contributing error of a keyframe is its segment relative index and its
+    /// error, and is sorted by segment: each keyframe of segment 0, followed by segment 1, etc and
+    /// each segment is sorted by the stripping error. In ACL 2.1, it is a full keyframe stripping
+    /// metadata entry and is sorted in stripping order.
     #[doc(hidden)]
     pub fn metadata_field(&self, field_index: usize) -> Option<u32> {
         if !self.has_metadata() {
@@ -413,6 +537,7 @@ impl<'a> CompressedTracks<'a> {
         (value != INVALID_PTR_OFFSET).then_some(value)
     }
 
+    /// Reads a null terminated string.
     fn c_string_at(&self, offset: usize) -> &'a str {
         let tail = self.bytes.get(offset..).unwrap_or_default();
         let len = tail
@@ -458,6 +583,7 @@ impl<'a> CompressedTracks<'a> {
 
     // Transform tracks header (`transform_tracks_header`), read in place.
 
+    /// A field of the transform tracks header, see [`TRANSFORM_TRACKS_HEADER_SIZE`].
     #[inline(always)]
     #[doc(hidden)]
     pub fn transform_header_u32(&self, field_index: usize) -> u32 {

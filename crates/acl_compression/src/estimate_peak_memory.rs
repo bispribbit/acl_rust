@@ -51,18 +51,19 @@ pub struct CompressionMemoryDesc {
     /// Optional: the looping policy of the tracks. With the `Clamp` policy, the looping
     /// optimization can remove the last sample.
     pub looping_policy: SampleLoopingPolicy,
-    /// Optional: the space of the transform tracks.
+    /// Optional: the space of the transform tracks, see [`TransformSpace`].
     pub transform_space: TransformSpace,
     /// Optional: the largest number of ancestors of a transform (a root transform has a depth of
     /// 0). With [`UNKNOWN_HIERARCHY_DEPTH`], the estimate uses a single chain of transforms: some
     /// buffers then grow with the square of the number of transforms.
     pub max_hierarchy_depth: u32,
-    /// Optional: the sum of the lengths of the track list name and of the track names, in bytes.
-    /// Compression uses it only when the metadata settings include the names: then set it, the
-    /// default value of 0 does not include the names in the estimate.
+    /// Optional: the sum of the lengths of the track list name and of the track names, in bytes
+    /// and without the null terminators. Compression uses it only when the metadata settings
+    /// include the names: then set it, the default value of 0 does not include the names in the
+    /// estimate.
     pub total_name_length: u32,
-    /// Optional: the format of the base of transform tracks. The tracks have no base with
-    /// `AdditiveClipFormat::None`.
+    /// Optional: the format of the base of transform tracks, see [`TransformBase`]. The tracks have
+    /// no base with `AdditiveClipFormat::None`.
     pub base_format: AdditiveClipFormat,
     /// Optional: the number of tracks of the base.
     pub num_base_tracks: u32,
@@ -217,6 +218,7 @@ fn find_max_hierarchy_depth(track_list: &TrackArray) -> u32 {
     (0..num_transforms)
         .map(|transform_index| {
             let mut depth = 0;
+            // Walk the ancestors
             let mut parent = parent_index(transform_index);
             while parent < num_transforms && depth < num_transforms {
                 depth += 1;
@@ -300,6 +302,7 @@ const fn estimate_scalar_compression_peak_memory_usage(
     size += (size_of::<Vector4f>() + 4) * num_samples * num_tracks;
     size += SCALAR_TRACK_SIZE * num_tracks;
     // The compressed tracks, a sample uses at most 32 bits for each component
+    // Each sample can also store its interpolator
     size += (size_of::<Vector4f>() + 1) * num_samples * num_tracks; // Animated values
     size += 128; // Headers, padding and alignment
     size += estimate_scalar_metadata_size(desc, settings);
@@ -383,7 +386,7 @@ struct EstimateSegments {
     num_first_segment_samples: u32,
 }
 
-/// `estimate_segments`
+/// `estimate_segments`: estimates the split of `num_samples` samples into segments.
 const fn estimate_segments(num_samples: u32, settings: SegmentingSettings) -> EstimateSegments {
     let mut result = EstimateSegments {
         num_segments: 1,
@@ -560,7 +563,8 @@ fn estimate_transform_compression_peak_memory_usage(
         );
         base_size += estimate_transform_streams_size(desc.num_base_samples_per_track)
             * num_base_transforms as usize;
-        // The base poses of the space context, see `SpaceContext::new`
+        // The base poses of the space context, see `SpaceContext::new`: every base sample, then
+        // the index of the base sample of each sample of the clip
         base_size += size_of::<Vqvf>() * num_base_samples * num_base_transforms as usize;
         base_size += 4 * num_samples as usize;
     }

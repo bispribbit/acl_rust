@@ -8,7 +8,8 @@
 //! commas between object members are optional, and comments are allowed.
 //!
 //! The parser reads the input in order, as the C++ parser does: each `read_*` call expects a given
-//! key or value at the current position. Strings are returned as views into the input.
+//! key or value at the current position. Strings are returned as views into the input: they do not
+//! own the memory, and nothing within them is unescaped.
 
 use core::fmt;
 
@@ -126,6 +127,10 @@ const fn is_space(c: u8) -> bool {
 }
 
 /// An SJSON parser over a byte buffer (`sjson::Parser`).
+///
+/// The `read_*` functions fail on a `null` value (e.g. `foo = null`), the `try_read_*` functions
+/// give the default value for it. On any other failure, the `try_*` functions restore the state
+/// prior to the parsing attempt.
 pub struct Parser<'a> {
     input: &'a [u8],
     state: ParserState,
@@ -202,6 +207,14 @@ impl<'a> Parser<'a> {
     }
 
     /// `read(key, StringView&)`.
+    ///
+    /// The string returned is a raw view of the SJSON buffer. Anything escaped within is thus
+    /// returned as-is. Only the start/end quote is stripped from the returned string, e.g.:
+    ///
+    /// ```text
+    /// some_key = "this is an \"escaped\" string within another string"
+    ///       start ^                                             end ^
+    /// ```
     pub fn read_str(&mut self, key: &str) -> Option<&'a [u8]> {
         if self.read_key(key) && self.read_equal_sign() {
             self.read_string()
@@ -481,6 +494,12 @@ impl<'a> Parser<'a> {
         false
     }
 
+    /// This function assumes that the first `/` character has already been consumed, e.g.:
+    ///
+    /// ```text
+    ///         //        or   /*
+    /// symbol:  ^              ^
+    /// ```
     fn read_comment(&mut self) -> bool {
         if self.eof() {
             self.set_error(ParserErrorKind::InputTruncated);
@@ -536,6 +555,9 @@ impl<'a> Parser<'a> {
         true
     }
 
+    /// The value returned is a raw view of the SJSON buffer. Nothing is unescaped: escaped
+    /// quotation marks will remain, escaped unicode sequences will remain, etc. It is the
+    /// responsibility of the caller to handle this in a meaningful way.
     fn read_string(&mut self) -> Option<&'a [u8]> {
         if !self.skip_comments_and_whitespace_fail_if_eof() {
             return None;
@@ -558,8 +580,11 @@ impl<'a> Parser<'a> {
                 break;
             }
             if self.state.symbol == b'\\' {
+                // Strings are returned as slices of the input, so escape sequences cannot be
+                // un-escaped. Assume the escape sequence is valid and skip over it.
                 self.advance();
                 if self.state.symbol == b'u' {
+                    // An escaped unicode character, skip the `u` and the 4 bytes that follow
                     for _ in 0..5 {
                         self.advance();
                     }
@@ -573,6 +598,8 @@ impl<'a> Parser<'a> {
         self.input.get(start_offset..end_offset)
     }
 
+    /// Unquoted keys do not support escaped unicode literals or any form of escaping, e.g.
+    /// `foo_\u0066_bar = "this is an invalid key"`.
     fn read_unquoted_key(&mut self) -> Option<&'a [u8]> {
         if self.eof() {
             self.set_error(ParserErrorKind::InputTruncated);
@@ -791,6 +818,10 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Attempts to read a `null` literal.
+    ///
+    /// Returns true on success and the state is advanced, otherwise the state remains unchanged and
+    /// the function returns false.
     fn try_read_null(&mut self) -> bool {
         let old_state = self.save_state();
         self.skip_comments_and_whitespace();

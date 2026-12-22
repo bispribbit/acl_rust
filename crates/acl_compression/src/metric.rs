@@ -33,27 +33,83 @@ use acl_core::math::{Quatf, Vector4f};
 use acl_core::types::{INVALID_TRACK_INDEX, TrackType};
 use core::ops::{Add as _, Div as _, Mul as _, Neg as _, Sub as _};
 
-/// Combines a base transform with an additive transform (`itransform_base_adapter_t`), for the
-/// `custom` additive format.
+/// Interface for a custom base format (`itransform_base_adapter_t`).
+///
+/// A base adapter combines each transform of a clip sample with the base, when the base format is
+/// `custom`. See [`AdditiveClipFormat::Custom`] and [`TransformBase`].
+///
+/// Compression puts the base in the transform space of the clip first. Thus the base transform and
+/// the clip transform that the adapter receives are in the same space. Then compression puts the
+/// combined transforms in object space with the transform space of the clip.
+/// The adapter combines one transform at a time: it does not use the transform hierarchy.
+///
+/// Compression calls [`TransformBaseAdapter::apply_base`] in its inner loops, with the raw samples
+/// and with the lossy samples. The same input must always give the same output.
 pub trait TransformBaseAdapter {
+    /// Returns the unique name of the base adapter.
     fn name(&self) -> &str;
-    /// The scale of a transform without a scale.
+    /// Returns the default scale of the clip samples: 0.0 or 1.0.
+    ///
+    /// A track without scale (for example, a `vqf` track) gives this scale to each of its samples.
+    /// Decompression returns this scale when the compressed tracks have no scale.
+    /// The compressed data keeps one bit for the default scale, thus other values are not valid.
+    ///
+    /// Defaults to 1.0.
     fn default_scale(&self) -> f32 {
         1.0
     }
+    /// Combines a transform of a clip sample with its base transform and returns the result.
+    /// - `transform_index`: the index of the transform in the clip
+    /// - `base_transform`: the base transform, in the transform space of the clip
+    /// - `transform`: the transform of the clip sample, in the transform space of the clip
+    ///
+    /// Compression and the error measurement use the result as is: they do not normalize its
+    /// rotation. Thus the measured error is the error of your runtime when it combines the
+    /// transforms with the same function and does not normalize the result. If your runtime
+    /// normalizes the result, normalize it here.
     fn apply_base(&self, transform_index: u32, base_transform: &Vqvf, transform: &Vqvf) -> Vqvf;
 }
 
-/// The base of an additive clip (`transform_base_desc_t`).
+/// Describes the base of transform tracks (`transform_base_desc_t`): how each sample combines with
+/// the base.
+///
+/// The transform tracks hold their space, see [`TrackArray::transform_space`].
+/// Compression combines each sample with the base first, in the space of the transform tracks.
+/// Then it puts the result in object space, where it measures the error.
+/// The default value describes transform tracks that have no base.
 #[derive(Clone, Copy, Default)]
 pub struct TransformBase<'a> {
+    /// How a sample combines with the base, see [`AdditiveClipFormat`].
+    /// With `None`, the clip has no base and `tracks` must be `None`.
+    ///
+    /// Defaults to `None`.
     pub format: AdditiveClipFormat,
+    /// The base transform tracks (`vqvf`, `vqf`, or `vqsf`). Their transform space must be `Local`.
+    ///
+    /// In mesh space, compression puts the base in mesh space with `vqv_mul` (the scale of a parent
+    /// does not shear its children), then it combines each sample with the base in mesh space.
+    /// In mesh rotation space, compression puts the rotations of the base in mesh space, then it
+    /// combines each sample with the base: the rotations in mesh space, the translations and scales
+    /// in local space.
+    ///
+    /// The base must have the same transform hierarchy as the clip.
+    /// The base can have a different transform type and a different number of samples than the
+    /// clip. A clip sample uses the base sample at the same normalized time, rounded to the nearest
+    /// sample. Required when `format` is not `None`.
+    ///
+    /// Defaults to `None`.
     pub tracks: Option<&'a TrackArray>,
+    /// The base adapter that combines each sample with the base, see [`TransformBaseAdapter`].
+    /// Required when `format` is `Custom`, and must be `None` otherwise.
+    /// The base adapter receives the base in the transform space of the clip.
+    ///
+    /// Defaults to `None`.
     pub adapter: Option<&'a dyn TransformBaseAdapter>,
 }
 
 impl TransformBase<'_> {
-    /// `get_base_default_scale`
+    /// `get_base_default_scale`: the default scale of the clip samples with this base, 0.0 or 1.0.
+    /// With the `custom` base format, the base adapter gives the default scale.
     pub fn default_scale(&self) -> f32 {
         match (self.format, self.adapter) {
             (AdditiveClipFormat::Custom, Some(adapter)) => adapter.default_scale(),
@@ -61,11 +117,22 @@ impl TransformBase<'_> {
         }
     }
 
+    /// Returns whether or not the clip has a base.
     pub fn has_base(&self) -> bool {
         self.format != AdditiveClipFormat::None
     }
 
-    /// `transform_base_desc_t::is_valid`
+    /// `transform_base_desc_t::is_valid`: whether a base description is valid or not, for a clip in
+    /// the specified transform space.
+    ///
+    /// It is valid if:
+    /// - The mesh rotation space does not use the `relative` base format
+    /// - With a base format, the base is a valid and non-empty list of transform tracks in local
+    ///   space
+    /// - Without a base format, the base is `None`
+    /// - With the `custom` base format, the base adapter is not `None` and its default scale is 0.0
+    ///   or 1.0
+    /// - With another base format, the base adapter is `None`
     ///
     /// # Errors
     /// The C++ message when the base is not valid for a clip in `space`.
@@ -81,6 +148,8 @@ impl TransformBase<'_> {
         } else if self.adapter.is_some() {
             return Err("A base adapter requires the custom base format");
         }
+        // A relative base multiplies the whole transforms: the rotations and the translations are
+        // in different spaces
         if space == TransformSpace::MeshRotation && self.format == AdditiveClipFormat::Relative {
             return Err("The mesh rotation space does not support the relative base format");
         }
@@ -107,7 +176,11 @@ impl TransformBase<'_> {
     }
 }
 
-/// `get_additive_default_scale`
+/// `get_additive_default_scale`: the default scale of a transform with the specified additive
+/// format.
+///
+/// The scale of an `additive1` transform is an offset from 1.0, thus its default is 0.0.
+/// The other formats use 1.0. With the `custom` format, the base adapter gives the default scale.
 pub fn additive_default_scale(format: AdditiveClipFormat) -> f32 {
     if format == AdditiveClipFormat::Additive1 {
         0.0
@@ -125,8 +198,10 @@ const fn vqv_set(rotation: Quatf, translation: Vector4f, scale: Vector4f) -> Vqv
 }
 
 /// `acl::convert_to_relative`: a transform relative to its base transform (the `relative` format).
+///
+/// The result is `vqv_mul(transform, vqv_inverse(base))`.
 pub fn convert_to_relative(base: &Vqvf, transform: &Vqvf) -> Vqvf {
-    // rtm::vqv_inverse
+    // rtm::vqv_inverse: if the scale of the base contains a zero, the result is undefined
     let inv_rotation = base.rotation.conjugate();
     let inv_scale = Vector4f::splat(1.0).div(base.scale);
     let inv_translation =
@@ -138,6 +213,8 @@ pub fn convert_to_relative(base: &Vqvf, transform: &Vqvf) -> Vqvf {
 }
 
 /// `acl::convert_to_additive0`: an additive transform with the `additive0` format.
+///
+/// The rotation is: `quat_mul(transform.rotation, quat_conjugate(base.rotation))`.
 pub fn convert_to_additive0(base: &Vqvf, transform: &Vqvf) -> Vqvf {
     vqv_set(
         quat_mul(transform.rotation, base.rotation.conjugate()),
@@ -147,6 +224,9 @@ pub fn convert_to_additive0(base: &Vqvf, transform: &Vqvf) -> Vqvf {
 }
 
 /// `acl::convert_to_additive1`: an additive transform with the `additive1` format.
+///
+/// The rotation is: `quat_mul(quat_conjugate(base.rotation), transform.rotation)`.
+/// The scale is an offset from 1.0.
 pub fn convert_to_additive1(base: &Vqvf, transform: &Vqvf) -> Vqvf {
     let reciprocal = Vector4f::splat(1.0).div(base.scale);
     vqv_set(
@@ -156,15 +236,23 @@ pub fn convert_to_additive1(base: &Vqvf, transform: &Vqvf) -> Vqvf {
     )
 }
 
-/// `acl::apply_additive_to_base`: combines an additive transform with its base transform.
+/// `acl::apply_additive_to_base`: combines an additive transform with its base transform with the
+/// given additive format.
+///
+/// With the `none` format, the function returns the additive transform.
+/// The function does not support the `custom` format: it also returns the additive transform, a
+/// [`TransformBaseAdapter`] combines the transforms with this format.
 pub fn apply_additive_to_base(format: AdditiveClipFormat, base: &Vqvf, additive: &Vqvf) -> Vqvf {
     match format {
         AdditiveClipFormat::Relative => vqv_mul(additive, base),
+        // `acl::transform_add0`: the scale is `base_scale * additive_scale`
         AdditiveClipFormat::Additive0 => vqv_set(
             quat_mul(additive.rotation, base.rotation),
             additive.translation.add(base.translation),
             additive.scale.mul(base.scale),
         ),
+        // `acl::transform_add1`: the scale is `base_scale * (1.0 + additive_scale)`, and the
+        // rotations multiply in the other order
         AdditiveClipFormat::Additive1 => vqv_set(
             quat_mul(base.rotation, additive.rotation),
             additive.translation.add(base.translation),
@@ -174,7 +262,13 @@ pub fn apply_additive_to_base(format: AdditiveClipFormat, base: &Vqvf, additive:
     }
 }
 
-/// `acl::apply_additive_to_base_no_scale`
+/// `acl::apply_additive_to_base_no_scale`: combines an additive transform with its base transform
+/// with the given additive format, without the scale.
+///
+/// The `additive0` and `additive1` formats ignore the scale: the scale of the result is 1.0. The
+/// `relative` format keeps the scale of the additive transform, and with the `none` format the
+/// function returns the additive transform.
+/// The function does not support the `custom` format, see [`apply_additive_to_base`].
 pub fn apply_additive_to_base_no_scale(
     format: AdditiveClipFormat,
     base: &Vqvf,
@@ -269,13 +363,40 @@ impl Xform {
 }
 
 /// A built-in transform adapter (`builtin_transform_adapter`).
+///
+/// A transform adapter gives the operations of a runtime transform type to compression.
+/// Compression uses them to put the transforms in object space and to measure the error:
+/// - converting from [`Vqvf`] into the runtime transform type
+/// - the product of two transforms
+/// - taking local space transforms into object space
+/// - transforming points
+///
+/// The runtime type is not the type of the raw tracks: compression converts each [`Vqvf`] source
+/// transform into the runtime type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Adapter {
+    /// VQ transforms: a rotation and a translation, stored as [`Vqvf`]. The scale is not used.
+    /// Compression uses it when a clip has no scale.
+    /// The product of two VQ transforms is exact and associative.
     Vq = 0,
+    /// VQS transforms: a rotation, a translation, and a uniform scale, stored as [`Vqsf`].
+    /// The source transforms must have a uniform scale: it comes from the X component of the
+    /// [`Vqvf`] scale.
+    /// The product of two VQS transforms is exact and associative: a uniform scale creates no
+    /// shear.
     Vqs = 1,
+    /// VQV transforms: a rotation, a translation, and a 3D scale, stored as [`Vqvf`].
+    /// The product of two VQV transforms discards the shear, as in many game engines. Thus the
+    /// product is not associative.
     Vqv = 2,
+    /// VQM transforms: a rotation, a translation, and a 3x3 scale/shear matrix, stored as `Vqmf`.
+    /// The product of two VQM transforms keeps the shear. Thus the product is exact and
+    /// associative, and it gives exact object space transforms.
     Vqm = 3,
+    /// 3x4 affine matrices, stored as `Matrix3x4`.
+    /// The product of two matrices keeps the shear. Thus the product is exact and associative, and
+    /// it gives exact object space transforms.
     Matrix = 4,
 }
 
@@ -293,11 +414,34 @@ impl Adapter {
     }
 }
 
+/// A transform metric (`itransform_metric`) measures the error between a raw and a lossy transform.
+///
+/// It uses the transforms only through a transform adapter. Thus one metric can measure the error
+/// of each runtime transform type that it supports.
+///
+/// We measure the error on a rigid shell around each transform: a sphere at a certain distance from
+/// the transform. See `docs/error_metrics.md` of the C++ library for details.
 /// A transform metric.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Metric {
+    /// Measures the error on points of the rigid shell (`shell_transform_metric`).
+    ///
+    /// It transforms the points with the raw and lossy transforms and returns the largest distance.
+    /// It supports every transform adapter. With a scale, it measures three points; without a scale
+    /// (VQ), two points.
+    /// The points give an approximation of the error. Use it with transforms that have a 3D scale
+    /// or a shear (VQV, VQM, or a matrix). For VQ and VQS transforms, `Precise` gives the exact
+    /// error.
     Shell = 0,
+    /// Measures the exact largest error on the rigid shell, for VQ and VQS transforms
+    /// (`precise_transform_metric`).
+    ///
+    /// It uses the rotation, the translation, and the uniform scale to find the point on the sphere
+    /// with the largest error. It computes with float64.
+    /// With a VQS transform, when the raw and lossy scales are not equal, the result can be above
+    /// the exact error by no more than `|s1 - s0| * shell_distance`, see
+    /// `vqs_error_squared_precise`. It supports only the `Vq` and `Vqs` transform adapters.
     Precise = 1,
 }
 
@@ -312,12 +456,16 @@ impl Metric {
         }
     }
 
+    /// Returns whether or not the metric can measure the error of transforms that use the provided
+    /// transform adapter.
     fn is_supported(self, adapter: Adapter) -> bool {
         self == Self::Shell || matches!(adapter, Adapter::Vq | Adapter::Vqs)
     }
 }
 
 impl Adapter {
+    /// `transform_runtime_selector::get_builtin_adapter`: the built-in transform adapter of a
+    /// runtime transform type, `None` with `Custom` and `Automatic`.
     const fn from_type(runtime_type: TransformRuntimeType) -> Option<Self> {
         match runtime_type {
             TransformRuntimeType::Vqf => Some(Self::Vq),
@@ -329,7 +477,7 @@ impl Adapter {
         }
     }
 
-    /// `transform_math::from_vqv`
+    /// `transform_math::from_vqv`: converts from [`Vqvf`] into the runtime transform type.
     #[inline(always)]
     pub fn convert(self, t: &Vqvf) -> Xform {
         match self {
@@ -340,6 +488,9 @@ impl Adapter {
         }
     }
 
+    /// `transform_math::mul`: multiplies two transforms.
+    ///
+    /// Multiplication order is as follow: `local_to_world = mul(local_to_object, object_to_world)`
     /// `transform_math::mul`
     #[inline(always)]
     pub fn mul(self, lhs: &Xform, rhs: &Xform) -> Xform {
@@ -370,10 +521,21 @@ impl Adapter {
         }
     }
 
-    /// `mul_mesh_rotation_impl`: the rotation of `transform` is in object space.
+    /// `mul_mesh_rotation_impl`: the object transform of a transform in the mesh rotation space,
+    /// see [`TransformSpace::MeshRotation`].
+    ///
+    /// The rotation of `transform` is in object space, its translation and scale are relative to
+    /// its parent. We remove the parent object rotation from the rotation, then we multiply as in
+    /// local space.
+    /// The rotation of the result is the rotation of `transform`: the product of VQ, VQS, VQV, and
+    /// VQM transforms multiplies the rotations as quaternions, thus the parent rotation cancels
+    /// out. We copy it to remove the floating point noise. The scale and the shear do not change
+    /// the rotation.
     #[inline(always)]
     pub(crate) fn mul_mesh_rotation(self, transform: &Xform, parent_object: &Xform) -> Xform {
         if self == Self::Matrix {
+            // A matrix has no rotation that we can replace. `select` rejects this type in the mesh
+            // rotation space, thus compression does not come here: it uses the local space product.
             return self.mul(transform, parent_object);
         }
         let mut local = *transform;
@@ -385,7 +547,11 @@ impl Adapter {
         result
     }
 
-    /// `transform_math::mul_point3_x4`
+    /// `transform_math::mul_point3_x4`: multiplies a transform and four 3D points stored
+    /// transposed.
+    ///
+    /// Multiplication order is as follow:
+    /// `world_position = mul_point3_x4(local_position, local_to_world)`
     #[inline(always)]
     pub fn mul_point3_x4(self, points: Points4, t: &Xform) -> Points4 {
         match self {
@@ -398,7 +564,8 @@ impl Adapter {
     }
 }
 
-/// An adapter and the metric that measures its transforms (`transform_runtime_selection`).
+/// The transform adapter and the transform metric that compression uses for a clip
+/// (`transform_runtime_selection`): the metric measures the transforms of the adapter.
 #[derive(Clone, Copy, Debug)]
 pub struct Selection {
     pub adapter: Adapter,
@@ -406,7 +573,13 @@ pub struct Selection {
 }
 
 impl Selection {
-    /// `itransform_metric::calculate_error_squared`
+    /// `itransform_metric::calculate_error_squared`: the squared error between a raw and a lossy
+    /// transform.
+    ///
+    /// - `shell_distance`: the distance from the transform to the rigid shell, the radius of the
+    ///   sphere
+    /// - `raw` and `lossy`: the transforms, in the runtime type of the adapter. They can be in
+    ///   local or object space, both in the same space
     #[inline(always)]
     pub fn error_squared(self, shell_distance: f32, raw: &Xform, lossy: &Xform) -> f32 {
         match self.metric {
@@ -421,6 +594,7 @@ impl Selection {
                         radius,
                     )
                 } else {
+                    // The VQ adapter stores a `Vqvf` and we do not use the scale
                     vq_error_squared_precise(&raw.vqv(), &lossy.vqv(), radius)
                 };
                 error_sq as f32
@@ -435,7 +609,14 @@ impl Selection {
     }
 }
 
-/// `transform_runtime_selector::select`
+/// `transform_runtime_selector::select`: selects the transform adapter and the transform metric of
+/// a clip.
+/// - `runtime_type` and `metric`: the settings, without a metric we use the default of the type
+/// - `source_type`: the track type of the raw tracks
+/// - `has_scale`: whether or not the clip has a scale, after we apply the additive base (if any)
+/// - `has_non_uniform_base_scale`: whether or not the additive base (if any) has a scale that is
+///   not uniform
+/// - `space`: the transform space of the clip
 pub fn select(
     runtime_type: TransformRuntimeType,
     metric: Option<Metric>,
@@ -447,6 +628,7 @@ pub fn select(
     if runtime_type == TransformRuntimeType::Custom {
         return Err(CompressError::Unsupported);
     }
+    // The mesh rotation space needs the rotation of each transform: a matrix has none
     if space == TransformSpace::MeshRotation && runtime_type == TransformRuntimeType::Matrix3x4f {
         return Err(CompressError::InvalidSettings(
             "The mesh rotation space does not support the 'matrix3x4f' and 'custom' transform runtime types",
@@ -459,16 +641,22 @@ pub fn select(
             "The transform metric does not support the transform runtime type",
         ));
     }
+    // The precise metric gives the exact error for VQ and VQS transforms.
+    // The shell metric gives an approximation for the other types.
     let default_metric = |adapter: Adapter| match adapter {
         Adapter::Vq | Adapter::Vqs => Metric::Precise,
         _ => Metric::Shell,
     };
+    // Without scale, each built-in runtime transform type gives the same transforms: we use the
+    // cheapest. We keep the selected type when the transform metric does not support VQ transforms.
     if !has_scale && metric.is_none_or(|m| m.is_supported(Adapter::Vq)) {
         return Ok(Selection {
             adapter: Adapter::Vq,
             metric: metric.unwrap_or(Metric::Precise),
         });
     }
+    // The compressor keeps the lossy scale uniform only with `vqsf` raw tracks
+    // An additive base with a scale that is not uniform gives a scale that is not uniform
     let can_use_vqsf = source_type == TrackType::Vqsf && !has_non_uniform_base_scale;
     let adapter = match runtime_type {
         TransformRuntimeType::Automatic => {
@@ -494,12 +682,32 @@ pub fn select(
     Ok(Selection { adapter, metric })
 }
 
+/// The error metric of a clip (`transform_runtime_error_metric`), with the transform adapter and
+/// the transform metric that the compression settings select:
+/// - the transform adapter converts and composes the transforms
+/// - the transform metric measures the error
+/// - the additive base applies to the [`Vqvf`] source transforms, before the conversion
+///
+/// It holds two selections: one for a clip with scale, one for a clip without scale.
+/// Compression knows whether the clip has scale only after it compacts the constant sub-tracks.
+/// Until then, it calls [`ErrorMetric::set_clip_has_scale`] with `true` and the functions with
+/// scale use the selection with scale. After, a clip without scale uses the selection without scale
+/// for all functions.
+///
+/// The bit rate search does not use the functions of this type in its inner loops: it uses the
+/// selections directly, see [`ErrorMetric::selection`].
 /// `transform_runtime_error_metric`
 pub struct ErrorMetric<'a> {
+    /// The adapter and the metric of a clip with scale
     scale_selection: Selection,
+    /// The adapter and the metric of a clip without scale
     no_scale_selection: Selection,
+    /// Whether the functions with scale use the selection with scale
     use_scale_selection: bool,
+    /// The base of the clip: with the `custom` format, its adapter combines each transform with it
     base: TransformBase<'a>,
+    /// The transform space of the raw tracks: in mesh rotation space, we compose the transforms
+    /// with the mesh rotation product, see [`TransformSpace::MeshRotation`]
     space: TransformSpace,
     base_has_scale: bool,
 }
@@ -525,7 +733,8 @@ pub fn find_base_scale(base: &TrackArray) -> (bool, bool) {
     (!is_identity.iter().all(|&v| v), !is_uniform)
 }
 
-/// `transform_tracks_have_scale`
+/// `transform_tracks_have_scale`: whether or not transform tracks have a scale that is not the
+/// default scale. The default scale is 0.0 or 1.0, see [`TransformBase::default_scale`].
 pub fn transform_tracks_have_scale(tracks: &TrackArray, default_scale_value: f32) -> bool {
     if tracks.is_empty() || !tracks.track_type().is_transform() {
         return false;
@@ -547,7 +756,13 @@ pub fn transform_tracks_have_scale(tracks: &TrackArray, default_scale_value: f32
 }
 
 impl<'a> ErrorMetric<'a> {
-    /// `get_settings_error_metric`: the default error metric of the settings.
+    /// `get_settings_error_metric`: the error metric that measures the error of transform tracks as
+    /// compression does with these settings.
+    ///
+    /// It knows whether the clip has scale from the raw tracks and the additive base.
+    ///
+    /// # Errors
+    /// When the settings are not valid for these tracks.
     pub fn new(
         runtime_type: TransformRuntimeType,
         metric: Option<Metric>,
@@ -559,12 +774,15 @@ impl<'a> ErrorMetric<'a> {
                 "The custom base format requires a base adapter",
             ));
         }
+        // An additive base with scale gives a clip with scale
+        // An additive base with a scale that is not uniform gives a scale that is not uniform
         let (base_has_scale, base_has_non_uniform_scale) = match base.tracks {
             Some(base_tracks) if base.has_base() && !base_tracks.is_empty() => {
                 find_base_scale(base_tracks)
             }
             _ => (false, false),
         };
+        // An empty track array has no type, we use vqvf
         let source_type = if tracks.is_empty() {
             TrackType::Vqvf
         } else {
@@ -599,10 +817,15 @@ impl<'a> ErrorMetric<'a> {
         Ok(result)
     }
 
+    /// Sets whether or not the clip has scale, before we apply the additive base.
+    ///
+    /// Without scale in the clip and in the additive base, the functions with scale use the
+    /// selection without scale.
     pub const fn set_clip_has_scale(&mut self, clip_has_scale: bool) {
         self.use_scale_selection = clip_has_scale || self.base_has_scale;
     }
 
+    /// Returns the adapter and the metric that the functions use.
     pub const fn selection(&self, has_scale: bool) -> Selection {
         if has_scale && self.use_scale_selection {
             self.scale_selection
@@ -611,7 +834,10 @@ impl<'a> ErrorMetric<'a> {
         }
     }
 
-    /// `convert_transforms`: converts the dirty local transforms to the runtime type.
+    /// `convert_transforms`: converts the dirty local transforms from [`Vqvf`] into the runtime
+    /// transform type.
+    /// - `dirty`: the indices of the transforms that need the conversion
+    /// - `transforms` and `out`: a full pose, one value for each transform of the clip
     pub fn convert_transforms(
         &self,
         has_scale: bool,
@@ -625,7 +851,12 @@ impl<'a> ErrorMetric<'a> {
         }
     }
 
-    /// `local_to_object_space`: the dirty transforms must be sorted parent first.
+    /// `local_to_object_space`: takes local space transforms into object space.
+    /// - `dirty`: the indices of the transforms that need it, a parent transform comes before its
+    ///   children in the list
+    /// - `parents`: the parent index of every transform, [`INVALID_TRACK_INDEX`] represents a root
+    ///   transform with no parent
+    /// - `local`: the local space transforms, in the runtime transform type
     pub fn local_to_object_space(
         &self,
         has_scale: bool,
@@ -640,6 +871,7 @@ impl<'a> ErrorMetric<'a> {
             let index = index as usize;
             let parent = parents[index];
             out[index] = if parent == INVALID_TRACK_INDEX {
+                // The root has no parent: its local and object space transforms are equal
                 local[index]
             } else if mesh_rotation {
                 adapter.mul_mesh_rotation(&local[index], &out[parent as usize])
@@ -650,6 +882,10 @@ impl<'a> ErrorMetric<'a> {
     }
 
     /// `apply_additive_to_base`: combines the dirty local transforms with their base, in place.
+    ///
+    /// This is called when a clip has an additive base, before `convert_transforms`: the additive
+    /// applies to the [`Vqvf`] source transforms. With the `custom` format, the base adapter
+    /// combines them.
     pub fn apply_additive_to_base(
         &self,
         has_scale: bool,
@@ -664,6 +900,7 @@ impl<'a> ErrorMetric<'a> {
                     adapter.apply_base(index, &base[i], &local[i])
                 }
                 (Some(adapter), false) if self.base.format == AdditiveClipFormat::Custom => {
+                    // The clip and the base have no scale: the result has no scale
                     let r = adapter.apply_base(index, &base[i], &local[i]);
                     Vqvf {
                         scale: Vector4f::splat(1.0),
@@ -678,6 +915,7 @@ impl<'a> ErrorMetric<'a> {
         }
     }
 
+    /// `calculate_error_squared`: the squared error between a raw and a lossy transform.
     /// `calculate_error_squared`
     pub fn error_squared(
         &self,
@@ -709,7 +947,8 @@ mod tests {
 
     const NUM_TRANSFORMS: usize = 3;
 
-    /// Two code paths with the same math can round differently (FMA), thus a small threshold.
+    /// Two code paths with the same math can round differently: one path can merge a multiply and
+    /// an add (FMA) and not the other. Thus the tests use a small threshold.
     const ROUNDING_THRESHOLD: f32 = 1.0E-5;
 
     /// Each transform is the child of the previous one.
@@ -1603,7 +1842,7 @@ mod tests {
             None,
             "vqsf with a non-uniform base"
         );
-        // The precise metric does not support VQM
+        // The precise metric does not support VQM, the type that 'automatic' selects
         assert_eq!(
             select_local(
                 Automatic,
@@ -1623,7 +1862,8 @@ mod tests {
         use TransformRuntimeType::{Automatic, Custom, Matrix3x4f, Vqmf, Vqvf};
         let space = TransformSpace::MeshRotation;
 
-        // The automatic type uses VQM arithmetic as in local space
+        // The automatic type uses VQM arithmetic as in local space: the product of VQM transforms
+        // multiplies the rotations
         assert_eq!(
             select_in(Automatic, None, TrackType::Vqvf, true, false, space)
                 .map(|(adapter, _)| adapter),

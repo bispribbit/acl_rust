@@ -83,7 +83,9 @@ fn main() {
         cfgs.push("acl_fused_mul_add".to_owned());
     }
 
-    // `acl_fp_contract`: the plain float expressions of RTM are fused as clang fuses them.
+    // `acl_fp_contract`: the plain float expressions of RTM are fused as clang fuses them. A fused
+    // multiply-add does not round the product, thus the result can change with the compiler flags
+    // and the target. rustc never fuses a multiply and an add by itself.
     checks.push("cfg(acl_fp_contract)".to_owned());
     println!("cargo::rerun-if-env-changed=ACL_FP_CONTRACT");
     let contract = match std::env::var("ACL_FP_CONTRACT") {

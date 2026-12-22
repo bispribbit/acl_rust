@@ -16,7 +16,8 @@ use core::fmt;
 
 /// The line terminator of every line (`sjson::k_line_terminator`).
 ///
-/// As in C++, the most conservative line ending, for files shared between operating systems.
+/// As in C++, we assume that the SJSON files we generate can be shared between various operating
+/// systems and having the most conservative line ending is safer.
 pub const LINE_TERMINATOR: &str = "\r\n";
 
 /// Writes `value` as `printf("%.17g")` does with a correctly rounded C library.

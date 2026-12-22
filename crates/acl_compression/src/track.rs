@@ -16,10 +16,11 @@ use alloc::{string::String, vec, vec::Vec};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 #[repr(u8)]
 pub enum TrackInterpolator {
-    /// One value per sample, linear interpolation.
+    /// Simple linear interpolation means we have a single value per sample.
     #[default]
     Linear = 0,
-    /// Each sample has its own interpolator.
+    /// Extended interpolation means each sample can be customized independently: it has its own
+    /// interpolator.
     Extended = 1,
 }
 
@@ -43,12 +44,15 @@ impl TrackInterpolator {
     }
 }
 
-/// The interpolator of one sample of an extended track (`sample_interpolator_t`).
+/// The interpolator of one sample of an extended track (`sample_interpolator_t`): it dictates what
+/// interpolation function is used when sampling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 #[repr(u8)]
 pub enum SampleInterpolator {
-    /// Between samples X and X+1, the value is the value of X.
+    /// Constant interpolation means that if we sample between value X and X+1, X is returned within
+    /// that interval.
     Constant = 0,
+    /// Linear interpolation, classic `lerp(a, b, alpha) = a + ((b - a) * alpha)`.
     #[default]
     Linear = 1,
 }
@@ -110,12 +114,21 @@ pub fn track_type_from_name(name: &[u8]) -> Option<TrackType> {
     name.starts_with(b"qvvf").then_some(TrackType::Vqvf)
 }
 
-/// Settings of a scalar track (`track_desc_scalarf`).
+/// The various settings for floating point scalar tracks (`track_desc_scalarf`).
+/// Used by: float1f, float2f, float3f, float4f, vector4f.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrackDescScalar {
-    /// Where the track goes in the compressed data; `INVALID_TRACK_INDEX` strips it.
+    /// The track output index. When writing out the compressed data stream, this index will be used
+    /// instead of the track index. This allows custom reordering for things like LOD sorting or
+    /// skeleton remapping. A value of `INVALID_TRACK_INDEX` will strip the track from the
+    /// compressed data stream. Output indices must be unique and contiguous.
     pub output_index: u32,
-    /// The per component precision to reach.
+    /// The per component precision threshold to try and attain when optimizing the bit rate. If the
+    /// error is below the precision threshold, we will remove bits until we reach it without
+    /// exceeding it. If the error is above the precision threshold, we will add more bits until we
+    /// lower it underneath.
+    ///
+    /// Defaults to `0.00001`.
     pub precision: f32,
 }
 
@@ -129,7 +142,8 @@ impl Default for TrackDescScalar {
 }
 
 impl TrackDescScalar {
-    /// Checks the precision.
+    /// Returns whether a scalar track description is valid or not. It is valid if the precision is
+    /// positive or zero and finite.
     ///
     /// # Errors
     /// The reason the description is not valid.
@@ -141,18 +155,45 @@ impl TrackDescScalar {
     }
 }
 
-/// Settings of a transform track (`track_desc_transformf`).
+/// The various settings for transform tracks (`track_desc_transformf`).
+/// Used by: vqvf, vqf, vqsf.
 #[derive(Clone, Copy, Debug)]
 pub struct TrackDescTransform {
     /// The value of default sub-tracks, which the compressed data does not store.
+    ///
+    /// Default tracks are cheaper than constant or animated tracks because they are not stored
+    /// inside the compressed clip. It is the responsibility of the code that decompresses to ensure
+    /// that default sub-tracks are properly handled. By default, we assume that default sub-tracks
+    /// are constant and equal to their identity value. If another value is more commonly used by
+    /// animation clips getting compressed (e.g. the bind/reference pose), it makes sense to use it
+    /// as the default sub-track value. This will reduce the memory footprint but whatever value you
+    /// use must be provided during decompression. See `TrackWriter` in `acl_decompression`.
+    ///
+    /// Note that if you do not use the identity here, compressed tracks will not contain the
+    /// required data to be able to reconstruct the original tracks on their own: the implementation
+    /// will have to provide the default sub-track values (whether constant or variable per
+    /// sub-track).
     pub default_value: Vqvf,
-    /// Where the track goes in the compressed data; `INVALID_TRACK_INDEX` strips it.
+    /// The track output index. When writing out the compressed data stream, this index will be used
+    /// instead of the track index. This allows custom reordering for things like LOD sorting or
+    /// skeleton remapping. A value of `INVALID_TRACK_INDEX` will strip the track from the
+    /// compressed data stream. Output indices must be unique and contiguous.
     pub output_index: u32,
-    /// The parent transform track, or `INVALID_TRACK_INDEX`.
+    /// The index of the parent transform track or `INVALID_TRACK_INDEX` if it has no parent.
     pub parent_index: u32,
-    /// The shell precision to reach.
+    /// The shell precision threshold to try and attain when optimizing the bit rate. If the error
+    /// is below the precision threshold, we will remove bits until we reach it without exceeding
+    /// it. If the error is above the precision threshold, we will add more bits until we lower it
+    /// underneath.
+    ///
+    /// Note that you will need to change this value if your units are not in centimeters.
+    ///
+    /// Defaults to `0.01` centimeters.
     pub precision: f32,
-    /// The distance of the shell around the transform where the error is measured.
+    /// The error is measured on a rigidly deformed shell around every transform at the specified
+    /// distance.
+    ///
+    /// Defaults to `3.0` centimeters.
     pub shell_distance: f32,
 }
 
@@ -169,7 +210,10 @@ impl Default for TrackDescTransform {
 }
 
 impl TrackDescTransform {
-    /// Checks the precision, shell distance and default value.
+    /// Returns whether a transform track description is valid or not. It is valid if:
+    /// - The precision is positive or zero and finite
+    /// - The shell distance is positive or zero and finite
+    /// - The default value is finite and its rotation is normalized
     ///
     /// # Errors
     /// The reason the description is not valid.
@@ -190,7 +234,7 @@ impl TrackDescTransform {
     }
 }
 
-/// The description of a track: scalar or transform (`track::m_desc`).
+/// The description of a track: scalar or transform (`track::m_desc`, a union in C++).
 #[derive(Clone, Copy, Debug)]
 pub enum TrackDesc {
     Scalar(TrackDescScalar),
@@ -203,7 +247,8 @@ impl Default for TrackDesc {
     }
 }
 
-/// The samples of a track. Each variant is one C++ `track_typed` type.
+/// The samples of a track. Each variant is one C++ `track_typed` type: with linear interpolation,
+/// or with the extended interpolator (`Ex`), where each sample has its own interpolator.
 #[derive(Clone, Debug)]
 pub enum TrackSamples {
     Float1(Vec<f32>),
@@ -289,7 +334,9 @@ impl TrackSamples {
     }
 }
 
-/// A raw track: samples at a fixed sample rate, a description and an optional name (`acl::track`).
+/// A raw track: samples, a description and an optional name (`acl::track`).
+///
+/// A track is a time series of values sampled uniformly over time at a specific sample rate.
 #[derive(Clone, Debug, Default)]
 pub struct Track {
     samples: TrackSamples,
@@ -349,14 +396,23 @@ impl Track {
         &mut self.samples
     }
 
+    /// Returns the number of samples contained within the track.
+    ///
+    /// This does not account for the repeating first sample when the wrap looping policy is used.
+    /// See `SampleLoopingPolicy` for details.
     pub const fn num_samples(&self) -> u32 {
         self.samples.len() as u32
     }
 
+    /// Returns true if the track doesn't contain any data, false otherwise.
     pub const fn is_empty(&self) -> bool {
         self.samples.is_empty()
     }
 
+    /// Returns the track sample rate.
+    ///
+    /// A track has its samples uniformly distributed in time at a fixed rate (e.g. 30 samples per
+    /// second).
     pub const fn sample_rate(&self) -> f32 {
         self.sample_rate
     }
@@ -411,6 +467,11 @@ impl Track {
         }
     }
 
+    /// Returns the track output index.
+    ///
+    /// When compressing, it is often desirable to strip or re-order the tracks we output. This can
+    /// be used to sort by LOD or to strip stale tracks. Tracks with an invalid track index are
+    /// stripped in the output.
     pub const fn output_index(&self) -> u32 {
         match &self.desc {
             TrackDesc::Scalar(desc) => desc.output_index,
@@ -453,7 +514,10 @@ impl Track {
         sample.expect("a sample index within a transform track")
     }
 
-    /// `track::is_valid`.
+    /// `track::is_valid`: returns whether a track is valid or not. A track is valid if:
+    /// - It is empty
+    /// - It has a positive and finite sample rate
+    /// - It has a valid description, of the category of its samples
     ///
     /// # Errors
     /// The reason the track is not valid.

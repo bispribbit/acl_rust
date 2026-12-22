@@ -124,7 +124,7 @@ fn translation(transform_index: u32, sample_index: u32) -> Vector4f {
     Vector4f::new(1.0 + alpha, transform_index as f32 * 0.3, 2.0 * alpha, 0.0)
 }
 
-/// Sets a transform sample, the scale is the identity
+/// Builds the tracks. The scale of each sample is the identity
 fn make_tracks(track_type: TrackType) -> TrackArray {
     TrackArray::from_tracks(
         (0..NUM_TRANSFORMS)

@@ -39,11 +39,13 @@ use crate::math::arch::{
 
 use super::vector4f::Vector4f;
 
-/// `1.0F / 255.0F`
+/// `1.0F / 255.0F`. Unpacking multiplies with the inverse of the largest value, which is faster than
+/// a division.
 pub const INV_U8_MAX: f32 = 1.0 / 255.0;
 /// `1.0F / 65535.0F`
 pub const INV_U16_MAX: f32 = 1.0 / 65535.0;
 
+/// The inverse of the largest value that fits in `num_bits` (0 to 23) bits.
 #[inline(always)]
 const fn inv_max_value(num_bits: u32) -> f32 {
     if num_bits == 0 {
@@ -56,6 +58,9 @@ const fn inv_max_value(num_bits: u32) -> f32 {
 /// `SSEConstants_t` of `unpack_vector3_uXX_unsafe`: shift offsets of x, y, z, the number of bits to
 /// shift right, and the inverse of the largest value. The C++ table has 24 entries; `unpack_vector3_mixed_unsafe`
 /// can read entry 32 whose value it discards. Here the table has 33 entries so that read stays in bounds.
+///
+/// The entries in use take 8 * 24 = 192 bytes (3 cache lines). The table is aligned to 256 bytes to
+/// avoid straddling over a page boundary.
 #[cfg(all(acl_x86, target_feature = "sse4.1"))]
 #[repr(C, align(256))]
 struct PackedConstants([[u8; 8]; 33]);
@@ -122,12 +127,14 @@ struct SelectionMasks([[u32; 4]; 2]);
 #[cfg(all(acl_x86, target_feature = "sse4.1"))]
 static SSE_SELECTION_MASKS: SelectionMasks = SelectionMasks([[0; 4], [0xFFFF_FFFF; 4]]);
 
+/// Loads 8 bytes and reverses them.
 #[inline(always)]
 const unsafe fn load_u64_be(ptr: *const u8) -> u64 {
     // SAFETY: the caller guarantees 8 readable bytes.
     u64::from_be_bytes(unsafe { ptr.cast::<[u8; 8]>().read_unaligned() })
 }
 
+/// Loads 4 bytes and reverses them.
 #[inline(always)]
 const unsafe fn load_u32_be(ptr: *const u8) -> u32 {
     // SAFETY: the caller guarantees 4 readable bytes.
@@ -141,6 +148,8 @@ const unsafe fn read_raw_u32(data: *const u8, bit_offset: u32) -> u32 {
     let shift_offset = bit_offset % 8;
     // SAFETY: the caller guarantees 8 readable bytes at the byte offset.
     let value = unsafe { load_u64_be(data.add(byte_offset)) };
+    // Shift left to truncate the extra leading bits, then shift right to bring the value to the
+    // bottom
     ((value << shift_offset) >> 32) as u32
 }
 
@@ -177,14 +186,24 @@ pub unsafe fn unpack_vector3_96_unsafe(vector_data: *const u8, bit_offset: u32) 
         unsafe {
             let byte_offset = (bit_offset / 8) as usize;
             let shift_offset = bit_offset % 8;
+            // Load 16 bytes
+            // [0,1,2,3,4,5,6,7], [8,9,10,11,12,13,14,15]
             let raw_bytes = _mm_loadu_si128(vector_data.add(byte_offset).cast::<__m128i>());
+            // Reverse the bytes in each 64-bit lane
+            // [7,6,5,4,3,2,1,0], [15,14,13,12,11,10,9,8]
             let byte_swap_mask = _mm_setr_epi32(0x0405_0607, 0x0001_0203, 0x0c0d_0e0f, 0x0809_0a0b);
             let rev_raw_bytes = _mm_shuffle_epi8(raw_bytes, byte_swap_mask);
+            // Select each component and combine our pairs
+            // [7,6,5,4,3,2,1,0], [11,10,9,8,7,6,5,4]
+            // [15,14,13,12,11,10,9,8], [15,14,13,12,11,10,9,8]
             let mut xy = _mm_shuffle_epi32::<0x34>(rev_raw_bytes); // _MM_SHUFFLE(0, 3, 1, 0)
             let mut zw = _mm_shuffle_epi32::<0xEE>(rev_raw_bytes); // _MM_SHUFFLE(3, 2, 3, 2)
+            // Shift out the extra bits
             let shift_offset_s64 = _mm_set1_epi64x(i64::from(shift_offset));
             xy = _mm_sll_epi64(xy, shift_offset_s64);
             zw = _mm_sll_epi64(zw, shift_offset_s64);
+            // Combine our result and cast
+            // As u64, we have: {x, y}, but when we cast to u32, we get: {_, x, _, y}
             Vector4f(_mm_shuffle_ps::<0xDD>(
                 _mm_castsi128_ps(xy),
                 _mm_castsi128_ps(zw),
@@ -240,10 +259,17 @@ unsafe fn unpack_vector3_uxx_sse(
     unsafe {
         let byte_offset = (bit_offset / 8) as usize;
         let base_bit_offset = bit_offset % 8;
+        // Load 16 bytes
+        // [0,1,2,3,4,5,6,7], [8,9,10,11,12,13,14,15]
         let raw_bytes = _mm_loadu_si128(vector_data.add(byte_offset).cast::<__m128i>());
+        // Reverse the bytes in each 64-bit lane
+        // [7,6,5,4,3,2,1,0], [15,14,13,12,11,10,9,8]
         let byte_swap_mask = _mm_setr_epi32(0x0405_0607, 0x0001_0203, 0x0c0d_0e0f, 0x0809_0a0b);
         let rev_raw_bytes = _mm_shuffle_epi8(raw_bytes, byte_swap_mask);
 
+        // Select and swizzle using our mask
+        // The 3 components use at most 7 + 23 * 3 = 76 bits, only the first 10 bytes matter. With
+        // 16 bits or more, z starts at bit 32 or later: skip 4 bytes.
         let swizzle_mask_z_index = (num_bits >> 4) as usize; // num_bits >= 16 ? 1 : 0
         let x = rev_raw_bytes;
         let mut y = rev_raw_bytes;
@@ -255,6 +281,10 @@ unsafe fn unpack_vector3_uxx_sse(
         );
         let mut z = _mm_shuffle_epi8(raw_bytes, swizzle_mask_z);
 
+        // Even though it is easy to compute the shift offsets on demand, we pre-compute them and
+        // load them here. We already pay the price of a load instruction for the inverse max value
+        // float which is too expensive to compute on demand. As such, we tack on another 4 bytes
+        // for the shift offsets and unpack them here. This uses fewer instructions.
         let raw_constant_bytes_u8 = _mm_loadl_epi64(
             PACKED_CONSTANTS
                 .0
@@ -267,16 +297,21 @@ unsafe fn unpack_vector3_uxx_sse(
 
         let shift_offset_y = _mm_shufflelo_epi16::<0x01>(raw_constant_bytes_u16);
         let shift_offset_z = _mm_shufflelo_epi16::<0x02>(raw_constant_bytes_u16);
+        // Shift left to truncate the extra leading bits
         y = _mm_sll_epi64(y, shift_offset_y);
         z = _mm_sll_epi64(z, shift_offset_z);
 
+        // Combine and mask out the extra bits
+        // As u64, we have: {x, y}, but when we cast to u32, we get: {x, _, y, _}, {z, _, z, _}
         let xy = _mm_unpacklo_epi64(x, y);
         let mut zxzy_u32 = _mm_blend_epi16::<0x33>(xy, _mm_srli_epi64::<32>(z));
         zxzy_u32 = _mm_sll_epi32(zxzy_u32, base_bit_offset_u64);
 
+        // Shift right to bring them in the right place at the bottom
         let shift_num_bits = _mm_shufflelo_epi16::<0x03>(raw_constant_bytes_u16);
         zxzy_u32 = _mm_srl_epi32(zxzy_u32, shift_num_bits);
 
+        // Convert to float and re-scale
         let inv_max_value = _mm_castsi128_ps(_mm_shuffle_epi32::<0x55>(raw_constant_bytes_u8)); // _MM_SHUFFLE(1, 1, 1, 1)
         let zxzy_f32 = _mm_mul_ps(_mm_cvtepi32_ps(zxzy_u32), inv_max_value);
         let value = _mm_shuffle_ps::<0x0D>(zxzy_f32, zxzy_f32); // _MM_SHUFFLE(0, 0, 3, 1)
@@ -289,6 +324,8 @@ unsafe fn unpack_vector3_uxx_sse(
 const unsafe fn read_bits(data: *const u8, bit_offset: u32, num_bits: u32) -> u32 {
     // SAFETY: the caller guarantees the reads are in bounds.
     let value = unsafe { load_u64_be(data.add((bit_offset / 8) as usize)) };
+    // Shift left to truncate the extra leading bits, then shift right to bring the value to the
+    // bottom
     let shifted = value << (bit_offset % 8);
     ((shifted >> (64 - num_bits)) & 0xFFFF_FFFF) as u32
 }
@@ -310,8 +347,11 @@ unsafe fn unpack_vector3_uxx_scalar(
     }
 }
 
-/// `acl_impl::unpack_vector3_mixed_unsafe`: `num_bits` is 1 to 19 for normalized values or 32
+/// `acl_impl::unpack_vector3_mixed_unsafe`: `num_bits` is 1 to 23 for normalized values or 32
 /// for raw floats.
+///
+/// Merges [`unpack_vector3_uxx_unsafe`] with [`unpack_vector3_96_unsafe`] to handle both variants
+/// together.
 ///
 /// # Safety
 /// `vector_data` must be valid for reads of 16 bytes past `bit_offset / 8`.
@@ -327,12 +367,20 @@ pub unsafe fn unpack_vector3_mixed_unsafe(
         unsafe {
             let (lossy_value, rev_raw_bytes, base_bit_offset_u64) =
                 unpack_vector3_uxx_sse(num_bits, vector_data, bit_offset);
+            // Select each component and combine our pairs
+            // [7,6,5,4,3,2,1,0], [11,10,9,8,7,6,5,4]
+            // [15,14,13,12,11,10,9,8], [15,14,13,12,11,10,9,8]
             let mut xy = _mm_shuffle_epi32::<0x34>(rev_raw_bytes); // _MM_SHUFFLE(0, 3, 1, 0)
             let mut zw = _mm_shuffle_epi32::<0xEE>(rev_raw_bytes); // _MM_SHUFFLE(3, 2, 3, 2)
+            // Shift out the extra bits
             xy = _mm_sll_epi64(xy, base_bit_offset_u64);
             zw = _mm_sll_epi64(zw, base_bit_offset_u64);
+            // Combine our result and cast
+            // As u64, we have: {x, y}, but when we cast to u32, we get: {_, x, _, y}
             let raw_value = _mm_shuffle_ps::<0xDD>(_mm_castsi128_ps(xy), _mm_castsi128_ps(zw)); // _MM_SHUFFLE(3, 1, 3, 1)
 
+            // 30 - `num_bits` is negative only for a raw value (32 bits): its leading bit is the
+            // index of the mask
             let selection_index = (30_i64 - i64::from(num_bits)) as u64 >> 63;
             let is_raw_value = _mm_load_ps(
                 SSE_SELECTION_MASKS
@@ -440,6 +488,7 @@ pub unsafe fn unpack_scalarf_uxx_unsafe(
         let constant = &*SCALAR_CONSTANTS.as_ptr().add(num_bits as usize);
         let bit_shift = 32 - num_bits;
         let byte_offset = (bit_offset / 8) as usize;
+        // A component uses at most 7 + 23 = 30 bits, load 4 bytes and reverse them
         let vector_u32 = load_u32_be(vector_data.add(byte_offset));
         let x32 = vector_u32 >> (bit_shift - (bit_offset % 8));
         (x32 & constant.mask) as i32 as f32 * constant.max_value
@@ -460,6 +509,7 @@ unsafe fn read_uxx_components<const N: usize>(
     let bit_shift = 32 - num_bits;
     let mut components = [0_u32; N];
     for component in &mut components {
+        // A component uses at most 7 + 23 = 30 bits, load 4 bytes and reverse them
         // SAFETY: the caller guarantees 4 readable bytes for each component.
         let vector_u32 = unsafe { load_u32_be(vector_data.add((bit_offset / 8) as usize)) };
         *component = vector_u32 >> (bit_shift - (bit_offset % 8));

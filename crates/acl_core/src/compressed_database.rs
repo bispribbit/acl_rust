@@ -8,6 +8,29 @@
 //! A [`CompressedDatabase`] is a view over a 16 byte aligned buffer that holds the same bytes as
 //! the C++ `compressed_database`: the keyframes of the medium and lowest quality tiers of one or
 //! more compressed track lists, split into chunks that can be streamed in and out.
+//!
+//! The buffer has the following layout:
+//! `[ raw_buffer_header, database_header, database_chunk_description+ (medium),
+//! database_chunk_description+ (low), database_clip_metadata+, bulk data (medium),
+//! bulk data (low) ]`
+//!
+//! The raw buffer header is not included in the hash, everything that follows it is. The bulk data
+//! is optional: it is omitted when it is not inline, and lives in buffers of its own.
+//!
+//! The bulk data of a tier is a list of chunks. Chunk data has the following layout:
+//! `[ database_chunk_header, database_chunk_segment_header+, sample data ... ]`
+//!
+//! Each chunk starts with a header for itself and one header per segment it contains. Segments
+//! might belong to different clips within the same chunk. The actual sample data follows
+//! afterwards.
+//!
+//! Runtime metadata, which `acl_decompression` allocates and updates when it streams, has the
+//! following layout:
+//! `[ database_runtime_clip_header, database_runtime_segment_header+, database_runtime_clip_header,
+//! database_runtime_segment_header+, ... ]`
+//!
+//! Each clip header is followed by a list of segment headers, one for each segment contained in the
+//! clip. The pattern repeats for every clip contained in the database.
 
 use core::fmt;
 
@@ -17,62 +40,98 @@ use super::types::{BufferTag, CompressedTracksVersion, QualityTier};
 /// Alignment that the C++ library requires for a `compressed_database` buffer.
 pub const COMPRESSED_DATABASE_ALIGNMENT: usize = 16;
 
-/// `k_database_bulk_data_alignment`: `alignof(database_chunk_header)`.
+/// `k_database_bulk_data_alignment`: the alignment in bytes of the bulk data of a compressed
+/// database, `alignof(database_chunk_header)`.
 pub const DATABASE_BULK_DATA_ALIGNMENT: u32 = 4;
 
-/// `sizeof(database_header)`
+/// `sizeof(database_header)`: the header for `compressed_database`, see [`database_header`]. The
+/// chunk descriptions follow in memory.
 #[doc(hidden)]
 pub const DATABASE_HEADER_SIZE: u32 = 56;
-/// `sizeof(database_chunk_description)`
+/// `sizeof(database_chunk_description)`: the size in bytes of a chunk and its offset, relative to
+/// the start of the bulk data.
 #[doc(hidden)]
 pub const DATABASE_CHUNK_DESCRIPTION_SIZE: u32 = 8;
-/// `sizeof(database_clip_metadata)`
+/// `sizeof(database_clip_metadata)`: the hash of the compressed clip stored in this entry and the
+/// offset of the runtime clip header to update when we stream in/out.
 #[doc(hidden)]
 pub const DATABASE_CLIP_METADATA_SIZE: u32 = 8;
-/// `sizeof(database_chunk_header)`
+/// `sizeof(database_chunk_header)`: the header for compressed database bulk data chunks.
+///
+/// It contains the chunk index, the chunk size in bytes, and the number of segments stored in this
+/// chunk. Chunk segment headers and sample data follow in memory.
 #[doc(hidden)]
 pub const DATABASE_CHUNK_HEADER_SIZE: u32 = 12;
-/// `sizeof(database_chunk_segment_header)`
+/// `sizeof(database_chunk_segment_header)`: the header of a segment within a chunk, see
+/// [`chunk_segment_header`].
 #[doc(hidden)]
 pub const DATABASE_CHUNK_SEGMENT_HEADER_SIZE: u32 = 20;
-/// `sizeof(database_runtime_clip_header)`
+/// `sizeof(database_runtime_clip_header)`: the header for runtime database clips, the hash of the
+/// compressed clip stored in this entry and 4 bytes of padding.
+///
+/// The padding gives it an 8 byte alignment to match `database_runtime_segment_header`. Segment
+/// headers follow in memory.
 #[doc(hidden)]
 pub const DATABASE_RUNTIME_CLIP_HEADER_SIZE: u32 = 8;
-/// `sizeof(database_runtime_segment_header)`
+/// `sizeof(database_runtime_segment_header)`: the header for runtime database segments, one 64 bit
+/// value per database tier.
+///
+/// Each segment can be split into at most 3 tiers with tier 0 being in the compressed clip itself.
+/// As such, each segment can be split into at most 2 tiers within the database, each with its own
+/// chunk.
 #[doc(hidden)]
 pub const DATABASE_RUNTIME_SEGMENT_HEADER_SIZE: u32 = 16;
-/// `sizeof(tracks_database_header)`
+/// `sizeof(tracks_database_header)`: the header for database related metadata in
+/// `compressed_tracks`, the offset of the runtime clip header to update when we stream in/out.
 #[doc(hidden)]
 pub const TRACKS_DATABASE_HEADER_SIZE: u32 = 4;
 
 /// Byte offsets of the `database_header` fields from the start of the header (which follows the
 /// raw buffer header).
+///
+/// The fields with one value per tier are arrays so we can index them with (tier - 1): index 0 is
+/// the medium importance tier, index 1 is the low importance tier.
 #[doc(hidden)]
 pub mod database_header {
+    /// Serialization tag used to distinguish raw buffer types
     pub const TAG: usize = 0;
+    /// Serialization version used to compress the database (16 bits)
     pub const VERSION: usize = 4;
+    /// Misc packed data (16 bits), listed from LSB:
+    /// - Bit 0: is bulk data inline?
+    /// - Bits `[1, 16)`: unused (15 bits)
     pub const MISC_PACKED: usize = 6;
-    /// `num_chunks[2]`
+    /// `num_chunks[2]`: number of chunks stored in the bulk data for each tier
     pub const NUM_CHUNKS: usize = 8;
+    /// Max chunk size contained within, in bytes
     pub const MAX_CHUNK_SIZE: usize = 16;
+    /// Number of clips stored in the database
     pub const NUM_CLIPS: usize = 20;
+    /// Number of segments stored in the database
     pub const NUM_SEGMENTS: usize = 24;
+    /// Offset to a list of clip metadata contained in this database
     pub const CLIP_METADATA_OFFSET: usize = 28;
-    /// `bulk_data_size[2]`
+    /// `bulk_data_size[2]`: size in bytes of the bulk data for each tier
     pub const BULK_DATA_SIZE: usize = 32;
-    /// `bulk_data_offset[2]`
+    /// `bulk_data_offset[2]`: offset to the bulk data for each tier (optional, omitted if not
+    /// inline)
     pub const BULK_DATA_OFFSET: usize = 40;
-    /// `bulk_data_hash[2]`
+    /// `bulk_data_hash[2]`: hash of the bulk data for each tier
     pub const BULK_DATA_HASH: usize = 48;
 }
 
 /// Byte offsets of the `database_chunk_segment_header` fields.
 #[doc(hidden)]
 pub mod chunk_segment_header {
+    /// Hash of the compressed clip stored in this segment
     pub const CLIP_HASH: usize = 0;
+    /// Bit set of which sample indices are stored in this chunk
     pub const SAMPLE_INDICES: usize = 4;
+    /// Offset in the chunk where the segment sample data begins. Relative to start of bulk data.
     pub const SAMPLES_OFFSET: usize = 8;
+    /// Offset of the runtime clip header to update when we stream in/out
     pub const CLIP_HEADER_OFFSET: usize = 12;
+    /// Offset of the runtime segment header to update when we stream in/out
     pub const SEGMENT_HEADER_OFFSET: usize = 16;
 }
 
@@ -131,6 +190,10 @@ impl fmt::Display for CompressedDatabaseError {
 impl core::error::Error for CompressedDatabaseError {}
 
 /// A view over a compressed database (`acl::compressed_database`).
+///
+/// The total size of the buffer can be queried with [`size`](Self::size). A compressed database can
+/// either contain all the data inline within its buffer in one blob or it can be split into smaller
+/// chunks that can be streamed in and out.
 #[derive(Clone, Copy)]
 pub struct CompressedDatabase<'a> {
     bytes: &'a [u8],
@@ -152,7 +215,11 @@ impl fmt::Debug for CompressedDatabase<'_> {
 const HEADER_OFFSET: usize = RAW_BUFFER_HEADER_SIZE;
 
 impl<'a> CompressedDatabase<'a> {
-    /// `make_compressed_database` followed by `is_valid(check_hash)`.
+    /// `make_compressed_database` followed by `is_valid(check_hash)`: creates a view of the
+    /// compressed database in a raw memory buffer, if it is valid and usable.
+    ///
+    /// This mainly validates some invariants as well as ensuring that the memory has not been
+    /// corrupted. If `check_hash` is true, the compressed database hash will also be compared.
     ///
     /// # Errors
     /// When the buffer is too small, misaligned, has the wrong tag or version, or fails the hash
@@ -210,13 +277,17 @@ impl<'a> CompressedDatabase<'a> {
         read_u32(self.bytes, HEADER_OFFSET + offset)
     }
 
-    /// `get_size`: the size in bytes of the database, without the bulk data when it is not inline.
+    /// `get_size`: the size in bytes of the compressed database.
+    ///
+    /// Includes the headers and the size of the inline bulk data (if present), not the bulk data
+    /// when it is not inline.
     #[inline]
     pub fn size(&self) -> u32 {
         read_u32(self.bytes, 0)
     }
 
-    /// `get_total_size`: the size in bytes of the database and its bulk data.
+    /// `get_total_size`: the total size in bytes of the compressed database. Includes non-inline
+    /// bulk data.
     pub fn total_size(&self) -> u32 {
         if self.is_bulk_data_inline() {
             self.size()
@@ -227,32 +298,42 @@ impl<'a> CompressedDatabase<'a> {
         }
     }
 
-    /// `get_bulk_data_size`: zero for the highest tier, which lives in the compressed tracks.
+    /// `get_bulk_data_size`: the size in bytes of the bulk data for the specified tier (medium or
+    /// low), zero for the highest tier.
+    ///
+    /// The database does not contain data for the high importance tier, it lives inside the
+    /// compressed tracks.
     pub fn bulk_data_size(&self, tier: QualityTier) -> u32 {
         tier.database_tier_index().map_or(0, |tier_index| {
             self.header_u32(database_header::BULK_DATA_SIZE + tier_index * 4)
         })
     }
 
-    /// `has_bulk_data`
+    /// `has_bulk_data`: whether or not the specified quality tier contains bulk data.
     pub fn has_bulk_data(&self, tier: QualityTier) -> bool {
         self.bulk_data_size(tier) != 0
     }
 
     /// `get_hash`: FNV-1a hash of the buffer after the raw buffer header.
+    ///
+    /// This is used for sanity checking in case of memory corruption, and to recognize a database
+    /// that relocated in memory.
     #[inline]
     pub fn hash(&self) -> u32 {
         read_u32(self.bytes, 4)
     }
 
-    /// `get_bulk_data_hash`
+    /// `get_bulk_data_hash`: the hash of the bulk data for the specified tier (medium or low), zero
+    /// for the highest tier.
+    ///
+    /// This is only used for sanity checking in case of memory corruption.
     pub fn bulk_data_hash(&self, tier: QualityTier) -> u32 {
         tier.database_tier_index().map_or(0, |tier_index| {
             self.header_u32(database_header::BULK_DATA_HASH + tier_index * 4)
         })
     }
 
-    /// `get_version`
+    /// `get_version`: the binary format version.
     pub fn version(&self) -> CompressedTracksVersion {
         CompressedTracksVersion(read_u16(
             self.bytes,
@@ -260,29 +341,31 @@ impl<'a> CompressedDatabase<'a> {
         ))
     }
 
-    /// `get_num_chunks`
+    /// `get_num_chunks`: the number of chunks contained in this database for the specified tier
+    /// (medium or low), zero for the highest tier.
     pub fn num_chunks(&self, tier: QualityTier) -> u32 {
         tier.database_tier_index().map_or(0, |tier_index| {
             self.header_u32(database_header::NUM_CHUNKS + tier_index * 4)
         })
     }
 
-    /// `get_max_chunk_size`
+    /// `get_max_chunk_size`: the maximum size in bytes of each chunk.
     pub fn max_chunk_size(&self) -> u32 {
         self.header_u32(database_header::MAX_CHUNK_SIZE)
     }
 
-    /// `get_num_clips`
+    /// `get_num_clips`: the number of clips contained in this database.
     pub fn num_clips(&self) -> u32 {
         self.header_u32(database_header::NUM_CLIPS)
     }
 
-    /// `get_num_segments`
+    /// `get_num_segments`: the number of segments contained in this database (for all clips).
     pub fn num_segments(&self) -> u32 {
         self.header_u32(database_header::NUM_SEGMENTS)
     }
 
-    /// `is_bulk_data_inline`
+    /// `is_bulk_data_inline`: whether or not the bulk data is stored inline in this compressed
+    /// database.
     pub fn is_bulk_data_inline(&self) -> bool {
         read_u16(self.bytes, HEADER_OFFSET + database_header::MISC_PACKED) & 1 != 0
     }
@@ -304,10 +387,12 @@ impl<'a> CompressedDatabase<'a> {
     /// (`get_chunk_descriptions_medium` and `get_chunk_descriptions_low`).
     #[doc(hidden)]
     pub fn chunk_descriptions_offset(&self, tier_index: usize) -> usize {
+        // The medium descriptions follow the header
         let medium = DATABASE_HEADER_SIZE.div_ceil(4) * 4;
         if tier_index == 0 {
             medium as usize
         } else {
+            // The low descriptions follow the medium descriptions
             let num_medium_chunks = self.header_u32(database_header::NUM_CHUNKS);
             (medium + num_medium_chunks * DATABASE_CHUNK_DESCRIPTION_SIZE).div_ceil(4) as usize * 4
         }

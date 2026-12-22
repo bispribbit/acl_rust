@@ -56,7 +56,8 @@ pub struct TrackStream {
     pub bit_rate: u8,
 }
 
-/// `track_stream::k_padding`: a vector can be read past the last packed sample.
+/// `track_stream::k_padding`: in order to guarantee the safety of unaligned SIMD loads of every
+/// byte, we add some padding. A vector can be read past the last packed sample.
 const STREAM_PADDING: usize = 15;
 
 impl TrackStream {
@@ -139,12 +140,16 @@ impl TrackStream {
         }
     }
 
-    /// `rotation_track_stream::get_sample`
+    /// `rotation_track_stream::get_sample`: returns a normalized rotation quaternion.
     #[inline(always)]
     pub fn rotation(&self, sample_index: u32) -> Quatf {
         let rotation = self.raw_vector(sample_index);
         match self.rotation_format() {
             RotationFormat::QuatfFull => Quatf::from_vector(rotation),
+            // A drop largest format drops W until `select_dropped_rotation_components` runs, see
+            // its comment.
+            // `quat_from_positive_w_stable` might not yield an accurate quaternion because the
+            // square-root instruction isn't very accurate on small inputs, we need to normalize.
             _ => quat_normalize_stable(quat_from_positive_w_stable(rotation)),
         }
     }
@@ -159,7 +164,8 @@ impl TrackStream {
         self.raw_vector(sample_index.min(self.num_samples - 1))
     }
 
-    /// `strip_last_sample`
+    /// `strip_last_sample`: used during loop optimization, the last sample is removed since the
+    /// first one repeats.
     pub const fn strip_last_sample(&mut self) {
         if self.num_samples_allocated <= 1 {
             return;
@@ -168,7 +174,11 @@ impl TrackStream {
     }
 }
 
-/// `track_stream_range`
+/// `track_stream_range`: the range of the samples of a sub-track.
+///
+/// For a rotation track, the extent only tells us if the track is constant or not since the min/max
+/// we maintain aren't valid rotations. Similarly, the center isn't a valid rotation and is
+/// meaningless.
 #[derive(Clone, Copy, Debug)]
 pub struct TrackStreamRange {
     pub min: Vector4f,
@@ -209,6 +219,8 @@ impl TrackStreamRange {
             self.max.to_array(),
             self.extent.to_array(),
         );
+        // If our error threshold is zero we want to test if we are binary exact
+        // This is used by raw clips, we must preserve the original values
         if threshold == 0.0 {
             (0..4).all(|i| min[i] == max[i])
         } else {
@@ -229,8 +241,13 @@ pub struct TransformRange {
 #[derive(Clone, Debug)]
 pub struct TransformStreams {
     pub default_value: Vqvf,
+    /// Rotation sample 0 before we normalize over the segment, set by `segment_streams`.
+    /// This is used when a sub-track is constant over the segment.
+    /// These values are normalized over the clip (but not over the segment).
     pub constant_rotation: Vector4f,
+    /// Translation sample 0 before we normalize over the segment, see `constant_rotation`.
     pub constant_translation: Vector4f,
+    /// Scale sample 0 before we normalize over the segment, see `constant_rotation`.
     pub constant_scale: Vector4f,
     pub bone_index: u32,
     pub parent_bone_index: u32,
@@ -244,6 +261,8 @@ pub struct TransformStreams {
     pub is_translation_default: bool,
     pub is_scale_constant: bool,
     pub is_scale_default: bool,
+    /// The index in `[x, y, z, w]` of the rotation component that a drop largest format drops in
+    /// this segment.
     pub rotation_dropped_component: u8,
 }
 
@@ -253,16 +272,21 @@ impl TransformStreams {
     }
 }
 
-/// `keyframe_stripping_metadata_t`
+/// `keyframe_stripping_metadata_t`: what the compressed tracks hold for each keyframe when they
+/// include the contributing error.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KeyframeStrippingMetadata {
     /// Clip relative keyframe index, segment relative until `sort_contributing_error`
     pub keyframe_index: u32,
+    /// Segment index this keyframe belongs to, from 0 to num clip segments
     pub segment_index: u32,
     /// In which order to strip the keyframes, `u32::MAX` when the keyframe cannot be stripped
     pub stripping_index: u32,
-    /// The error that remains when the keyframe is removed, in playback units
+    /// The error that remains when the keyframe is removed, in playback units, infinite when the
+    /// keyframe cannot be stripped
     pub stripping_error: f32,
+    /// Whether or not the error at every track is below its precision threshold if this keyframe is
+    /// removed
     pub is_keyframe_trivial: bool,
 }
 
@@ -289,10 +313,14 @@ impl KeyframeStrippingMetadata {
 pub struct SegmentContext {
     pub bone_streams: Vec<TransformStreams>,
     pub ranges: Vec<TransformRange>,
+    /// Optional if we request it in the compression settings.
+    /// Sorted by stripping order within this segment.
     pub contributing_error: Vec<KeyframeStrippingMetadata>,
     pub num_samples: u32,
     pub clip_sample_offset: u32,
     pub segment_index: u32,
+    /// Bit set of which keyframes are hard and retained when keyframe stripping is used: the most
+    /// significant bit is the first keyframe.
     pub hard_keyframes: u32,
     pub are_rotations_normalized: bool,
     pub are_translations_normalized: bool,
@@ -305,28 +333,44 @@ pub struct SegmentContext {
     pub range_data_size: u32,
 }
 
-/// `transform_metadata`
+/// `transform_metadata`: metadata per transform.
 #[derive(Clone, Copy, Debug)]
 pub struct TransformMetadata {
-    /// The leaf chain that holds this transform (`transform_chain`), an index in `leaf_transform_chains`.
+    /// The transform chain this transform belongs to (`transform_chain`): an index in
+    /// `leaf_transform_chains`. A transform in more than one chain has the first one.
     pub transform_chain: Option<u32>,
+    /// Parent transform index of this transform, invalid if at the root. In mesh space, a transform
+    /// has no parent for the error: it is always invalid.
     pub parent_index: u32,
+    /// The precision value from the track description for this transform, divided by the playback
+    /// scale: it is in the units of the clip.
     pub precision: f32,
+    /// The local space shell distance from the track description for this transform.
     pub shell_distance: f32,
 }
 
-/// `rigid_shell_metadata_t`
+/// `rigid_shell_metadata_t`: rigid shell information per transform.
 #[derive(Clone, Copy, Debug)]
 pub struct RigidShellMetadata {
+    /// Dominant shell distance (from transform tip), in the local space of the transform, before
+    /// its own scale (see [`compute_clip_shell_distances`]).
     pub local_shell_distance: f32,
+    /// Precision required on the surface of the rigid shell.
     pub precision: f32,
+    /// The index of the dominant transform (current transform index for leaf transforms).
     pub dominant_transform_index: u32,
+    /// Minimum magnitude of each local scale component when we measure error, so a near-zero or
+    /// zero scale does not hide errors between frames or during cross-blends.
+    /// Equal to `min(0.5 * max_abs_scale, 1.0)` per axis, or 1.0 when `max_abs_scale` is at or
+    /// below the threshold.
     pub scale_floor: [f32; 3],
+    /// True when at least one sample of this transform has a scale component below `scale_floor`.
     pub needs_scale_clamp: bool,
 }
 
 impl RigidShellMetadata {
-    /// `load_scale_floor`
+    /// `load_scale_floor`: the scale floor of a transform with W = 0.0 so the W component is never
+    /// clamped.
     pub fn scale_floor(&self) -> Vector4f {
         Vector4f::new(
             self.scale_floor[0],
@@ -337,7 +381,8 @@ impl RigidShellMetadata {
     }
 }
 
-/// `clamp_scale_to_floor`: a scale with a magnitude below the floor gets the signed floor.
+/// `clamp_scale_to_floor`: clamps a scale sample using its own sign. Each component with a
+/// magnitude below the floor gets the signed floor.
 pub fn clamp_scale_to_floor(scale: Vector4f, scale_floor: Vector4f) -> Vector4f {
     let s = scale.to_array();
     let f = scale_floor.to_array();
@@ -352,30 +397,54 @@ pub fn clamp_scale_to_floor(scale: Vector4f, scale_floor: Vector4f) -> Vector4f 
     Vector4f::new(lane(0), lane(1), lane(2), lane(3))
 }
 
-/// `clip_context`
+/// `clip_context`: represents the working space for a clip (raw or lossy).
 #[derive(Clone, Debug, Default)]
 pub struct ClipContext {
+    /// List of segments contained. Raw contexts only have a single segment.
     pub segments: Vec<SegmentContext>,
+    /// List of clip wide range information for each transform.
     pub ranges: Vec<TransformRange>,
+    /// List of metadata for each transform.
     pub metadata: Vec<TransformMetadata>,
-    /// One sorted list of transform indices per leaf (`leaf_transform_chains`, a bitset per leaf in C++).
+    /// List of transform indices for each leaf transform to track transform chains: one sorted list
+    /// per leaf (`leaf_transform_chains`, a bitset per leaf in C++).
     pub leaf_transform_chains: Vec<Vec<u32>>,
+    /// List of transform indices sorted by parent first then sibling transforms are sorted by their
+    /// transform index.
     pub sorted_transforms_parent_first: Vec<u32>,
+    /// List of shell metadata for each transform.
+    /// Data is aggregate of whole clip.
+    /// Shared between the raw and lossy clip contexts.
     pub clip_shell_metadata: Rc<[RigidShellMetadata]>,
+    /// Topology metadata.
+    /// Data is aggregate of whole clip.
+    /// Shared between the raw and lossy clip contexts.
     pub topology: Rc<ClipTopology>,
+    /// Optional if we request it in the compression settings.
+    /// Sorted by stripping order within this clip.
     pub contributing_error: Vec<KeyframeStrippingMetadata>,
+    /// With a drop largest rotation format and more than one segment: the rotation component that
+    /// each segment drops, `segment_index * num_bones + transform_index`, see
+    /// `select_dropped_rotation_components`. `segment_streams` copies it into the transform streams
+    /// of each segment.
     pub rotation_dropped_components: Vec<u8>,
     pub num_bones: u32,
     pub num_samples: u32,
     pub sample_rate: f32,
     pub duration: f32,
     pub looping_policy: SampleLoopingPolicy,
+    /// The scale of a sample without scale and the default scale of the compressed data: 0.0 or
+    /// 1.0.
+    /// See `TransformBase::default_scale`.
     pub default_scale: f32,
+    /// The uniform scale of the clip at playback, see `TrackArray::playback_scale`.
+    /// The precision in `metadata` is already divided by it: it is in the units of the clip.
     pub playback_scale: f32,
     pub are_rotations_normalized: bool,
     pub are_translations_normalized: bool,
     pub are_scales_normalized: bool,
     pub has_scale: bool,
+    /// True with vqsf tracks: the compressed tracks store one scale component.
     pub has_uniform_scale: bool,
     pub has_stripped_keyframes: bool,
     pub num_leaf_transforms: u32,
@@ -390,6 +459,8 @@ impl ClipContext {
         is_additive_base: bool,
         space: TransformSpace,
     ) -> (Self, bool) {
+        // A VQ track has no scale, each of its samples uses this scale
+        // An additive base has no additive format, its default scale is 1.0
         let clip_default_scale = if is_additive_base { 1.0 } else { default_scale };
         let vq_scale = Vector4f::splat(clip_default_scale);
         let num_transforms = track_list.num_tracks();
@@ -401,6 +472,8 @@ impl ClipContext {
         let mut metadata = Vec::with_capacity(num_transforms as usize);
         for (transform_index, track) in track_list.tracks().iter().enumerate() {
             let desc = transform_track_desc(track_list, transform_index, vq_scale);
+            // The parent index of each transform is the one that compression uses to measure the
+            // error. In mesh space, a transform has no parent for the error
             let parent_index = space.error_parent_index(desc.parent_index);
             let mut rotations = TrackStream::new(
                 num_samples,
@@ -425,6 +498,8 @@ impl ClipContext {
             );
             for sample_index in 0..num_samples {
                 let transform = track.transform_sample(sample_index, vq_scale);
+                // If we request raw data and we are already normalized, retain the original value
+                // otherwise we normalize for safety
                 let rotation = if rotation_format != RotationFormat::QuatfFull
                     || !quat_is_normalized(transform.rotation, 0.00001)
                 {
@@ -450,6 +525,7 @@ impl ClipContext {
                 rotations,
                 translations,
                 scales,
+                // Constant and default detection is handled during sub-track compacting
                 is_rotation_constant: false,
                 is_rotation_default: false,
                 is_translation_constant: false,
@@ -461,11 +537,15 @@ impl ClipContext {
             metadata.push(TransformMetadata {
                 transform_chain: None,
                 parent_index,
+                // The error at playback is the error in the units of the clip multiplied by the
+                // playback scale. We compare the error in the units of the clip with the precision
+                // in the same units
                 precision: desc.precision / track_list.playback_scale(),
                 shell_distance: desc.shell_distance,
             });
         }
 
+        // Create a single segment with the whole clip
         let segment = SegmentContext {
             bone_streams,
             num_samples,
@@ -488,15 +568,27 @@ impl ClipContext {
             ..Default::default()
         };
 
+        // Initialize our hierarchy information
         if num_transforms != 0 {
+            // Calculate which bones are leaf bones that have no children
+            // By default everything is marked as a leaf
+            // We'll then iterate on every transform and mark their parent as non-leaf
             let mut is_leaf = vec![true; num_transforms as usize];
             for meta in &context.metadata {
+                // If we have a parent, mark it as not being a leaf bone (it has at least one child)
                 if meta.parent_index != INVALID_TRACK_INDEX {
                     is_leaf[meta.parent_index as usize] = false;
                 }
             }
+            // Build our transform chains
+            // Each leaf transform is part of a unique chain
+            // When a leaf is found, we assign it a new chain. We then iterate through the parent
+            // transforms, adding them to the chain
+            // Each non-leaf transform visited is assigned the first chain that contains it
+            // This allows easy traversal between one transform and its parents
             for transform_index in 0..num_transforms {
                 if !is_leaf[transform_index as usize] {
+                    // Skip non-leaf bones
                     continue;
                 }
                 let leaf_index = context.leaf_transform_chains.len() as u32;
@@ -505,6 +597,8 @@ impl ClipContext {
                 while chain_bone_index != INVALID_TRACK_INDEX {
                     chain.push(chain_bone_index);
                     let meta = &mut context.metadata[chain_bone_index as usize];
+                    // We assign a bone chain the first time we find a bone that isn't part of one
+                    // already
                     if meta.transform_chain.is_none() {
                         meta.transform_chain = Some(leaf_index);
                     }
@@ -515,6 +609,10 @@ impl ClipContext {
                 context.leaf_transform_chains.push(chain);
             }
             context.num_leaf_transforms = context.leaf_transform_chains.len() as u32;
+            // We sort our transform indices by parent first
+            // If two transforms have the same parent index, we sort them by their transform index
+            // We add 1 to parent indices to cause the invalid index to wrap around to 0 since
+            // parents come first, they'll have the lowest value
             let metadata = &context.metadata;
             context
                 .sorted_transforms_parent_first
@@ -552,19 +650,43 @@ pub fn transform_track_desc(
     desc
 }
 
-/// `transform_space_context_t`: the space of the clip and the poses of its additive base.
+/// `transform_space_context_t`: holds the data that compression uses to put a sample of a clip in
+/// the space where it measures the error.
+///
+/// It holds the transform space of the clip, the additive base of the clip, and its additive
+/// format:
+/// - the pose of each sample of the base, as [`Vqvf`], in the transform space of the clip
+/// - the sample of the base that each sample of the clip uses
+///
+/// The base holds raw data. Thus we sample it one time, when we create the context, and compression
+/// reads the base poses from here. The base is in local space. In mesh and mesh rotation space, we
+/// put each base pose in that space here.
+///
+/// A sample of the clip uses the sample of the base at the same normalized time, rounded to the
+/// nearest sample. We do not interpolate.
 pub struct SpaceContext<'a> {
     space: TransformSpace,
     base_format: AdditiveClipFormat,
+    /// The base adapter of the `custom` format, `None` with the other formats.
     base_adapter: Option<&'a dyn TransformBaseAdapter>,
     num_transforms: u32,
     num_base_samples: u32,
+    /// One pose for each base sample, one [`Vqvf`] for each transform in a pose.
     base_poses: Vec<Vqvf>,
+    /// One base sample index for each clip sample.
     base_sample_indices: Vec<u32>,
 }
 
 impl<'a> SpaceContext<'a> {
-    /// `transform_space_context_t::initialize`
+    /// `transform_space_context_t::initialize`: samples the base and finds the base sample of each
+    /// clip sample.
+    ///
+    /// - `space`: the transform space of the clip
+    /// - `base`: the additive format of the clip, `None` when the clip has no base, and the base
+    ///   adapter of the `Custom` format
+    /// - `base_clip`: the clip context of the base, not used when the format is `None`
+    /// - `clip_track_list`: the clip that uses the base, it gives the transform hierarchy
+    /// - `clip_num_samples`, `clip_sample_rate`, `clip_duration`: the clip that uses the base
     pub fn new(
         space: TransformSpace,
         base: &TransformBase<'a>,
@@ -584,6 +706,7 @@ impl<'a> SpaceContext<'a> {
             base_sample_indices: Vec::new(),
         };
         let Some(base_clip) = base_clip.filter(|_| base.format != AdditiveClipFormat::None) else {
+            // No base, nothing to sample
             return result;
         };
         let num_transforms = base_clip.num_bones;
@@ -600,6 +723,7 @@ impl<'a> SpaceContext<'a> {
         result
             .base_poses
             .reserve(num_base_samples as usize * num_transforms as usize);
+        // Sample the base
         for base_sample_index in 0..num_base_samples {
             for transform_index in 0..num_transforms {
                 result
@@ -607,6 +731,8 @@ impl<'a> SpaceContext<'a> {
                     .push(base_clip.transform_sample(transform_index, base_sample_index));
             }
         }
+        // In mesh and mesh rotation space, the clip combines with the base in that space
+        // The base has the transform hierarchy of the clip
         if space != TransformSpace::Local {
             let parent_indices: Vec<u32> = clip_track_list
                 .tracks()
@@ -623,32 +749,44 @@ impl<'a> SpaceContext<'a> {
                 local_to_space(space, pose, &parent_indices, &order);
             }
         }
+        // Find the base sample of each clip sample
         result.base_sample_indices = (0..clip_num_samples)
             .map(|clip_sample_index| {
+                // The sample time is calculated from the full clip duration to be consistent with
+                // decompression
                 let sample_time = (clip_sample_index as f32 / clip_sample_rate).min(clip_duration);
                 let base_sample_time =
                     base_sample_time(sample_time, clip_duration, num_base_samples, base_duration);
+                // With uniform sample distributions, we do not interpolate.
                 uniform_sample_key(num_base_samples, base_clip.sample_rate, base_sample_time)
             })
             .collect();
         result
     }
 
+    /// The transform space of the clip.
     pub const fn space(&self) -> TransformSpace {
         self.space
     }
 
+    /// Whether or not the clip has a base.
     pub fn has_base(&self) -> bool {
         self.base_format != AdditiveClipFormat::None
     }
 
+    /// The base pose that a clip sample uses: one [`Vqvf`] for each transform.
     pub fn base_pose(&self, clip_sample_index: u32) -> &[Vqvf] {
         let base_sample_index = self.base_sample_indices[clip_sample_index as usize] as usize;
         let n = self.num_transforms as usize;
         &self.base_poses[base_sample_index * n..base_sample_index * n + n]
     }
 
-    /// `apply_base`
+    /// `apply_base`: applies the base to a transform of a clip sample and returns the result, it
+    /// does not normalize it.
+    ///
+    /// The error measurement and the runtime combine the transforms with the same function and do
+    /// not normalize the result. Thus compression must not normalize it either, or its error does
+    /// not agree.
     pub fn apply_base(
         &self,
         clip_sample_index: u32,
@@ -659,7 +797,9 @@ impl<'a> SpaceContext<'a> {
         self.combine_with_base(transform_index, base_transform, transform)
     }
 
-    /// `combine_with_base`
+    /// `combine_with_base`: combines a transform with a base transform and returns the result, it
+    /// does not normalize it.
+    /// With the `Custom` format, the base adapter combines them.
     pub fn combine_with_base(
         &self,
         transform_index: u32,
@@ -675,7 +815,11 @@ impl<'a> SpaceContext<'a> {
     }
 }
 
-/// `get_base_sample_time`
+/// `get_base_sample_time`: returns the time in the base of a sample time in the clip.
+///
+/// The clip and the base start and end together: the time in the base is proportional to the time
+/// in the clip. A base with one sample and a clip with one sample (its duration is 0) use the first
+/// base sample.
 pub fn base_sample_time(
     clip_sample_time: f32,
     clip_duration: f32,
@@ -695,9 +839,13 @@ pub fn uniform_sample_key(num_samples: u32, sample_rate: f32, sample_time: f32) 
         num_samples,
         sample_rate,
         sample_time,
+        // Our samples are uniform, grab the nearest samples
         SampleRoundingPolicy::Nearest,
+        // Never consider our clip as looping when compressing
         SampleLoopingPolicy::Clamp,
     );
+    // When we sample uniformly, we always round to the nearest sample.
+    // As such, we don't need to interpolate.
     if samples.interpolation_alpha == 0.0 {
         samples.sample_index0
     } else {
@@ -705,7 +853,9 @@ pub fn uniform_sample_key(num_samples: u32, sample_rate: f32, sample_time: f32) 
     }
 }
 
-/// `sort_transforms_parent_first` of `transform_space_context.h`.
+/// `sort_transforms_parent_first` of `transform_space_context.h`: returns each transform index, a
+/// parent before its children.
+/// With a parent cycle (not valid), the transforms of the cycle come last, in index order.
 fn sort_transforms_parent_first(parent_indices: &[u32]) -> Vec<u32> {
     let num_transforms = parent_indices.len();
     let mut is_sorted = vec![false; num_transforms];
@@ -726,6 +876,7 @@ fn sort_transforms_parent_first(parent_indices: &[u32]) -> Vec<u32> {
             }
         }
         if order.len() == num_sorted_before {
+            // A cycle, we cannot sort the remaining transforms
             for (transform_index, &sorted) in is_sorted.iter().enumerate() {
                 if !sorted {
                     order.push(transform_index as u32);
@@ -743,13 +894,16 @@ pub fn convert_pose_to_space(space: TransformSpace, pose: &mut [Vqvf], parent_in
     local_to_space(space, pose, parent_indices, &order);
 }
 
-/// `local_to_space`: converts a local pose in place.
+/// `local_to_space`: puts a local space pose in a transform space in place: mesh or mesh rotation.
+/// The local space does not change the pose.
+/// `order` lists each parent before its children, see [`sort_transforms_parent_first`].
 fn local_to_space(space: TransformSpace, pose: &mut [Vqvf], parent_indices: &[u32], order: &[u32]) {
     let num_transforms = pose.len();
     for &transform_index in order {
         let transform_index = transform_index as usize;
         let parent_index = parent_indices[transform_index];
         if parent_index == INVALID_TRACK_INDEX || parent_index as usize >= num_transforms {
+            // A root is in mesh space
             continue;
         }
         let parent = pose[parent_index as usize];
@@ -763,6 +917,9 @@ fn local_to_space(space: TransformSpace, pose: &mut [Vqvf], parent_indices: &[u3
                 };
             }
             TransformSpace::MeshRotation => {
+                // The rotations go in mesh space, the translations and scales stay in local space:
+                // this is the base pose of the mesh rotation space, see
+                // `TransformSpace::MeshRotation`
                 transform.rotation = quat_mul(transform.rotation, parent.rotation).normalize();
             }
             TransformSpace::Local => {}
@@ -770,10 +927,34 @@ fn local_to_space(space: TransformSpace, pose: &mut [Vqvf], parent_indices: &[u3
     }
 }
 
-/// `k_min_scale_floor_threshold`
+/// `k_min_scale_floor_threshold`: a local scale with max absolute value at or below this threshold
+/// across the clip falls back to a scale floor of 1.0 when we measure error.
+///
+/// This catches hidden props scaled to 0.0 or 0.0001 on every frame, while keeping small constant
+/// scales such as 0.01 (cm to m) and 0.001 (mm to m).
 const MIN_SCALE_FLOOR_THRESHOLD: f32 = 1.0e-4;
 
-/// `compute_clip_shell_distances` with the clip context adapter.
+/// `compute_clip_shell_distances` with the clip context adapter: we use the raw data to compute the
+/// rigid shell of each transform.
+///
+/// The rigid shell of a transform covers its own shell and the shells of its descendants. Its shell
+/// distance is in the local space of the transform, before its own scale: the test that uses it
+/// applies the object space transform to the shell points (see `ConstantTestContext`).
+///
+/// A descendant at the distance `r` with the precision `P` must stay within its precision when the
+/// error at the shell distance `R` stays within the precision of the shell. The error of a point is
+/// at most the error of the translation plus the error of the rotation and the scale times its
+/// distance, thus the error grows linearly with the distance. We keep the smallest precision
+/// `P_min` of the descendants, and for each descendant, we keep the distance `r * P_min / P`: it is
+/// the distance with the same ratio of error to precision. The shell distance is the largest of
+/// these distances, and the dominant transform is the descendant that gives it.
+///
+/// A child is at the distance `|t|` from its parent, in the space of its parent before the parent
+/// scale. The scale of the child multiplies the distances in its own space by up to its largest
+/// scale: with a rotation between two non-uniform scales, the stretch is at most the product of the
+/// largest scales. Thus the child gives its parent the distance
+/// `|t| + largest scale * child shell distance`, with the largest values over the samples. In the
+/// mesh space, the transforms have no parent.
 pub fn compute_clip_shell_distances(
     raw_clip: &ClipContext,
     space_context: &SpaceContext,
@@ -781,13 +962,17 @@ pub fn compute_clip_shell_distances(
     let num_transforms = raw_clip.num_bones as usize;
     let num_samples = raw_clip.num_samples;
     if num_transforms == 0 || num_samples == 0 {
+        // No transforms or no samples present, no shell distances
         return Vec::new();
     }
     let has_additive_base = space_context.has_base();
     let topology = &raw_clip.topology;
+    // The largest length of the local translation and the per-axis min/max absolute local scale of
+    // each transform
     let mut max_translation_lengths = vec![0.0_f32; num_transforms];
     let mut min_abs_scales = vec![Vector4f::splat(f32::MAX); num_transforms];
     let mut max_abs_scales = vec![Vector4f::zero(); num_transforms];
+    // Initialize our output shell metadata
     let mut shell_metadata: Vec<RigidShellMetadata> = raw_clip
         .metadata
         .iter()
@@ -803,6 +988,7 @@ pub fn compute_clip_shell_distances(
 
     for sample_index in 0..num_samples {
         for transform_index in 0..num_transforms {
+            // Sample our local transform, the base applies to it
             let mut local_transform =
                 raw_clip.transform_sample(transform_index as u32, sample_index);
             if has_additive_base {
@@ -823,6 +1009,7 @@ pub fn compute_clip_shell_distances(
         }
     }
 
+    // Compute the per-axis scale floor for each transform
     for transform_index in 0..num_transforms {
         let min_abs = min_abs_scales[transform_index].to_array();
         let max_abs = max_abs_scales[transform_index].to_array();
@@ -841,6 +1028,7 @@ pub fn compute_clip_shell_distances(
             || min_abs[2] < scale_floor[2];
     }
 
+    // Each transform gives its shell to its parent, the children come before their parent
     for transform_index in topology.leaves_first() {
         let transform_index = transform_index as usize;
         let parent_index = topology.transforms[transform_index].parent_index;
@@ -857,13 +1045,16 @@ pub fn compute_clip_shell_distances(
             scalar_max(effective_max_x, effective_max_y),
             effective_max_z,
         );
+        // The shell of the transform in the space of its parent, before the parent scale
         let shell_distance = max_translation_lengths[transform_index]
             + (max_scale * transform_shell.local_shell_distance);
+        // We scale both distances to the smallest precision
         let min_precision = scalar_min(transform_shell.precision, parent_shell.precision);
         let scaled_shell_distance = shell_distance * (min_precision / transform_shell.precision);
         let scaled_parent_shell_distance =
             parent_shell.local_shell_distance * (min_precision / parent_shell.precision);
         if scaled_shell_distance > scaled_parent_shell_distance {
+            // We are the new dominant transform
             parent_shell.local_shell_distance = scaled_shell_distance;
             parent_shell.dominant_transform_index = transform_shell.dominant_transform_index;
         } else {
@@ -887,10 +1078,12 @@ pub fn scalar_min(lhs: f32, rhs: f32) -> f32 {
 }
 
 impl SpaceContext<'_> {
+    /// The number of samples in the base.
     pub const fn num_base_samples(&self) -> u32 {
         self.num_base_samples
     }
 
+    /// The base pose of a base sample: one [`Vqvf`] for each transform.
     pub fn base_pose_at_base_sample(&self, base_sample_index: u32) -> &[Vqvf] {
         let n = self.num_transforms as usize;
         let start = base_sample_index as usize * n;

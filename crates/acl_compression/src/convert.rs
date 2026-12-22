@@ -100,10 +100,14 @@ pub fn transform_track_description(
 }
 
 /// `acl_impl::raw_sampling_decompression_settings`: full precision formats, no normalization.
+///
+/// It only supports raw formats. This ensures we don't interpolate when we can avoid it to maintain
+/// the original accuracy and it strips the code we don't need for faster decompression.
 struct RawSamplingDecompressionSettings;
 
 impl DecompressionSettings for RawSamplingDecompressionSettings {
     fn rotation_normalization_policy() -> RotationNormalizationPolicy {
+        // Disable normalization. This is only safe if we know the input data is already normalized!
         RotationNormalizationPolicy::Never
     }
     fn is_rotation_format_supported(format: RotationFormat) -> bool {
@@ -119,6 +123,9 @@ impl DecompressionSettings for RawSamplingDecompressionSettings {
 
 /// `acl_impl::debug_track_writer`: one `vqvf` or one vector per track. Default sub-tracks are
 /// skipped, thus they keep the value they were initialized with.
+///
+/// It holds each transform as a VQV transform: a VQ track has no scale, a VQS track has a uniform
+/// scale.
 pub(crate) struct DebugTrackWriter {
     pub transforms: Vec<Vqvf>,
     pub values: Vec<Vector4f>,
@@ -236,6 +243,7 @@ fn sample_all<S: DecompressionSettings>(
     let duration = tracks.finite_duration(tracks.looping_policy());
     for sample_index in 0..num_samples {
         let sample_time = (sample_index as f32 / sample_rate).min(duration);
+        // Round to nearest to land directly on a sample
         context.seek(sample_time, SampleRoundingPolicy::Nearest);
         context.decompress_tracks(writer);
         store(writer, sample_index);
@@ -246,6 +254,9 @@ fn sample_all<S: DecompressionSettings>(
 /// `convert_track_list(compressed_tracks, track_array)`: the raw tracks of compressed tracks
 /// that hold their descriptions in their metadata.
 ///
+/// This is a lossless process if all the metadata is present.
+/// The compressed tracks do not hold the transform space: the track array is in local space.
+///
 /// # Errors
 /// When the descriptions are missing or the tracks cannot be decompressed.
 pub fn convert_to_track_array(tracks: CompressedTracks<'_>) -> Result<TrackArray, ConvertError> {
@@ -254,10 +265,13 @@ pub fn convert_to_track_array(tracks: CompressedTracks<'_>) -> Result<TrackArray
     let num_samples = tracks.num_samples_per_track() as usize;
     let sample_rate = tracks.sample_rate();
     let is_transform = track_type.is_transform();
+    // Scalar tracks with extended samples become extended raw tracks to retain each sample
+    // interpolator
     let has_extended_samples = !is_transform && tracks.has_extended_samples();
 
     let mut result = TrackArray::new(num_tracks);
     result.set_name(tracks.name());
+    // Setup our track metadata and allocate memory
     for track_index in 0..num_tracks {
         let mut track = if is_transform {
             let desc = transform_track_description(&tracks, track_index)
@@ -324,7 +338,9 @@ pub fn convert_to_track_array(tracks: CompressedTracks<'_>) -> Result<TrackArray
     let full_precision = tracks.rotation_format() == RotationFormat::QuatfFull
         && tracks.translation_format() == VectorFormat::Vector3fFull
         && tracks.scale_format() == VectorFormat::Vector3fFull;
+    // Decompress and populate our track data
     if is_transform && full_precision {
+        // Our input transform data uses full precision, retain it
         sample_all::<RawSamplingDecompressionSettings>(tracks, &mut writer, store)?;
     } else {
         sample_all::<AllFeaturesDecompressionSettings>(tracks, &mut writer, store)?;
@@ -333,6 +349,7 @@ pub fn convert_to_track_array(tracks: CompressedTracks<'_>) -> Result<TrackArray
     for (track_index, (track, track_samples)) in
         result.tracks_mut().iter_mut().zip(samples).enumerate()
     {
+        // The interpolator of each sample of a compressed scalar track, for the raw extended tracks
         let interpolator = |sample_index: usize| {
             if compressed_sample_is_linear(&tracks, track_index as u32, sample_index as u32) {
                 SampleInterpolator::Linear

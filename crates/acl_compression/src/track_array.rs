@@ -20,7 +20,10 @@ use acl_decompression::context::scalar_clamp;
 use acl_decompression::track_writer::{TrackWriter, write_scale};
 use alloc::{string::String, vec, vec::Vec};
 
-/// Tracks with the same type, number of samples and sample rate (`acl::track_array`).
+/// An array of tracks (`acl::track_array`).
+///
+/// Although each track contained within is untyped, each track must have the same type. They must
+/// all have the same sample rate and the same number of samples.
 #[derive(Clone, Debug)]
 pub struct TrackArray {
     tracks: Vec<Track>,
@@ -43,7 +46,7 @@ impl Default for TrackArray {
 }
 
 impl TrackArray {
-    /// An array of `num_tracks` empty tracks.
+    /// An array with the specified number of tracks. Tracks will be empty by default.
     pub fn new(num_tracks: u32) -> Self {
         Self {
             tracks: vec![Track::default(); num_tracks as usize],
@@ -86,11 +89,16 @@ impl TrackArray {
             .expect("a track index within the track array")
     }
 
-    /// The number of samples of the first track, or 0.
+    /// Returns the number of samples per track in this array: the number of samples of the first
+    /// track, or 0.
+    ///
+    /// This does not account for the repeating first sample when the wrap looping policy is used.
+    /// See `SampleLoopingPolicy` for details.
     pub fn num_samples_per_track(&self) -> u32 {
         self.tracks.first().map_or(0, Track::num_samples)
     }
 
+    /// The interpolator of the first track, or linear.
     pub fn track_interpolator(&self) -> TrackInterpolator {
         self.tracks
             .first()
@@ -104,19 +112,25 @@ impl TrackArray {
             .map_or(TrackType::Float1f, Track::track_type)
     }
 
+    /// The sample rate of the first track, or 0.
     pub fn sample_rate(&self) -> f32 {
         self.tracks.first().map_or(0.0, Track::sample_rate)
     }
 
     fn num_samples_for_duration(&self) -> u32 {
         let mut num_samples = self.num_samples_per_track();
+        // When we wrap, we artificially insert a repeating first sample at the end of non-empty
+        // clips
         if self.looping_policy == SampleLoopingPolicy::Wrap && num_samples != 0 {
             num_samples += 1;
         }
         num_samples
     }
 
-    /// `get_duration`: with the wrap looping policy, the first sample repeats at the end.
+    /// `get_duration`: the duration of the tracks in this array.
+    ///
+    /// Note that the duration depends on the looping policy: with the wrap looping policy, the
+    /// first sample repeats at the end. See `SampleLoopingPolicy` for details.
     pub fn duration(&self) -> f32 {
         if self.tracks.is_empty() {
             return 0.0;
@@ -124,7 +138,9 @@ impl TrackArray {
         calculate_duration(self.num_samples_for_duration(), self.sample_rate())
     }
 
-    /// `get_finite_duration`.
+    /// `get_finite_duration`: the finite duration of the tracks in this array.
+    ///
+    /// Note that the duration depends on the looping policy. See `SampleLoopingPolicy` for details.
     pub fn finite_duration(&self) -> f32 {
         if self.tracks.is_empty() {
             return 0.0;
@@ -140,18 +156,37 @@ impl TrackArray {
         self.name = name.into();
     }
 
+    /// Returns the space of the transform tracks, see [`TransformSpace`].
+    ///
+    /// Compression uses it to measure the error in object space. Scalar tracks do not use it.
+    ///
+    /// Defaults to `Local`.
     pub const fn transform_space(&self) -> TransformSpace {
         self.transform_space
     }
 
+    /// Sets the space of the transform tracks, see [`TransformSpace`]. Scalar tracks do not use it.
     pub const fn set_transform_space(&mut self, space: TransformSpace) {
         self.transform_space = space;
     }
 
+    /// Returns the uniform scale that the runtime applies to the whole clip at playback. For
+    /// example, a designer scales a character, or the game spawns it with a random scale.
+    ///
+    /// The error that the runtime shows is the object space error multiplied by this scale. Thus
+    /// compression divides the precision of each transform track by this scale, and the error
+    /// functions multiply the error of the transform tracks by this scale.
+    ///
+    /// The precision, the error, and the keyframe stripping threshold are in playback units. The
+    /// shell distance stays in the units of the clip. Scalar tracks do not use it.
+    ///
+    /// Defaults to 1.0.
     pub const fn playback_scale(&self) -> f32 {
         self.playback_scale
     }
 
+    /// Sets the uniform scale that the runtime applies to the whole clip at playback. It must be
+    /// positive and finite. See [`Self::playback_scale`]. Scalar tracks do not use it.
     pub const fn set_playback_scale(&mut self, scale: f32) {
         self.playback_scale = scale;
     }
@@ -161,17 +196,30 @@ impl TrackArray {
     }
 
     /// `set_looping_policy`: raw tracks cannot use `AsCompressed`, which is ignored.
+    ///
+    /// Note that when wrap policy is used, an extra repeating first sample is artificially inserted
+    /// at the end of the clip. This artificial sample maps to the first sample, it only lives once
+    /// in memory. This allows us to interpolate from the last sample back to the first sample when
+    /// looping and wrapping during playback. See `SampleLoopingPolicy` for details.
     pub fn set_looping_policy(&mut self, policy: SampleLoopingPolicy) {
         if policy != SampleLoopingPolicy::AsCompressed {
             self.looping_policy = policy;
         }
     }
 
-    /// `track_array::is_valid`.
+    /// `track_array::is_valid`: returns whether a track array is valid or not. An array is valid
+    /// if:
+    /// - It is empty
+    /// - All tracks have the same type
+    /// - All tracks have the same number of samples
+    /// - All tracks have the same sample rate
+    /// - All tracks are valid
+    /// - The output indices are unique and contiguous
     ///
     /// # Errors
     /// The reason the track list is not valid.
     pub fn is_valid(&self) -> Result<(), &'static str> {
+        // The comparison is false with NaN
         if !(self.playback_scale.is_finite() && self.playback_scale > 0.0) {
             return Err("The playback scale must be positive and finite");
         }
@@ -205,6 +253,7 @@ impl TrackArray {
             }
         }
 
+        // Validate output indices
         let mut num_outputs = 0;
         for (track_index, track) in self.tracks.iter().enumerate() {
             let output_index = track.output_index();
@@ -238,21 +287,31 @@ impl TrackArray {
     }
 
     /// `get_raw_size`: the size in bytes of the samples, without padding for transforms.
+    ///
+    /// Note that this differs from the actual memory used by an instance of this type. It is meant
+    /// for comparison against the compressed size.
     pub fn raw_size(&self) -> u32 {
         let num_samples = self.num_samples_per_track();
         let track_type = self.track_type();
         self.tracks
             .iter()
             .map(|track| match track_type {
+                // 4 rotation floats, 3 translation floats, 3 scale floats
                 TrackType::Vqvf => num_samples * 10 * 4,
+                // 4 rotation floats, 3 translation floats
                 TrackType::Vqf => num_samples * 7 * 4,
+                // 4 rotation floats, 3 translation floats, 1 scale float
                 TrackType::Vqsf => num_samples * 8 * 4,
                 _ => num_samples * track.samples().sample_size(),
             })
             .sum()
     }
 
-    /// `sample_tracks`: samples every track at `sample_time` and writes the values.
+    /// `sample_tracks`: samples all tracks within this array at the specified sample time and
+    /// desired rounding policy. Track samples are written out using the [`TrackWriter`] provided.
+    ///
+    /// The `sample_time` value must be within `[0, clip duration]` inclusive otherwise it will be
+    /// clamped.
     pub fn sample_tracks<W: TrackWriter>(
         &self,
         sample_time: f32,
@@ -261,6 +320,8 @@ impl TrackArray {
     ) {
         let num_samples = self.num_samples_per_track();
         let sample_rate = self.sample_rate();
+        // Clamp for safety, the caller should normally handle this but in practice, it often isn't
+        // the case
         let duration = self.finite_duration();
         let sample_time = scalar_clamp(sample_time, 0.0, duration);
 
@@ -268,6 +329,7 @@ impl TrackArray {
             num_samples,
             sample_rate,
             sample_time,
+            // Allow per track usage, keeps the code simpler to maintain
             SampleRoundingPolicy::PerTrack,
             self.looping_policy,
         );
@@ -283,6 +345,8 @@ impl TrackArray {
             apply_rounding_policy(interpolation_alpha, SampleRoundingPolicy::Floor),
             apply_rounding_policy(interpolation_alpha, SampleRoundingPolicy::Ceil),
             apply_rounding_policy(interpolation_alpha, SampleRoundingPolicy::Nearest),
+            // The writer should give another policy for each track. In case it does not, we
+            // interpolate
             no_rounding_alpha,
         ];
         let constant_none_alpha = find_constant_interpolation_alpha(
@@ -318,7 +382,11 @@ impl TrackArray {
         }
     }
 
-    /// `sample_track`: samples one track at `sample_time` and writes its value.
+    /// `sample_track`: samples a single track within this array at the specified sample time and
+    /// desired rounding policy. The track sample is written out using the [`TrackWriter`] provided.
+    ///
+    /// The `sample_time` value must be within `[0, clip duration]` inclusive otherwise it will be
+    /// clamped.
     pub fn sample_track<W: TrackWriter>(
         &self,
         track_index: u32,
@@ -329,6 +397,8 @@ impl TrackArray {
         let track = self.track(track_index);
         let num_samples = self.num_samples_per_track();
         let sample_rate = self.sample_rate();
+        // Clamp for safety, the caller should normally handle this but in practice, it often isn't
+        // the case
         let duration = self.finite_duration();
         let sample_time = scalar_clamp(sample_time, 0.0, duration);
         let policy = writer.rounding_policy(rounding_policy, track_index);
@@ -386,10 +456,13 @@ fn lerp_transform<T: TransformSample>(
     alpha: f32,
     policy: SampleRoundingPolicy,
 ) -> (Quatf, Vector4f, bool) {
+    // We normalize rotations for safety, just like we do during compression when building the raw
+    // context
     let rotation0 = quat_normalize_stable(value0.rotation());
     let rotation1 = quat_normalize_stable(value1.rotation());
     if policy != SampleRoundingPolicy::None {
         // Quat lerp isn't truly stable since we normalize, return a stable value explicitly
+        // True if interpolation alpha is 0.0, false otherwise
         let use_first = alpha == 0.0;
         if use_first {
             (rotation0, value0.translation(), true)
@@ -501,6 +574,7 @@ fn sample_track_impl<W: TrackWriter>(
         TrackSamples::Vq(v) => {
             let (v0, v1) = key_pair(v, key_frame0, key_frame1);
             let (rotation, translation, _) = lerp_transform(v0, v1, alpha, policy);
+            // A VQ track has no scale, we do not write it
             writer.write_rotation(track_index, rotation);
             writer.write_translation(track_index, translation);
         }

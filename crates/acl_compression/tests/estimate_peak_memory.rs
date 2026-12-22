@@ -107,6 +107,8 @@ fn reset_peak() -> isize {
     size
 }
 
+/// The peak of the live bytes of this thread since [`reset_peak`], without the bytes that were live
+/// when it was called.
 fn peak_size(base_size: isize) -> usize {
     (PEAK_SIZE.with(Cell::get) - base_size).unsigned_abs()
 }
@@ -197,7 +199,7 @@ const CLIP_SHAPES: [ClipShape; 7] = [
 ];
 
 // A smaller set of shapes for the variants of the settings and of the clip: one sample, two
-// samples, and two segments
+// samples, and two segments. Each variant is a separate test, thus the tests can run in parallel.
 const VARIANT_CLIP_SHAPES: [ClipShape; 3] =
     [shape(1, 1, false), shape(3, 2, false), shape(16, 32, false)];
 

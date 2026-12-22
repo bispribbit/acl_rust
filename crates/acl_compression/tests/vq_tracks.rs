@@ -255,6 +255,7 @@ fn test_vq_compression(additive_format: AdditiveClipFormat) {
     let vq_bytes = vq_buffer.as_bytes();
     let vqv_bytes = vqv_buffer.as_bytes();
     let size = vq_compressed.size() as usize;
+    // The raw buffer header holds the size and the hash, we skip it
     let num_different_bytes = (RAW_BUFFER_HEADER_SIZE..size)
         .filter(|&offset| offset != TRACK_TYPE_OFFSET && vq_bytes[offset] != vqv_bytes[offset])
         .count();

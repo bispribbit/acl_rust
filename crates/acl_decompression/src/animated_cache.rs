@@ -5,6 +5,22 @@
 //! Port of `acl/decompression/impl/animated_track_cache.transform.h`,
 //! `steps/animated_unpack_vec3.h` and `steps/animated_unpack_uniform_scale.h` (the SSE 4-wide
 //! path, without the AVX 8-wide variant).
+//!
+//! Performance notes of the C++ library:
+//! - Using SOA after unpacking vec3 appears to be slightly slower. Full groups aren't super common
+//!   because animated translation/scale isn't common. But even with clips with lots of full groups,
+//!   SOA remains slightly slower. It seems the longer dependency chains offsets the gain from using
+//!   all SIMD lanes.
+//! - Removing the unpack prefetches seems to harm performance, especially on mobile. Its author
+//!   also tried reworking them to be more optimal for single segment usage but while there was a
+//!   small win on desktop, mobile remained under performing.
+//! - On x86/x64 platforms the prefetching instruction can have a long latency and it requires a few
+//!   other registers to compute the address which is problematic when registers are scarce. As
+//!   such, we attempt to hide the prefetching behind longer latency instructions like square-roots
+//!   and divisions. (On other platforms the C++ library prefetches as soon as possible instead;
+//!   there, `prefetch` does nothing in this port.)
+//! - The AVX 8-wide variant is often slower than the 4-wide code path: it is measurably slower on
+//!   Intel Haswell and AMD Zen2 CPUs. It is off by default in the C++ library.
 #![expect(
     clippy::cast_ptr_alignment,
     reason = "every cast pointer is read with read_unaligned, _mm_loadu_* or _mm_loadl_epi64, which accept any alignment"
@@ -51,7 +67,9 @@ const UNIFORM_SCALE_SEGMENT_RANGE_DATA_SIZE: usize = 2;
 /// `k_uniform_scale_clip_range_data_size`
 const UNIFORM_SCALE_CLIP_RANGE_DATA_SIZE: usize = 8;
 
+/// How many rounding modes we cache: none, floor, ceil, nearest.
 const NUM_ROUNDING_MODES: usize = 4;
+/// Our cache size, for each rounding mode: two groups of 4 samples.
 const CACHE_SIZE: u32 = 8;
 
 /// The entry of a rounding mode in a cache of `CACHE_SIZE` entries per mode; the index is below 8 and 4 more entries fit.
@@ -64,6 +82,13 @@ const fn entry_ptr_from(
     base.wrapping_add(policy as usize * CACHE_SIZE as usize + cache_index as usize)
 }
 
+/// The number of bits that the per sub-track metadata holds for the raw bit rate (32 bits per
+/// component).
+///
+/// The metadata stores the number of bits on 5 bits which has a max value of 31. To do so, we remap
+/// 32 to 31 since that value is unused. Versions before 2.1.99.1 store 32. Bits 5 and 6 hold the
+/// index of the rotation component that the segment drops with the `quatf_drop_largest_variable`
+/// format. See `write_format_per_track_data` in `acl_compression`.
 #[inline(always)]
 fn num_raw_bit_rate_bits(version: CompressedTracksVersion) -> u32 {
     if version >= CompressedTracksVersion::V02_01_99_1 {
@@ -163,13 +188,26 @@ mod masks {
 use masks::RangeReductionMasks;
 
 /// `segment_animated_scratch_v0`: segment range data in SOA form, xyz only.
+///
+/// To facilitate AVX and wider SIMD usage, we store our data interleaved in a single contiguous
+/// array:
+/// - Segment 0 has a base offset of 0 bytes and afterwards every write has a 32 byte offset
+/// - Segment 1 has a base offset of 16 bytes and afterwards every write has a 32 byte offset
 #[repr(C, align(32))]
 struct SegmentAnimatedScratch {
+    /// min.xxxx0, min.xxxx1, min.yyyy0, min.yyyy1, min.zzzz0, min.zzzz1
     segment_range_min: [Vector4f; 6],
+    /// extent.xxxx0, extent.xxxx1, extent.yyyy0, extent.yyyy1, extent.zzzz0, extent.zzzz1
     segment_range_extent: [Vector4f; 6],
 }
 
 /// `segment_animated_sampling_context_v0`
+///
+/// Data is ordered in groups of 4 animated sub-tracks (e.g rot0, rot1, rot2, rot3). All rotation
+/// groups come first followed by translations then scales. The metadata and the segment range data
+/// of rotations are padded to 4 sub-tracks. Otherwise there is no extra padding and the last group
+/// of each type might be less than 4 sub-tracks. This is because we always process 4 animated
+/// sub-tracks at a time and cache the results.
 #[derive(Clone, Copy)]
 pub struct SegmentSamplingContext {
     /// Metadata of the current sub-track
@@ -177,6 +215,9 @@ pub struct SegmentSamplingContext {
     /// Range information (or constant sample if bit rate is 0) of the current sub-track in this segment
     pub segment_range_data: *const u8,
     /// Base of animated sample data, constant and doesn't change after init
+    ///
+    /// Constant bit rate sub-tracks (with a bit rate of 0) do not contain samples. As such, their
+    /// group will not contain 4 sub-tracks.
     pub animated_track_data: *const u8,
     /// Bit offset of the current animated sub-track
     pub animated_track_data_bit_offset: u32,
@@ -202,9 +243,17 @@ impl SegmentSamplingContext {
 
 /// `track_cache_v0` with 8 entries and 4 rounding modes.
 pub struct TrackCache {
+    /// Our cached values, `CACHE_SIZE` for each rounding mode
     cached_samples: MaybeUninit<[[Vector4f; CACHE_SIZE as usize]; NUM_ROUNDING_MODES]>,
+    /// The index to write the next cache entry when we unpack
+    ///
+    /// Effective index value is modulo `CACHE_SIZE` what is stored here, guaranteed to never wrap
     cache_write_index: u32,
+    /// The index to read the next cache entry when we consume
+    ///
+    /// Effective index value is modulo `CACHE_SIZE` what is stored here, guaranteed to never wrap
     cache_read_index: u32,
+    /// How many we have left to unpack in total
     num_left_to_unpack: u32,
 }
 
@@ -219,6 +268,7 @@ impl TrackCache {
         }
     }
 
+    /// Returns the number of cached entries.
     #[inline(always)]
     const fn num_cached(&self) -> u32 {
         self.cache_write_index.wrapping_sub(self.cache_read_index)
@@ -256,6 +306,10 @@ impl TrackCache {
 
 /// `unpack_segment_range_data`: 4 sub-tracks of segment range data into the SOA scratch.
 ///
+/// Segment range is packed: min.xxxx, min.yyyy, min.zzzz, extent.xxxx, extent.yyyy, extent.zzzz.
+///
+/// About 9 cycles with AVX on Skylake (C++).
+///
 /// # Safety
 /// `segment_range_data` must be valid for reads of 24 bytes.
 #[inline(always)]
@@ -277,6 +331,9 @@ unsafe fn unpack_segment_range_data(
                 _mm_loadu_si128(segment_range_data.cast::<__m128i>());
             let extent_yyyy_zzzz_u8 = _mm_loadl_epi64(segment_range_data.add(16).cast::<__m128i>());
 
+            // Convert from u8 to u32
+            // With SSE4, `_mm_cvtepu8_epi32` would have the same instruction count: the C++ library
+            // observed no measurable benefit
             let zero = _mm_setzero_si128();
             let min_xxxx_yyyy_u16 = _mm_unpacklo_epi8(min_xxxx_yyyy_zzzz_extent_xxxx_u8, zero);
             let min_zzzz_extent_xxxx_u16 =
@@ -320,6 +377,8 @@ unsafe fn unpack_segment_range_data(
         )
     };
 
+    // Prefetch the next cache line even if we don't have any data left
+    // By the time we unpack again, it will have arrived in the CPU cache
     prefetch(segment_range_data.wrapping_add(64));
 
     output_scratch.segment_range_min[scratch_offset] = min_xxxx;
@@ -331,6 +390,12 @@ unsafe fn unpack_segment_range_data(
 }
 
 /// `remap_segment_range_data4`
+///
+/// About 19 cycles with AVX on Skylake (C++).
+///
+/// We mask out the ranges that we ignore, not the remapped result. The result depends on the
+/// unpacked values: if they stall (e.g. due to cache miss), masking it has to wait. Masking the
+/// ranges is independent and so can happen for free if the scheduler window is long enough.
 #[inline(always)]
 fn remap_segment_range_data4(
     segment_scratch: &SegmentAnimatedScratch,
@@ -343,10 +408,12 @@ fn remap_segment_range_data4(
     let one_v = Vector4f::splat(1.0);
 
     let ignore_mask = range_reduction_masks.segment_mask();
+    // Mask out the segment min we ignore
     let min_xxxx = ignore_mask.and_not(segment_scratch.segment_range_min[scratch_offset]);
     let min_yyyy = ignore_mask.and_not(segment_scratch.segment_range_min[scratch_offset + 2]);
     let min_zzzz = ignore_mask.and_not(segment_scratch.segment_range_min[scratch_offset + 4]);
 
+    // Mask out the segment extent we ignore
     let extent_xxxx = Vector4f::select(
         ignore_mask,
         one_v,
@@ -363,12 +430,15 @@ fn remap_segment_range_data4(
         segment_scratch.segment_range_extent[scratch_offset + 4],
     );
 
+    // Remap
     *xxxx = xxxx.mul_add(extent_xxxx, min_xxxx);
     *yyyy = yyyy.mul_add(extent_yyyy, min_yyyy);
     *zzzz = zzzz.mul_add(extent_zzzz, min_zzzz);
 }
 
 /// `remap_clip_range_data4`
+///
+/// About 24 cycles with AVX on Skylake (C++).
 ///
 /// # Safety
 /// `clip_range_data` must be valid for reads of `num_to_unpack * 24 + 16` bytes.
@@ -386,6 +456,7 @@ unsafe fn remap_clip_range_data4(
     yyyy1: &mut Vector4f,
     zzzz1: &mut Vector4f,
 ) {
+    // Always load 4x rotations, we might contain garbage in a few lanes but it's fine
     let load_size = num_to_unpack as usize * 4;
 
     let clip_range_mask0 = range_reduction_masks0.clip_mask();
@@ -422,6 +493,7 @@ unsafe fn remap_clip_range_data4(
     let extent_yyyy1 = Vector4f::select(clip_range_mask1, one_v, extent_yyyy);
     let extent_zzzz1 = Vector4f::select(clip_range_mask1, one_v, extent_zzzz);
 
+    // Remap
     *xxxx0 = xxxx0.mul_add(extent_xxxx0, min_xxxx0);
     *yyyy0 = yyyy0.mul_add(extent_yyyy0, min_yyyy0);
     *zzzz0 = zzzz0.mul_add(extent_zzzz0, min_zzzz0);
@@ -434,10 +506,33 @@ unsafe fn remap_clip_range_data4(
 /// The sample of a rotation sub-track with a constant bit rate: 16 bits per component stored in the
 /// segment range data.
 ///
+/// Segment range is packed: min.xxxx, min.yyyy, min.zzzz, extent.xxxx, extent.yyyy, extent.zzzz.
+/// Our constant sample value is packed 8 bits in each group in the sample's lane. To load our
+/// sample, we need to load:
+/// - x: `(min.x[unpack_index] << 8) | min.y[unpack_index]`
+/// - y: `(min.z[unpack_index] << 8) | extent.x[unpack_index]`
+/// - z: `(extent.y[unpack_index] << 8) | extent.z[unpack_index]`
+///
+/// This is more complicated than if we were in AOS form but constant bit rates are somewhat rare
+/// while nearly every sample has segment range information which is a lot simpler to load in SOA
+/// form.
+///
+/// The caller offsets `shifted_segment_range_data` by `unpack_index`.
+///
 /// # Safety
 /// `shifted_segment_range_data` must be valid for reads of 21 bytes.
 #[inline(always)]
 unsafe fn unpack_constant_bit_rate_rotation(shifted_segment_range_data: *const u8) -> Vector4f {
+    // TODO: Use SIMD for this
+    // Load min.xxxx, min.yyyy, 8 bytes, offset by our sample index such that the first byte is our
+    // sample
+    // Unpack low and interleave xxxx, yyyy, we end up with sample.x in our first lane as u16
+    // Unpack low to convert to u32, sample.x lives in lane 0, repeat for sample.yz
+    // Total of 2x loads (re-use first load and interleave high for sample.y), 5x unpack
+    // Merge sample.xy together (1x shuffle)
+    // Merge sample.xyz together (1x shuffle)
+    // Convert to floats and normalize
+    //
     // SAFETY: the caller guarantees 21 readable bytes.
     unsafe {
         let read = |offset: usize| u32::from(*shifted_segment_range_data.add(offset));
@@ -449,6 +544,8 @@ unsafe fn unpack_constant_bit_rate_rotation(shifted_segment_range_data: *const u
 }
 
 /// `unpack_animated_quat`: unpacks up to 4 rotations of one segment, without range reduction.
+///
+/// Returns the masks of the samples that skip the segment and the clip range reduction.
 ///
 /// # Safety
 /// The sampling context must point into the clip and the clip must hold the samples.
@@ -472,11 +569,20 @@ unsafe fn unpack_animated_quat<S: DecompressionSettings>(
     let mut animated_track_data_bit_offset =
         segment_sampling_context.animated_track_data_bit_offset;
 
+    // For SIMD, can we load constant samples and write them to scratch? Afterwards its the same as
+    // packed on 16 bits
+    // We get 4 short branches (test, cmp, 6x loads, 3x ORs, 3x writes, load immediate) followed by
+    // a common code path for all 4 samples
+    // Maybe we can write in SOA order directly, and we could even write the scaling value per lane,
+    // load ones multiply 3 times for xyz in SOA
+    //
     // SAFETY: the caller guarantees the data is in bounds.
     unsafe {
         for unpack_index in 0..num_to_unpack {
             let rotation_as_vec;
             if is_variable {
+                // Bits [5, 6] hold the dropped component with the quatf_drop_largest_variable
+                // format
                 let num_bits_at_bit_rate =
                     u32::from(*format_per_track_data.add(unpack_index as usize)) & 0x1F;
 
@@ -509,6 +615,7 @@ unsafe fn unpack_animated_quat<S: DecompressionSettings>(
                     sample_clip_range_ignore_mask = 0x00;
                 }
 
+                // Masks are used in little endian format so the first sample is in the LSB end
                 segment_range_ignore_mask |= sample_segment_range_ignore_mask << (unpack_index * 8);
                 clip_range_ignore_mask |= sample_clip_range_ignore_mask << (unpack_index * 8);
             } else if is_rotation_format_full_supported::<S>(rotation_format) {
@@ -526,26 +633,21 @@ unsafe fn unpack_animated_quat<S: DecompressionSettings>(
         }
     }
 
-    // Prefetch the next cache line even if we don't have any data left
-    // By the time we unpack again, it will have arrived in the CPU cache
+    // We do not prefetch here (the C++ library does, on platforms other than x86/x64)
+    // `unpack_rotation_group` prefetches the next metadata and animated data behind its
+    // square-roots and divisions
     // If our format is full precision, we have at most 4 samples per cache line
     // If our format is drop W, we have at most 5.33 samples per cache line
 
-    // If our pointer was already aligned to a cache line before we unpacked our 4 values,
-    // it now points to the first byte of the next cache line. Any offset between 0-63 will fetch it.
-    // If our pointer had some offset into a cache line, we might have spanned 2 cache lines.
-    // If this happens, we probably already read some data from the next cache line in which
-    // case we don't need to prefetch it and we can go to the next one. Any offset after the end
-    // of this cache line will fetch it. For safety, we prefetch 63 bytes ahead.
-    // Prefetch 4 samples ahead in all levels of the CPU cache
-
     if is_variable {
+        // Skip our used metadata data, all groups are padded to 4 elements
         segment_sampling_context.format_per_track_data = format_per_track_data.wrapping_add(4);
     }
 
     segment_sampling_context.animated_track_data_bit_offset = animated_track_data_bit_offset;
 
     if is_variable {
+        // Skip our used segment range data, all groups are padded to 4 elements
         segment_sampling_context.segment_range_data = segment_range_data.wrapping_add(6 * 4);
         RangeReductionMasks::new(segment_range_ignore_mask, clip_range_ignore_mask)
     } else {
@@ -582,8 +684,11 @@ unsafe fn unpack_single_animated_quat<S: DecompressionSettings>(
         let mut rotation_as_vec;
         if is_rotation_format_variable_supported::<S>(rotation_format) {
             // Skip the samples before ours in the group
+            // TODO: Can we do an alternate more efficient implementation? We want to increment by
+            // one if num bits == 31
             let mut skip_size = 0;
             for skip_index in 0..unpack_index.min(3) {
+                // Bits [5, 6] can hold the dropped component
                 let num_bits_at_bit_rate =
                     u32::from(*format_per_track_data.add(skip_index as usize)) & 0x1F;
                 skip_size += if num_bits_at_bit_rate == num_raw_bit_rate_bits {
@@ -633,6 +738,8 @@ unsafe fn unpack_single_animated_quat<S: DecompressionSettings>(
         // Remap within our ranges
         if is_rotation_format_variable_supported::<S>(rotation_format) {
             if context.has_segments && segment_range_ignore_mask == 0 {
+                // Segment range is packed: min.xxxx, min.yyyy, min.zzzz, extent.xxxx, extent.yyyy,
+                // extent.zzzz
                 segment_range_data = segment_range_data.add(unpack_index as usize); // Offset to our sample
                 let read = |offset: usize| f32::from(*segment_range_data.add(offset));
                 let segment_range_min =
@@ -664,6 +771,9 @@ unsafe fn unpack_single_animated_quat<S: DecompressionSettings>(
 
 /// `unpack_grouped_animated_vector3`
 ///
+/// Unpacks a group of up to 4 translations or scales of one segment. The caller moves the clip
+/// range data pointer since both segments share it.
+///
 /// # Safety
 /// The sampling contexts must point into the clip and the clip must hold the samples.
 #[inline(always)]
@@ -687,6 +797,25 @@ unsafe fn unpack_grouped_animated_vector3<A: VectorAdapter>(
         segment_sampling_context.animated_track_data_bit_offset;
     let mut clip_range_data = clip_range_data;
 
+    // TODO: Unpack segment ranges in bulk
+    // Similar to what we do for rotations, we could swizzle the data for ranges and store in SoA
+    // form when we have a full group of 4 (TBD if its worth it for partial groups)
+    // We almost always unpack segment range data when we have segments since we are rarely constant
+    // or raw
+    // This would make it easy to unpack with AVX
+    // AVX2 adds support for _mm256_cvtepi8_epi32 which could fold the load+cvt into a single
+    // instruction
+    // We could interleave range unpacking for both segments
+    // Store unpacked range on the stack in AoS form
+    // Range remap would then be cheap, mul+add loading directly from memory with SSE with 2 extra
+    // loads on NEON
+    // We could remove the need to branch to apply it if we can somehow fixup the load ptr to point
+    // to constants perhaps with a cmp+cmov but I suspect the branch might still win since it'll be
+    // predicted
+    // For clip ranges, we almost always apply them as well meaning the branch is predicted but we
+    // could benefit from moving the loads earlier. They might cache miss like the sample loads and
+    // we could hide their latency.
+    //
     // SAFETY: the caller guarantees the data is in bounds.
     unsafe {
         for unpack_index in 0..num_to_unpack as usize {
@@ -695,10 +824,15 @@ unsafe fn unpack_grouped_animated_vector3<A: VectorAdapter>(
                 let mut num_bits_at_bit_rate = u32::from(*format_per_track_data);
                 format_per_track_data = format_per_track_data.add(1);
 
+                // We retain a branch for constant unpacking as it is generally correctly predicted
+                // by the processor and this yields a small improvement over a branchless approach.
+                // We have no branch to choose between raw/variable as the instructions to unpack
+                // them are quite similar and can be folded together cheaply.
                 if num_bits_at_bit_rate == 0 {
                     // Constant bit rate
                     sample = unpack_vector3_u48_unsafe(segment_range_data);
                 } else {
+                    // Remap 31 to 32, see `num_raw_bit_rate_bits`
                     num_bits_at_bit_rate = if num_bits_at_bit_rate >= 31 {
                         32
                     } else {
@@ -712,8 +846,9 @@ unsafe fn unpack_grouped_animated_vector3<A: VectorAdapter>(
                     animated_track_data_bit_offset += num_bits_at_bit_rate * 3;
                 }
 
+                // Remap within our ranges
                 if context.has_segments {
-                    // Constant samples and raw samples skip the segment range
+                    // If we aren't raw or constant (32 or 0 bits), apply segment range remapping
                     if num_bits_at_bit_rate & 0x1F != 0 {
                         let segment_range_min = unpack_vector3_u24_unsafe(segment_range_data);
                         let segment_range_extent =
@@ -723,7 +858,7 @@ unsafe fn unpack_grouped_animated_vector3<A: VectorAdapter>(
                     segment_range_data = segment_range_data.add(6);
                 }
 
-                // Raw samples skip the clip range
+                // If we aren't raw (32 bits), apply clip range remapping
                 if num_bits_at_bit_rate & 0x20 == 0 {
                     let clip_range_min = Vector4f::load(clip_range_data);
                     let clip_range_extent = Vector4f::load(clip_range_data.add(12));
@@ -739,20 +874,34 @@ unsafe fn unpack_grouped_animated_vector3<A: VectorAdapter>(
                 sample = Vector4f::zero();
             }
 
+            // TODO: Fill in W component with something sensible?
             *output_scratch.as_mut_ptr().add(unpack_index) = sample;
         }
     }
 
+    // Update our pointers
     segment_sampling_context.format_per_track_data = format_per_track_data;
     segment_sampling_context.segment_range_data = segment_range_data;
     segment_sampling_context.animated_track_data_bit_offset = animated_track_data_bit_offset;
 
+    // Prefetch the next cache line even if we don't have any data left
+    // By the time we unpack again, it will have arrived in the CPU cache
+    //
+    // If our pointer was already aligned to a cache line before we unpacked our 4 values, it now
+    // points to the first byte of the next cache line. Any offset between 0-63 will fetch it.
+    // If our pointer had some offset into a cache line, we might have spanned 2 cache lines. If
+    // this happens, we probably already read some data from the next cache line in which case we
+    // don't need to prefetch it and we can go to the next one. Any offset after the end of this
+    // cache line will fetch it. For safety, we prefetch 63 bytes ahead.
+    // Prefetch 4 samples ahead in all levels of the CPU cache
     prefetch(format_per_track_data.wrapping_add(60));
     prefetch(animated_track_data.wrapping_add((animated_track_data_bit_offset / 8) as usize + 63));
     prefetch(segment_range_data.wrapping_add(48));
 }
 
 /// `unpack_single_animated_vector3`
+///
+/// Unpacks a single translation or scale within a group, without the cache.
 ///
 /// # Safety
 /// The sampling contexts must point into the clip and the clip must hold the samples.
@@ -779,10 +928,16 @@ unsafe fn unpack_single_animated_vector3<A: VectorAdapter>(
 
     // SAFETY: the caller guarantees the data is in bounds.
     unsafe {
+        // Range ignore flags are used to skip range normalization at the clip and/or segment levels
+        // Each sample has two bits like so:
+        // - 0x01 = ignore segment level
+        // - 0x02 = ignore clip level
         let range_ignore_flags;
         let mut sample;
         if is_vector_format_variable_supported::<A>(format) {
             // Skip the samples before ours in the group
+            // TODO: Can we do an alternate more efficient implementation? We want to increment by
+            // one if num bits == 31
             let mut skip_size = 0;
             for skip_index in 0..unpack_index.min(3) {
                 let num_bits_at_bit_rate =
@@ -828,12 +983,14 @@ unsafe fn unpack_single_animated_vector3<A: VectorAdapter>(
         // Remap within our ranges
         if is_vector_format_variable_supported::<A>(format) {
             if context.has_segments && range_ignore_flags & 0x01 == 0 {
+                // Apply segment range remapping
                 let segment_range_min = unpack_vector3_u24_unsafe(segment_range_data);
                 let segment_range_extent = unpack_vector3_u24_unsafe(segment_range_data.add(3));
                 sample = sample.mul_add(segment_range_extent, segment_range_min);
             }
 
             if range_ignore_flags & 0x02 == 0 {
+                // Apply clip range remapping
                 let clip_range_min = Vector4f::load(clip_range_data);
                 let clip_range_extent = Vector4f::load(clip_range_data.add(12));
                 sample = sample.mul_add(clip_range_extent, clip_range_min);
@@ -845,6 +1002,17 @@ unsafe fn unpack_single_animated_vector3<A: VectorAdapter>(
 }
 
 /// `unpack_uniform_scale_sample`: returns the sample and the number of animated bits it uses.
+///
+/// A uniform scale (vqsf) stores a single component for each scale sub-track:
+/// - The constant bit rate sample in the segment range data: 16 bits (2 bytes)
+/// - The segment range data: min.x and extent.x with 8 bits each (2 bytes)
+/// - The clip range data: min.x and extent.x as floats (8 bytes)
+/// - The animated sample: `num_bits_at_bit_rate` bits, or 32 bits when raw or with full precision
+///
+/// The compressor keeps the same value in x, y, and z. To return the same value as a vector3
+/// sub-track would, we use the same vector math. The value is in each of the 4 lanes.
+///
+/// `num_bits_at_bit_rate` is the value in the per track metadata, or 32 with full precision.
 ///
 /// # Safety
 /// The pointers must hold the sample data.
@@ -871,12 +1039,14 @@ unsafe fn unpack_uniform_scale_sample(
         }
 
         let (mut sample, num_animated_bits) = if num_bits_at_bit_rate == 0 {
+            // Constant bit rate: the sample is in the segment range data, 16 bits
             let sample_u16 = segment_range_data.cast::<u16>().read_unaligned();
             (
                 Vector4f::splat(f32::from(sample_u16)).mul_scalar(INV_U16_MAX),
                 0,
             )
         } else {
+            // Remap 31 to 32, see `num_raw_bit_rate_bits`
             num_bits_at_bit_rate = if num_bits_at_bit_rate >= 31 {
                 32
             } else {
@@ -897,6 +1067,7 @@ unsafe fn unpack_uniform_scale_sample(
             (sample, num_bits_at_bit_rate)
         };
 
+        // If we aren't raw or constant (32 or 0 bits), apply segment range remapping
         if has_segments && num_bits_at_bit_rate & 0x1F != 0 {
             let segment_range_min =
                 Vector4f::splat(f32::from(*segment_range_data)).mul_scalar(INV_U8_MAX);
@@ -905,6 +1076,7 @@ unsafe fn unpack_uniform_scale_sample(
             sample = sample.mul_add(segment_range_extent, segment_range_min);
         }
 
+        // If we aren't raw (32 bits), apply clip range remapping
         if num_bits_at_bit_rate & 0x20 == 0 {
             let clip_range_min = Vector4f::broadcast(clip_range_data);
             let clip_range_extent = Vector4f::broadcast(clip_range_data.add(4));
@@ -916,6 +1088,9 @@ unsafe fn unpack_uniform_scale_sample(
 }
 
 /// `unpack_grouped_animated_uniform_scale`
+///
+/// Unpacks a group of up to 4 uniform scale samples. Each value is in all 4 lanes. The caller moves
+/// the clip range data pointer, like with `unpack_grouped_animated_vector3`.
 ///
 /// # Safety
 /// The sampling contexts must point into the clip and the clip must hold the samples.
@@ -970,16 +1145,21 @@ unsafe fn unpack_grouped_animated_uniform_scale<A: VectorAdapter>(
         }
     }
 
+    // Update our pointers
     segment_sampling_context.format_per_track_data = format_per_track_data;
     segment_sampling_context.segment_range_data = segment_range_data;
     segment_sampling_context.animated_track_data_bit_offset = animated_track_data_bit_offset;
 
+    // Prefetch the next cache line even if we don't have any data left
+    // By the time we unpack again, it will have arrived in the CPU cache
     prefetch(format_per_track_data.wrapping_add(60));
     prefetch(animated_track_data.wrapping_add((animated_track_data_bit_offset / 8) as usize + 63));
     prefetch(segment_range_data.wrapping_add(48));
 }
 
 /// `unpack_single_animated_uniform_scale`
+///
+/// Unpacks a single uniform scale sample within a group. The value is in all 4 lanes.
 ///
 /// # Safety
 /// The sampling contexts must point into the clip and the clip must hold the samples.
@@ -1004,6 +1184,7 @@ unsafe fn unpack_single_animated_uniform_scale<A: VectorAdapter>(
     // SAFETY: the caller guarantees the data is in bounds.
     unsafe {
         let num_bits_at_bit_rate = if is_variable {
+            // Skip prior samples
             for skip_index in 0..unpack_index as usize {
                 let num_bits = u32::from(*format_per_track_data.add(skip_index));
                 animated_track_data_bit_offset += if num_bits >= 31 { 32 } else { num_bits };
@@ -1051,7 +1232,10 @@ unsafe fn count_animated_group_bit_size(
     let mut group_bit_size_per_component1 = 0;
     // SAFETY: the caller guarantees the reads are in bounds.
     unsafe {
+        // TODO: Can we do an alternate more efficient implementation? We want to increment by one
+        // if num bits == 31
         for index in 0..(num_groups_to_skip * 4) as usize {
+            // Bits [5, 6] can hold the dropped rotation component
             let num_bits_at_bit_rate0 = u32::from(*format_per_track_data0.add(index)) & 0x1F;
             let num_bits_at_bit_rate1 = u32::from(*format_per_track_data1.add(index)) & 0x1F;
             group_bit_size_per_component0 += if num_bits_at_bit_rate0 == num_raw_bit_rate_bits {
@@ -1070,11 +1254,19 @@ unsafe fn count_animated_group_bit_size(
 }
 
 /// `animated_track_cache_v0`
+///
+/// Unpacks the animated sub-tracks in groups of 4, interpolates them, and caches the results. A
+/// cache has room for one sample per rounding mode. The sampling contexts at index 0 and 1 are the
+/// ones of the two key frames that we interpolate, which are in the same segment most of the time.
 pub struct AnimatedTrackCache {
     pub rotations: TrackCache,
     pub translations: TrackCache,
     pub scales: TrackCache,
 
+    /// Range information of the current sub-track in the clip, for each sub-track type
+    ///
+    /// Data is ordered in groups of 4 like in `SegmentSamplingContext`, without padding: the last
+    /// group might be less than 4 sub-tracks.
     pub clip_range_data_rotations: *const u8,
     pub clip_range_data_translations: *const u8,
     pub clip_range_data_scales: *const u8,
@@ -1144,12 +1336,13 @@ impl AnimatedTrackCache {
         let num_animated_rotation_sub_tracks_padded =
             num_animated_rotation_sub_tracks.next_multiple_of(4) as usize;
 
-        // Rotation metadata is padded to 4 sub-tracks (16 bytes)
+        // Translation range data follows rotations, no padding
         let rotation_clip_range_data_size = if are_rotations_variable { 24 } else { 0 };
         let clip_range_data_translations = clip_range_data_rotations.wrapping_add(
             num_animated_rotation_sub_tracks as usize * rotation_clip_range_data_size,
         );
 
+        // Rotation metadata is padded to 4 sub-tracks (1 byte each)
         let rotation_per_track_metadata_size = usize::from(are_rotations_variable);
         let format_per_track_data_translations0 = format_per_track_data_rotations0.wrapping_add(
             num_animated_rotation_sub_tracks_padded * rotation_per_track_metadata_size,
@@ -1158,6 +1351,7 @@ impl AnimatedTrackCache {
             num_animated_rotation_sub_tracks_padded * rotation_per_track_metadata_size,
         );
 
+        // Rotation range data is padded to 4 sub-tracks (6 bytes each)
         let rotation_segment_range_data_size = if are_rotations_variable { 6 } else { 0 };
         let segment_range_data_translations0 = segment_range_data_rotations0.wrapping_add(
             num_animated_rotation_sub_tracks_padded * rotation_segment_range_data_size,
@@ -1171,6 +1365,7 @@ impl AnimatedTrackCache {
         let animated_track_data_bit_offset_translations1 =
             animated_track_data_bit_offset_rotations1.wrapping_add(rotation_bit_size1);
 
+        // Every sub-track uses the same base animated track data pointer
         let segment_sampling_context_translations = [
             SegmentSamplingContext {
                 format_per_track_data: format_per_track_data_translations0,
@@ -1192,6 +1387,7 @@ impl AnimatedTrackCache {
             let are_translations_variable =
                 is_vector_format_variable_supported::<TranslationAdapter<S>>(translation_format);
 
+            // Scale data just follows the translation data without any extra padding
             let translation_clip_range_data_size = if are_translations_variable { 24 } else { 0 };
             let clip_range_data_scales = clip_range_data_translations.wrapping_add(
                 num_animated_translation_sub_tracks as usize * translation_clip_range_data_size,
@@ -1244,12 +1440,21 @@ impl AnimatedTrackCache {
         self.clip_range_data_rotations
     }
 
+    /// Returns true when `unpack_rotation_group` must run: rotations are left to unpack and less
+    /// than 4 rotations are in the cache.
+    ///
+    /// The callers test it before each call. In the C++ library, the compiler can decide not to
+    /// inline `unpack_rotation_group`, and on Windows x64 a call saves and restores 8 GPRs and 10
+    /// XMM registers.
     #[inline(always)]
     pub const fn should_unpack_rotation_group(&self) -> bool {
         self.rotations.num_left_to_unpack != 0 && self.rotations.num_cached() < 4
     }
 
     /// `unpack_rotation_group`
+    ///
+    /// Unpacks the next group of up to 4 rotations into the cache, and prefetches the next cache
+    /// line. Call it only when `should_unpack_rotation_group` returns true.
     #[inline(always)]
     pub fn unpack_rotation_group<S: DecompressionSettings>(&mut self, context: &PersistentContext) {
         let num_left_to_unpack = self.rotations.num_left_to_unpack;
@@ -1276,6 +1481,8 @@ impl AnimatedTrackCache {
         // SAFETY: the sampling contexts point into the clip, which holds the groups we unpack. The
         // segment scratch is fully written before it is read when the clip has segments.
         unsafe {
+            // We start by unpacking our segment range data into our scratch memory
+            // We often only use a single segment to interpolate, we can avoid redundant work
             if is_variable && context.has_segments {
                 unpack_segment_range_data(
                     self.segment_sampling_context_rotations[0].segment_range_data,
@@ -1292,6 +1499,11 @@ impl AnimatedTrackCache {
                     );
                 }
 
+                // Our segment range data takes 24 bytes per group (4 samples, 6 bytes each), each
+                // cache line fits 2.67 groups
+                // The index comes from the C++ library which means to alternate between both
+                // segments, but the write index is either 0 or 4 here: we always prefetch for the
+                // first one
                 prefetch(
                     self.segment_sampling_context_rotations[(cache_write_index % 2) as usize]
                         .segment_range_data
@@ -1299,6 +1511,8 @@ impl AnimatedTrackCache {
                 );
             }
 
+            // With the quatf_drop_largest_variable format, the per sub-track metadata of each
+            // segment holds the dropped component
             let format_per_track_data_rotations0 =
                 self.segment_sampling_context_rotations[0].format_per_track_data;
             let format_per_track_data_rotations1 =
@@ -1317,6 +1531,7 @@ impl AnimatedTrackCache {
                 &mut self.segment_sampling_context_rotations[1],
             );
 
+            // Swizzle our samples into SOA form
             let [
                 mut scratch0_xxxx,
                 mut scratch0_yyyy,
@@ -1330,6 +1545,8 @@ impl AnimatedTrackCache {
                 mut scratch1_wwww,
             ] = transpose_4x4(scratch1[0], scratch1[1], scratch1[2], scratch1[3]);
 
+            // With a drop largest format, find the lanes that drop [x], [y], or [z], the other
+            // lanes drop [w]
             let drops_x0: Mask4f;
             let drops_y0: Mask4f;
             let drops_z0: Mask4f;
@@ -1338,6 +1555,8 @@ impl AnimatedTrackCache {
             let drops_z1: Mask4f;
             let drops_other_than_w;
             if is_rotation_format_drop_largest_variable_supported::<S>(rotation_format) {
+                // Bits [5, 6] of the per sub-track metadata, the groups are padded to 4 entries
+                // When each track of the group drops W in both segments, we have nothing to move
                 let packed_metadata0 = format_per_track_data_rotations0
                     .cast::<u32>()
                     .read_unaligned();
@@ -1351,6 +1570,8 @@ impl AnimatedTrackCache {
                 [drops_x1, drops_y1, drops_z1] =
                     get_dropped_component_masks_x4(format_per_track_data_rotations1);
             } else if is_rotation_format_drop_largest_full_supported::<S>(rotation_format) {
+                // Bit 30 of [x] and [y] of each sample, we clear it before we rebuild the dropped
+                // component
                 [drops_x0, drops_y0, drops_z0] =
                     decode_dropped_component_from_floats_x4(&mut scratch0_xxxx, &mut scratch0_yyyy);
                 [drops_x1, drops_y1, drops_z1] =
@@ -1398,16 +1619,23 @@ impl AnimatedTrackCache {
                     &mut scratch1_zzzz,
                 );
 
+                // Skip our data
                 self.clip_range_data_rotations =
                     clip_range_data.wrapping_add(num_to_unpack as usize * 24);
             }
 
+            // Reconstruct our quaternion W component in SOA
             if !is_rotation_format_full_supported::<S>(rotation_format) {
-                // We cannot prefetch early as it would be too soon, do it now that we are done with the range data
                 scratch0_wwww =
                     quat_from_positive_w_x4(scratch0_xxxx, scratch0_yyyy, scratch0_zzzz);
 
-                // Prefetch the format and range data of the next group, two groups ahead
+                // Our segment per track metadata takes 4 bytes per group (4 samples, 1 byte each),
+                // each cache line fits 16 groups
+                // We prefetch for one of the two segments with each group
+                // We cannot prefetch earlier as it would be too soon: we prefetch here because we
+                // have a square-root in quat_from_positive_w_x4(..) that we'll wait after
+                // This allows us to insert the prefetch basically for free in its shadow
+                // Branching is faster than prefetching every time and alternating between the two
                 if is_variable {
                     if cache_write_index == 0 {
                         prefetch(
@@ -1428,10 +1656,19 @@ impl AnimatedTrackCache {
                     quat_from_positive_w_x4(scratch1_xxxx, scratch1_yyyy, scratch1_zzzz);
 
                 if is_variable {
+                    // Our clip range data is 24 bytes per sub-track and as such we need to prefetch
+                    // two cache lines ahead to process 4 sub-tracks
+                    // Each group is 96 bytes (4 samples, 24 bytes each), each cache line fits 0.67
+                    // groups
+                    // We prefetch here because we have a square-root in quat_from_positive_w_x4(..)
+                    // that we'll wait after
+                    // This allows us to insert the prefetch basically for free in its shadow
                     prefetch(self.clip_range_data_rotations.wrapping_add(64));
                     prefetch(self.clip_range_data_rotations.wrapping_add(128));
                 }
 
+                // With a drop largest format, the rebuilt component is in [w], we move each
+                // component to its place
                 if is_rotation_format_drop_largest_supported::<S>(rotation_format)
                     && drops_other_than_w
                 {
@@ -1455,6 +1692,10 @@ impl AnimatedTrackCache {
                     );
                 }
 
+                // quat_from_positive_w might not yield an accurate quaternion because the
+                // square-root instruction isn't very accurate on small inputs, we need to normalize
+                // If we support per track rounding, we need to normalize as we might not
+                // interpolate
                 // If we interpolate, we normalize after interpolation instead
                 if S::rotation_normalization_policy() == RotationNormalizationPolicy::Always
                     && (S::is_per_track_rounding_supported() || !should_interpolate)
@@ -1474,9 +1715,22 @@ impl AnimatedTrackCache {
                 }
             }
 
+            // Interpolate linearly and store our rotations in SOA
             let interpolation_alpha_v = Vector4f::splat(interpolation_alpha);
             if S::is_per_track_rounding_supported() {
                 // Cache the floor, ceil, and nearest samples for per track rounding
+                // If we support per track rounding, we have to retain everything
+                // Write both floor/ceil samples and interpolate as well
+                // When we consume the sample, we'll pick the right one according to the rounding
+                // policy
+                //
+                // We swizzle and store the floor/ceil first because we have sqrt instructions in
+                // flight from above. Most of the shuffles below can execute without any dependency.
+                // We should have enough registers to avoid spilling and there is enough work to
+                // perform to avoid any dependencies and fully hide the sqrt costs. That being said,
+                // there is quite a bit of work to do and we might still be CPU bound below.
+                //
+                // Swizzle out our 4 floor samples
                 write_transposed(
                     self.rotations
                         .entry_ptr(SampleRoundingPolicy::Floor, cache_write_index)
@@ -1486,6 +1740,7 @@ impl AnimatedTrackCache {
                     scratch0_zzzz,
                     scratch0_wwww,
                 );
+                // Swizzle out our 4 ceil samples
                 write_transposed(
                     self.rotations
                         .entry_ptr(SampleRoundingPolicy::Ceil, cache_write_index)
@@ -1496,6 +1751,7 @@ impl AnimatedTrackCache {
                     scratch1_wwww,
                 );
 
+                // Find nearest and swizzle it out
                 let use_sample0 = interpolation_alpha_v.less_than(Vector4f::splat(0.5));
                 write_transposed(
                     self.rotations
@@ -1507,6 +1763,7 @@ impl AnimatedTrackCache {
                     Vector4f::select(use_sample0, scratch0_wwww, scratch1_wwww),
                 );
 
+                // Interpolate our quaternions without normalizing just yet
                 let [
                     mut interp_xxxx,
                     mut interp_yyyy,
@@ -1524,6 +1781,8 @@ impl AnimatedTrackCache {
                     interpolation_alpha_v,
                 );
 
+                // Due to the interpolation, the result might not be anywhere near normalized!
+                // Make sure to normalize afterwards if we need to
                 if S::rotation_normalization_policy() >= RotationNormalizationPolicy::LerpOnly {
                     quat_normalize_x4(
                         &mut interp_xxxx,
@@ -1535,6 +1794,7 @@ impl AnimatedTrackCache {
 
                 self.prefetch_next_animated_rotations();
 
+                // Swizzle out our 4 samples
                 write_transposed(
                     self.rotations
                         .entry_ptr(SampleRoundingPolicy::None, cache_write_index)
@@ -1550,6 +1810,7 @@ impl AnimatedTrackCache {
                 let interp_zzzz;
                 let interp_wwww;
                 if should_interpolate {
+                    // Interpolate our quaternions without normalizing just yet
                     let [mut xxxx, mut yyyy, mut zzzz, mut wwww] = quat_lerp_no_normalization_x4(
                         scratch0_xxxx,
                         scratch0_yyyy,
@@ -1562,12 +1823,15 @@ impl AnimatedTrackCache {
                         interpolation_alpha_v,
                     );
 
+                    // Due to the interpolation, the result might not be anywhere near normalized!
+                    // Make sure to normalize afterwards if we need to
                     if S::rotation_normalization_policy() >= RotationNormalizationPolicy::LerpOnly {
                         quat_normalize_x4(&mut xxxx, &mut yyyy, &mut zzzz, &mut wwww);
                     }
                     [interp_xxxx, interp_yyyy, interp_zzzz, interp_wwww] = [xxxx, yyyy, zzzz, wwww];
                 } else {
-                    // If we don't interpolate, just pick the sample we need, it is already normalized after unpacking
+                    // If we don't interpolate, just pick the sample we need, it is already
+                    // normalized after reconstructing the W component or it was raw to begin with
                     let use_sample0 = interpolation_alpha_v.less_equal(Vector4f::zero());
                     interp_xxxx = Vector4f::select(use_sample0, scratch0_xxxx, scratch1_xxxx);
                     interp_yyyy = Vector4f::select(use_sample0, scratch0_yyyy, scratch1_yyyy);
@@ -1577,6 +1841,7 @@ impl AnimatedTrackCache {
 
                 self.prefetch_next_animated_rotations();
 
+                // Swizzle out our 4 samples, always first rounding mode (none)
                 write_transposed(
                     self.rotations
                         .entry_ptr(SampleRoundingPolicy::None, cache_write_index)
@@ -1591,6 +1856,20 @@ impl AnimatedTrackCache {
     }
 
     /// Prefetches the next animated rotation data, one cache line ahead.
+    ///
+    /// Our animated variable bit packed data uses at most 32 bits per component:
+    /// - When we use raw data, that means each group uses 64 bytes (4 bytes per component, 4
+    ///   components, 4 samples in group), we have 1 group per cache line
+    /// - When we use variable data, the highest bit rate uses 32 bits per component and thus our
+    ///   upper bound is 48 bytes per group (4 bytes per component, 3 components, 4 samples in
+    ///   group), we have 1.33 group per cache line
+    /// - In practice, the highest bit rate is rare and the second higher uses 19 bits per component
+    ///   which brings us to 28.5 bytes per group, leading to 2.24 group per cache line
+    ///
+    /// We prefetch both key frames every time to help hide TLB miss latency in large clips.
+    ///
+    /// We prefetch after `quat_normalize_x4` because it has a square-root and division that we'll
+    /// wait after. This allows us to insert the prefetch basically for free in their shadow.
     #[inline(always)]
     fn prefetch_next_animated_rotations(&self) {
         let animated_track_data = self.segment_sampling_context_rotations[0]
@@ -1605,6 +1884,8 @@ impl AnimatedTrackCache {
     }
 
     /// `skip_rotation_groups`
+    ///
+    /// Skips full groups of 4 rotations without unpacking them.
     #[inline(always)]
     pub fn skip_rotation_groups<S: DecompressionSettings>(
         &mut self,
@@ -1668,6 +1949,8 @@ impl AnimatedTrackCache {
     }
 
     /// `unpack_rotation_within_group`
+    ///
+    /// Unpacks a single rotation of the current group, without the cache.
     #[inline(always)]
     pub fn unpack_rotation_within_group<S: DecompressionSettings>(
         &self,
@@ -1702,6 +1985,7 @@ impl AnimatedTrackCache {
             should_interpolate_samples::<S>(rotation_format, interpolation_alpha);
         let is_full = is_rotation_format_full_supported::<S>(rotation_format);
 
+        // Reconstruct our quaternion W component, unless we have full precision
         let mut sample0;
         let mut sample1;
         if is_full {
@@ -1709,6 +1993,8 @@ impl AnimatedTrackCache {
             sample1 = Quatf::from_vector(sample_as_vec1);
         } else {
             if is_rotation_format_drop_largest_variable_supported::<S>(rotation_format) {
+                // Bits [5, 6] of the per sub-track metadata of each segment hold the dropped
+                // component
                 // SAFETY: the format data holds the group.
                 let (metadata0, metadata1) = unsafe {
                     (
@@ -1731,6 +2017,7 @@ impl AnimatedTrackCache {
                     dropped_component1,
                 );
             } else if is_rotation_format_drop_largest_full_supported::<S>(rotation_format) {
+                // Bit 30 of [x] and [y] of each sample holds the dropped component
                 let (packed_sample0, dropped_component0) =
                     decode_dropped_component_from_floats(sample_as_vec0);
                 let (packed_sample1, dropped_component1) =
@@ -1748,6 +2035,9 @@ impl AnimatedTrackCache {
                 sample1 = quat_from_positive_w_stable(sample_as_vec1);
             }
 
+            // quat_from_positive_w might not yield an accurate quaternion because the square-root
+            // instruction isn't very accurate on small inputs, we need to normalize
+            // If we support per track rounding, we need to normalize as we might not interpolate
             // If we interpolate, we normalize after interpolation instead
             if S::rotation_normalization_policy() == RotationNormalizationPolicy::Always
                 && (S::is_per_track_rounding_supported() || !should_interpolate)
@@ -1758,17 +2048,22 @@ impl AnimatedTrackCache {
         }
 
         if should_interpolate {
+            // Due to the interpolation, the result might not be anywhere near normalized!
+            // Make sure to normalize afterwards before using
             if S::rotation_normalization_policy() >= RotationNormalizationPolicy::LerpOnly {
                 quat_lerp_stable(sample0, sample1, interpolation_alpha)
             } else {
                 lerp_no_normalization(sample0, sample1, interpolation_alpha)
             }
         } else {
+            // If we don't interpolate, just pick the sample we need
             let mut result = if interpolation_alpha <= 0.0 {
                 sample0
             } else {
                 sample1
             };
+            // quat_from_positive_w might not yield an accurate quaternion because the square-root
+            // instruction isn't very accurate on small inputs, we need to normalize
             if S::rotation_normalization_policy() == RotationNormalizationPolicy::Always && !is_full
             {
                 result = quat_normalize_stable(result);
@@ -1783,17 +2078,26 @@ impl AnimatedTrackCache {
         Quatf::from_vector(self.rotations.consume(policy))
     }
 
+    /// Returns true when `unpack_vector_group` must run for translations, see
+    /// `should_unpack_rotation_group`.
     #[inline(always)]
     pub const fn should_unpack_translation_group(&self) -> bool {
         self.translations.num_left_to_unpack != 0 && self.translations.num_cached() < 4
     }
 
+    /// Returns true when `unpack_vector_group` must run for scales, see
+    /// `should_unpack_rotation_group`.
     #[inline(always)]
     pub const fn should_unpack_scale_group(&self) -> bool {
         self.scales.num_left_to_unpack != 0 && self.scales.num_cached() < 4
     }
 
     /// `unpack_translation_group` and `unpack_scale_group`
+    ///
+    /// Unpacks the next group of up to 4 translations or scales into the cache. Call it only when
+    /// `should_unpack_translation_group` or `should_unpack_scale_group` returns true.
+    ///
+    /// A uniform scale (vqsf) stores a single component, see `unpack_uniform_scale_sample`.
     #[inline(always)]
     pub fn unpack_vector_group<A: VectorAdapter>(
         &mut self,
@@ -1864,6 +2168,10 @@ impl AnimatedTrackCache {
         let interpolation_alpha = Vector4f::splat(context.interpolation_alpha);
         let use_sample0 = interpolation_alpha.less_than(Vector4f::splat(0.5));
 
+        // If we support per track rounding, we have to retain everything
+        // Write both floor/ceil/nearest samples and interpolate as well
+        // When we consume the sample, we'll pick the right one according to the rounding policy
+        //
         // The four pointers live at the same time, they derive from one base pointer
         let cache_base = cache.base_ptr();
         let cache_ptr_none =
@@ -1883,6 +2191,7 @@ impl AnimatedTrackCache {
                 let sample1 = *scratch1.as_ptr().add(unpack_index);
 
                 if A::Settings::is_per_track_rounding_supported() {
+                    // These stores have no dependency and can be dispatched right away
                     cache_ptr_floor.add(unpack_index).write(sample0);
                     cache_ptr_ceil.add(unpack_index).write(sample1);
                     cache_ptr_nearest.add(unpack_index).write(Vector4f::select(
@@ -1916,12 +2225,16 @@ impl AnimatedTrackCache {
                 clip_range_data.wrapping_add(num_to_unpack as usize * clip_range_data_size);
 
             // Prefetch the next cache line in all levels of the CPU cache
+            // Clip range data is 24 bytes per sub-track (8 with a uniform scale) and as such we
+            // need to prefetch two cache lines ahead to process 4 sub-tracks
             prefetch(clip_range_data.wrapping_add(64));
             prefetch(clip_range_data.wrapping_add(128));
         }
     }
 
     /// `skip_translation_groups` and `skip_scale_groups`
+    ///
+    /// Skips full groups of 4 translations or scales without unpacking them.
     #[inline(always)]
     pub fn skip_vector_groups<A: VectorAdapter>(
         &mut self,
@@ -1929,6 +2242,7 @@ impl AnimatedTrackCache {
         num_groups_to_skip: u32,
         is_uniform_scale: bool,
     ) {
+        // A uniform scale (vqsf) stores a single component
         let num_components: u32 = if A::IS_SCALE && is_uniform_scale {
             1
         } else {
@@ -2000,6 +2314,8 @@ impl AnimatedTrackCache {
     }
 
     /// `unpack_translation_within_group` and `unpack_scale_within_group`
+    ///
+    /// Unpacks a single translation or scale of the current group, without the cache.
     #[inline(always)]
     pub fn unpack_vector_within_group<A: VectorAdapter>(
         &self,

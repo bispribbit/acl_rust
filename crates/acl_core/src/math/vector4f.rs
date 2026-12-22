@@ -515,6 +515,7 @@ mod imp {
 }
 
 impl Vector4f {
+    /// `vector_set(x, y, z, w)`
     #[inline(always)]
     pub fn new(x: f32, y: f32, z: f32, w: f32) -> Self {
         imp::set(x, y, z, w)
@@ -526,6 +527,7 @@ impl Vector4f {
         imp::splat(value)
     }
 
+    /// `vector_zero`: all lanes to 0.0.
     #[inline(always)]
     pub fn zero() -> Self {
         imp::splat(0.0)
@@ -586,7 +588,7 @@ impl Vector4f {
         Self::splat(unsafe { ptr.cast::<f32>().read_unaligned() })
     }
 
-    /// `vector_store`
+    /// `vector_store`: writes the 4 floats, the pointer can be unaligned.
     ///
     /// # Safety
     /// `ptr` must be valid for writes of 16 bytes.
@@ -596,11 +598,13 @@ impl Vector4f {
         unsafe { ptr.cast::<[f32; 4]>().write_unaligned(self.to_array()) };
     }
 
+    /// The 4 lanes `[x, y, z, w]`.
     #[inline(always)]
     pub fn to_array(self) -> [f32; 4] {
         imp::to_array(self)
     }
 
+    /// `vector_get_x`: returns the x component.
     #[inline(always)]
     pub fn x(self) -> f32 {
         #[cfg(acl_x86)]
@@ -623,21 +627,25 @@ impl Vector4f {
         }
     }
 
+    /// `vector_get_y`: returns the y component.
     #[inline(always)]
     pub fn y(self) -> f32 {
         self.dup_y().x()
     }
 
+    /// `vector_get_z`: returns the z component.
     #[inline(always)]
     pub fn z(self) -> f32 {
         self.dup_z().x()
     }
 
+    /// `vector_get_w`: returns the w component.
     #[inline(always)]
     pub fn w(self) -> f32 {
         self.dup_w().x()
     }
 
+    /// `vector_mul(v, s)`: multiplies each component by the same scalar.
     #[inline(always)]
     #[must_use]
     pub fn mul_scalar(self, rhs: f32) -> Self {
@@ -645,7 +653,7 @@ impl Vector4f {
     }
 
     /// `vector_mul_add(v0, v1, v2)` = `(v0 * v1) + v2`: two roundings, or one in the ARM64 flavor
-    /// (`vfmaq_f32`).
+    /// (`vfmaq_f32`). All the operations are per component.
     #[inline(always)]
     #[must_use]
     pub fn mul_add(self, v1: Self, v2: Self) -> Self {
@@ -668,6 +676,8 @@ impl Vector4f {
 
     /// `vector_neg_mul_sub(v0, v1, v2)` = `v2 - (v0 * v1)`: two roundings, or one in the ARM64
     /// flavor (`vfmsq_f32`).
+    /// This is mathematically equivalent to: `-((v0 * v1) - v2)`. All the operations are per
+    /// component.
     #[inline(always)]
     #[must_use]
     pub fn neg_mul_sub(self, v1: Self, v2: Self) -> Self {
@@ -710,41 +720,51 @@ impl Vector4f {
     }
 
     /// `vector_lerp(start, end, alpha)` = `(end * alpha) + (start - (start * alpha))`.
+    ///
+    /// The formula used is: `((1.0 - alpha) * start) + (alpha * end)`. Interpolation is per
+    /// component, stable and will return `start` when `alpha` is 0.0 and `end` when it is 1.0. This
+    /// is the same instruction count when FMA is present but it might be slightly slower due to the
+    /// extra multiplication compared to: `start + (alpha * (end - start))`.
     #[inline(always)]
     pub fn lerp(start: Self, end: Self, alpha: f32) -> Self {
         end.mul_add_scalar(alpha, start.neg_mul_sub_scalar(alpha, start))
     }
 
-    /// `vector_lerp(start, end, alpha_v)`
+    /// `vector_lerp(start, end, alpha_v)`: as [`Self::lerp`], with one alpha per component.
     #[inline(always)]
     pub fn lerp_v(start: Self, end: Self, alpha: Self) -> Self {
         end.mul_add(alpha, start.neg_mul_sub(alpha, start))
     }
 
+    /// `vector_sqrt`: per component square root.
     #[inline(always)]
     #[must_use]
     pub fn sqrt(self) -> Self {
         imp::sqrt(self)
     }
 
+    /// `vector_abs`: per component absolute value, clears the sign bits.
     #[inline(always)]
     #[must_use]
     pub fn abs(self) -> Self {
         imp::and(self, Self::splat_bits(0x7FFF_FFFF))
     }
 
+    /// `vector_and`: bitwise AND.
     #[inline(always)]
     #[must_use]
     pub fn and(self, rhs: Self) -> Self {
         imp::and(self, rhs)
     }
 
+    /// Bitwise OR.
     #[inline(always)]
     #[must_use]
     pub fn or(self, rhs: Self) -> Self {
         imp::or(self, rhs)
     }
 
+    /// `vector_xor`: bitwise XOR.
     #[inline(always)]
     #[must_use]
     pub fn xor(self, rhs: Self) -> Self {
@@ -758,52 +778,61 @@ impl Vector4f {
         imp::and_not(self, rhs)
     }
 
+    /// `vector_equal`: returns per component ~0 if equal, otherwise 0: `==`.
     #[inline(always)]
     #[must_use]
     pub fn equal(self, rhs: Self) -> Self {
         imp::equal(self, rhs)
     }
 
+    /// `vector_not_equal`: returns per component ~0 if not equal, otherwise 0: `!=`.
     #[inline(always)]
     #[must_use]
     pub fn not_equal(self, rhs: Self) -> Self {
         imp::not_equal(self, rhs)
     }
 
+    /// `vector_less_than`: returns per component ~0 if less than, otherwise 0: `<`.
     #[inline(always)]
     #[must_use]
     pub fn less_than(self, rhs: Self) -> Self {
         imp::less_than(self, rhs)
     }
 
+    /// `vector_less_equal`: returns per component ~0 if less equal, otherwise 0: `<=`.
     #[inline(always)]
     #[must_use]
     pub fn less_equal(self, rhs: Self) -> Self {
         imp::less_equal(self, rhs)
     }
 
+    /// `vector_greater_equal`: returns per component ~0 if greater equal, otherwise 0: `>=`.
     #[inline(always)]
     #[must_use]
     pub fn greater_equal(self, rhs: Self) -> Self {
         imp::greater_equal(self, rhs)
     }
 
-    /// `vector_select(mask, if_true, if_false)`
+    /// `vector_select(mask, if_true, if_false)`: per component selection depending on the mask,
+    /// `mask != 0 ? if_true : if_false`.
     #[inline(always)]
     pub fn select(mask: Self, if_true: Self, if_false: Self) -> Self {
         imp::select(mask, if_true, if_false)
     }
 
+    /// `mask_any_true`: returns true if any of the 4 lanes is true, otherwise false.
     #[inline(always)]
     pub fn mask_any_true(self) -> bool {
         imp::any_true(self)
     }
 
+    /// `mask_all_true`: returns true if all 4 lanes are true, otherwise false.
     #[inline(always)]
     pub fn mask_all_true(self) -> bool {
         imp::all_true(self)
     }
 
+    /// `mask_not`: flips every bit of the mask.
     #[inline(always)]
     #[must_use]
     pub fn mask_not(self) -> Self {
@@ -838,24 +867,28 @@ impl Vector4f {
         }
     }
 
+    /// `vector_dup_x`: replicates the x component in all lanes.
     #[inline(always)]
     #[must_use]
     pub fn dup_x(self) -> Self {
         Self::shuffle::<0x00>(self, self)
     }
 
+    /// `vector_dup_y`: replicates the y component in all lanes.
     #[inline(always)]
     #[must_use]
     pub fn dup_y(self) -> Self {
         Self::shuffle::<0x55>(self, self)
     }
 
+    /// `vector_dup_z`: replicates the z component in all lanes.
     #[inline(always)]
     #[must_use]
     pub fn dup_z(self) -> Self {
         Self::shuffle::<0xAA>(self, self)
     }
 
+    /// `vector_dup_w`: replicates the w component in all lanes.
     #[inline(always)]
     #[must_use]
     pub fn dup_w(self) -> Self {
@@ -863,6 +896,11 @@ impl Vector4f {
     }
 
     /// `vector_round_symmetric`: rounds half away from zero.
+    /// `1.5` gives `2.0`, `1.2` gives `1.0`, `-1.5` gives `-2.0`, `-1.2` gives `-1.0`.
+    ///
+    /// We do not add a bias of 0.5 and truncate because the addition rounds: 0.49999997 + 0.5 is
+    /// 1.0 and 8388609.0 + 0.5 is 8388610.0. Instead, we truncate and look at the fractional part,
+    /// both are exact.
     #[inline(always)]
     #[must_use]
     pub fn round_symmetric(self) -> Self {
@@ -878,10 +916,15 @@ impl Vector4f {
                 let sign = _mm_and_ps(self.0, sign_mask);
                 let integer_part =
                     _mm_round_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(self.0);
+                // The fractional part is exact. With an infinity, it is NaN and the comparison is
+                // false.
                 let abs_fraction = _mm_andnot_ps(sign_mask, _mm_sub_ps(self.0, integer_part));
                 let is_fraction_half_or_more = _mm_cmpge_ps(abs_fraction, _mm_set_ps1(0.5));
+                // The bias is 1.0 with the sign of the input if the fractional part is a half or
+                // more, otherwise it is 0.0
                 let bias = _mm_and_ps(is_fraction_half_or_more, _mm_or_ps(sign, _mm_set_ps1(1.0)));
                 let result = _mm_add_ps(integer_part, bias);
+                // Keep the sign of the input when the result is zero
                 Self(_mm_or_ps(result, sign))
             }
         }
@@ -894,7 +937,7 @@ impl Vector4f {
     }
 }
 
-/// `RTM_MATRIXF_TRANSPOSE_4X4`: rows to columns.
+/// `RTM_MATRIXF_TRANSPOSE_4X4`: transposes a 4x4 matrix, rows to columns.
 #[inline(always)]
 pub fn transpose_4x4(r0: Vector4f, r1: Vector4f, r2: Vector4f, r3: Vector4f) -> [Vector4f; 4] {
     #[cfg(acl_x86)]

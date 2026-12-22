@@ -2,11 +2,20 @@
 // Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors
 // SPDX-License-Identifier: MIT (see LICENSE)
 
-//! Port of `transform_bit_rate_permutations.h`: every bit rate permutation of a transform, sorted by size.
-//! Generated from the C++ header; do not edit by hand.
+//! Port of `transform_bit_rate_permutations.h`: every bit rate permutation of a transform, sorted
+//! by size. Generated from the C++ header; do not edit by hand. The C++ header is generated with
+//! the python script `tools/calc_local_bit_rates.py` of the C++ library.
+//!
+//! Each table has one entry per permutation, with the bit rate of each degree of freedom: each
+//! sub-track (rotation, translation, scale) of the transform whose bit rate is variable, in this
+//! order. Rotations, translations, and scales are packed on 3 components (e.g. quat drop W): a bit
+//! rate of `N` bits per component uses `3 * N` bits per transform. The entries are sorted by
+//! transform size, then by each bit rate: from 0 bits per transform to 96 bits per degree of
+//! freedom (raw).
 
 #![allow(clippy::unreadable_literal)]
 
+/// The permutations of a transform with a single variable sub-track. Buffer size in bytes: 25.
 pub static LOCAL_BIT_RATE_PERMUTATIONS_1_DOF: [[u8; 1]; 25] = [
     [0],
     [1],
@@ -35,6 +44,7 @@ pub static LOCAL_BIT_RATE_PERMUTATIONS_1_DOF: [[u8; 1]; 25] = [
     [24],
 ];
 
+/// The permutations of a transform with two variable sub-tracks. Buffer size in bytes: 1250.
 pub static LOCAL_BIT_RATE_PERMUTATIONS_2_DOF: [[u8; 2]; 625] = [
     [0, 0],
     [0, 1],
@@ -663,6 +673,7 @@ pub static LOCAL_BIT_RATE_PERMUTATIONS_2_DOF: [[u8; 2]; 625] = [
     [24, 24],
 ];
 
+/// The permutations of a transform with three variable sub-tracks. Buffer size in bytes: 46875.
 pub static LOCAL_BIT_RATE_PERMUTATIONS_3_DOF: [[u8; 3]; 15625] = [
     [0, 0, 0],
     [0, 0, 1],

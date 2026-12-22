@@ -42,7 +42,17 @@ const SCALAR_HEADER_OFFSET: usize = 32;
 
 /// Byte offsets of the `scalar_tracks_header` fields from the start of that header.
 mod scalar_header {
+    /// The number of bits used for a whole frame of data.
+    /// The sum of one sample per track with all bit rates taken into account.
     pub const NUM_BITS_PER_FRAME: usize = 0;
+    /// One byte per track, packed like this (listed from the least significant bit):
+    ///
+    /// - Bits [0, 5): bit rate
+    /// - Bits [5, 7): sample interpolation mode, see
+    ///   [`INTERPOLATION_MODE_MIXED`](super::INTERPOLATION_MODE_MIXED)
+    /// - Bit 7: unused
+    ///
+    /// This offset and the ones below are relative to the start of this header.
     pub const METADATA_PER_TRACK: usize = 4;
     pub const TRACK_CONSTANT_VALUES: usize = 8;
     pub const TRACK_RANGE_VALUES: usize = 12;
@@ -58,14 +68,21 @@ const BIT_RATE_NUM_BITS: [u8; 25] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 32,
 ];
 
-/// `k_num_sample_interpolator_bits`
+/// `k_num_sample_interpolator_bits`: the number of bits that the animated data uses for the
+/// interpolator of a sample.
 const NUM_SAMPLE_INTERPOLATOR_BITS: u32 = 1;
 
 /// `sample_interpolation_mode_t`: 0 is linear, 1 is mixed (per sample), 2 is constant.
+///
+/// With the mixed mode, the samples use different interpolators and the animated data stores the
+/// interpolator of each sample. The other modes do not store them.
 const INTERPOLATION_MODE_MIXED: u8 = 1;
 const INTERPOLATION_MODE_CONSTANT: u8 = 2;
 
 /// `sample_interpolator_t`: 0 is constant, 1 is linear.
+///
+/// Constant interpolation means that if we sample between value X and X+1, X is returned within
+/// that interval.
 const INTERPOLATOR_CONSTANT: u32 = 0;
 const INTERPOLATOR_LINEAR: u32 = 1;
 
@@ -74,12 +91,17 @@ const INTERPOLATOR_LINEAR: u32 = 1;
 #[derive(Clone, Copy, Debug)]
 #[repr(C, align(64))]
 pub struct ScalarContext {
+    /// Only member used to detect if we are initialized, must be first.
     pub tracks: *const u8,
-    /// Only used when the wrap loop policy isn't supported
+    /// The sample time is clamped to it. It depends on the looping policy.
     pub duration: f32,
     pub interpolation_alpha: f32,
+    /// The interpolation alpha of the samples that use constant interpolation: 0.0 or 1.0. Only set
+    /// when the tracks have extended samples.
     pub constant_interpolation_alpha: f32,
+    /// The last sample time seeked to, negative when we did not seek yet.
     pub sample_time: f32,
+    /// Offsets in bits of the two samples relative to the animated values.
     pub key_frame_bit_offsets: [u32; 2],
     pub looping_policy: SampleLoopingPolicy,
     pub rounding_policy: SampleRoundingPolicy,
@@ -205,6 +227,7 @@ pub fn set_looping_policy<S: DecompressionSettings>(
     }
 
     if context.looping_policy != policy {
+        // Policy changed
         context.duration = tracks.finite_duration(policy);
         context.looping_policy = policy;
     }
@@ -267,7 +290,7 @@ pub fn seek<S: DecompressionSettings>(
     context.key_frame_bit_offsets[1] = samples.sample_index1.wrapping_mul(num_bits_per_frame);
 }
 
-/// `unpack_sample_interpolator`
+/// `unpack_sample_interpolator`: returns [`INTERPOLATOR_CONSTANT`] or [`INTERPOLATOR_LINEAR`].
 ///
 /// # Safety
 /// `packed_data` must be valid for reads of 4 bytes past `bit_offset / 8`.
@@ -493,7 +516,8 @@ impl AlphasPerPolicy {
             let floor_alpha = apply_rounding_policy(alpha, SampleRoundingPolicy::Floor);
             let ceil_alpha = apply_rounding_policy(alpha, SampleRoundingPolicy::Ceil);
             let nearest_alpha = apply_rounding_policy(alpha, SampleRoundingPolicy::Nearest);
-            // In case per_track is returned, we interpolate
+            // The writer must not return `PerTrack` (the last entry), but in case it does, we
+            // interpolate
             interpolation = [
                 no_rounding_alpha,
                 floor_alpha,
@@ -540,6 +564,9 @@ fn decompress_tracks_typed<S: DecompressionSettings, W: TrackWriter, T: ScalarSa
         .cast::<f32>();
     let animated_values = context.scalar_header_ptr(scalar_header::TRACK_ANIMATED_VALUES);
 
+    // TODO: We always consume as many bits from both keyframes since every sample has the same size
+    // when we don't use segments. We could compute the bit offset between both and only increment
+    // the base offset within the loop
     let mut track_bit_offset0 = context.key_frame_bit_offsets[0];
     let mut track_bit_offset1 = context.key_frame_bit_offsets[1];
 
@@ -691,6 +718,8 @@ fn decompress_track_typed<S: DecompressionSettings, W: TrackWriter, T: ScalarSam
         if S::are_extended_samples_supported() {
             let use_constant_none =
                 policy == SampleRoundingPolicy::None || policy == SampleRoundingPolicy::PerTrack;
+            // Floor, ceil and nearest already give an alpha of 0.0 or 1.0, else use the one of
+            // constant interpolation
             constant_interpolation_alpha = if use_constant_none {
                 context.constant_interpolation_alpha
             } else {
@@ -718,6 +747,7 @@ fn decompress_track_typed<S: DecompressionSettings, W: TrackWriter, T: ScalarSam
         )
     };
 
+    // Skip the constant, range and animated data of the tracks before ours
     let mut track_bit_offset = 0;
     for scan_track_index in 0..track_index {
         // SAFETY: the metadata holds one byte per track.
@@ -763,8 +793,10 @@ fn decompress_track_typed<S: DecompressionSettings, W: TrackWriter, T: ScalarSam
             // Constant bit rate
             T::load(constant_values)
         } else {
+            // By default, each sample of the track uses the same interpolator
             let mut interpolator = track_interpolator;
             if has_sample_interpolators {
+                // Our first sample always dictates how we interpolate across to the next sample
                 interpolator = unpack_sample_interpolator(
                     animated_values,
                     key_frame_bit_offset0 + track_bit_offset,
@@ -811,7 +843,7 @@ fn decompress_track_typed<S: DecompressionSettings, W: TrackWriter, T: ScalarSam
 }
 
 /// `get_compressed_sample_interpolator`: the interpolator of a sample of compressed scalar tracks,
-/// `false` for constant and `true` for linear.
+/// `false` for constant and `true` for linear. The track index is the output index of the track.
 pub fn compressed_sample_is_linear(
     tracks: &CompressedTracks<'_>,
     track_index: u32,

@@ -9,7 +9,6 @@
 //! The Animation Compression Library is MIT licensed:
 //! Copyright (c) 2018 Nicholas Frechette & Animation Compression Library contributors.
 
-// The writer writes files with `std`
 #![expect(
     clippy::tests_outside_test_module,
     reason = "an integration test is a test crate of its own"

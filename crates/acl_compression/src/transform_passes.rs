@@ -39,10 +39,17 @@ use acl_core::types::{
 use alloc::{vec, vec::Vec};
 use core::ops::{Add as _, Mul as _, Sub as _};
 
-/// `compression_segmenting_settings`
+/// `compression_segmenting_settings`: encapsulates all the compression settings related to
+/// segmenting.
+///
+/// Segmenting ensures that large clips are split into smaller segments and compressed independently
+/// to allow a smaller memory footprint as well as faster compression and decompression.
+/// See also: <https://nfrechette.github.io/2016/11/10/anim_compression_uniform_segmenting/>
 #[derive(Clone, Copy, Debug)]
 pub struct SegmentingSettings {
+    /// How many samples to try and fit in our segments. Defaults to 16.
     pub ideal_num_samples: u32,
+    /// Maximum number of samples per segment. Defaults to 31.
     pub max_num_samples: u32,
 }
 
@@ -97,7 +104,8 @@ fn vector_all_equal3(lhs: Vector4f, rhs: Vector4f) -> bool {
 
 // optimize_looping.transform.h
 
-/// `is_clip_looping` with the clip context adapter.
+/// `is_clip_looping` with the clip context adapter: detects if our last sample matches the first,
+/// if it does we are looping and we can remove the last sample and wrap instead of clamping.
 pub fn is_clip_looping(
     raw_clip: &ClipContext,
     space_context: &SpaceContext,
@@ -106,6 +114,7 @@ pub fn is_clip_looping(
     let num_samples = raw_clip.num_samples;
     let num_transforms = raw_clip.num_bones as usize;
     if num_samples <= 1 || num_transforms == 0 {
+        // We have 1 or fewer samples, can't wrap, or no data present
         return false;
     }
     let has_scale = true; // We assume we have scale for simplicity
@@ -117,12 +126,15 @@ pub fn is_clip_looping(
         .iter()
         .map(|meta| meta.parent_index)
         .collect();
+    // Sample our transforms in local space
     let mut first: Vec<Vqvf> = (0..num_transforms as u32)
         .map(|i| raw_clip.transform_sample(i, first_sample_index))
         .collect();
     let mut last: Vec<Vqvf> = (0..num_transforms as u32)
         .map(|i| raw_clip.transform_sample(i, last_sample_index))
         .collect();
+    // Apply our base if we have one
+    // We compare the first and last samples of the clip with the first and last samples of the base
     if space_context.has_base() {
         error_metric.apply_additive_to_base(
             has_scale,
@@ -143,6 +155,7 @@ pub fn is_clip_looping(
     let mut object_first = vec![Xform::default(); num_transforms];
     let mut object_last = vec![Xform::default(); num_transforms];
     let mut check_wrapping = |first: &[Vqvf], last: &[Vqvf]| {
+        // Convert to the transform type of the error metric, then to object space
         error_metric.convert_transforms(has_scale, &dirty, first, &mut local);
         error_metric.local_to_object_space(has_scale, &dirty, &parents, &local, &mut object_first);
         error_metric.convert_transforms(has_scale, &dirty, last, &mut local);
@@ -156,11 +169,14 @@ pub fn is_clip_looping(
                 &object_first[i],
                 &object_last[i],
             );
+            // If our error exceeds the desired precision, we are not wrapping
             error_sq <= precision_sq || error_sq.is_nan()
         })
     };
 
     let mut is_wrapping = check_wrapping(&first, &last);
+    // If the first and last poses match, check again with small and zero scales clamped so a zero
+    // ancestor scale does not hide child mismatches between the first and last frames
     if is_wrapping && !raw_clip.clip_shell_metadata.is_empty() {
         let mut any_clamped = false;
         for transform_index in 0..num_transforms {
@@ -190,7 +206,8 @@ pub fn is_clip_looping(
     is_wrapping
 }
 
-/// `get_signed_scale_floor`
+/// `get_signed_scale_floor`: returns a vector with magnitude `scale_floor` and the sign of
+/// `raw_scale` on each axis (+floor when `raw_scale >= 0.0`, -floor when `raw_scale < 0.0`).
 pub fn signed_scale_floor(raw_scale: Vector4f, scale_floor: Vector4f) -> Vector4f {
     let (s, f) = (raw_scale.to_array(), scale_floor.to_array());
     Vector4f::new(
@@ -201,7 +218,8 @@ pub fn signed_scale_floor(raw_scale: Vector4f, scale_floor: Vector4f) -> Vector4
     )
 }
 
-/// `clamp_scale_to_floor(scale, scale_floor, signed_scale_floor)`
+/// `clamp_scale_to_floor(scale, scale_floor, signed_scale_floor)`: clamps each scale component
+/// whose magnitude is below `scale_floor` to `signed_floor`.
 pub fn clamp_scale_to_signed_floor(
     scale: Vector4f,
     scale_floor: Vector4f,
@@ -224,6 +242,7 @@ pub fn optimize_looping(
     error_metric: &ErrorMetric,
 ) {
     if !settings.optimize_loops || context.looping_policy == SampleLoopingPolicy::Wrap {
+        // We don't want to optimize loops or it is already optimized, nothing to do
         return;
     }
     if settings.rotation_format == RotationFormat::QuatfFull
@@ -233,9 +252,11 @@ pub fn optimize_looping(
         return; // We requested raw data, don't optimize anything
     }
     if context.num_samples <= 1 || context.num_bones == 0 {
+        // We have 1 or fewer samples, can't wrap, or no data present
         return;
     }
     if is_clip_looping(context, space_context, error_metric) {
+        // Our last sample matches the first, we can wrap
         context.num_samples -= 1;
         context.looping_policy = SampleLoopingPolicy::Wrap;
         let has_scale = context.has_scale;
@@ -253,7 +274,11 @@ pub fn optimize_looping(
 
 // convert_rotation.transform.h
 
-/// `convert_rotation_streams`
+/// `convert_rotation_streams`: converts our rotation streams in place into the full precision
+/// format of the variant of `rotation_format`.
+///
+/// We assume that the original format is `QuatfFull`. For all other formats, we keep the same
+/// sample size.
 pub fn convert_rotation_streams(context: &mut ClipContext, rotation_format: RotationFormat) {
     let high_precision_format = rotation_format.variant().highest_precision();
     for segment in &mut context.segments {
@@ -274,6 +299,9 @@ pub fn convert_rotation_streams(context: &mut ClipContext, rotation_format: Rota
                     high_precision_format,
                     RotationFormat::QuatfDropWFull | RotationFormat::QuatfDropLargestFull
                 ) {
+                    // Drop W, we just ensure it is positive and write it back, the W component can
+                    // be ignored afterwards
+                    // A drop largest format drops W until `select_dropped_rotation_components` runs
                     rotation = quat_ensure_positive_w(rotation);
                 }
                 converted.set_raw_vector(sample_index, rotation.to_vector());
@@ -298,6 +326,7 @@ pub fn calculate_track_range(stream: &TrackStream, is_vector4: bool) -> TrackStr
         min = vector_min(min, sample);
         max = vector_max(max, sample);
     }
+    // Set the 4th component to zero if we don't need it
     if !is_vector4 {
         min = vector_set_w(min, 0.0);
         max = vector_set_w(max, 0.0);
@@ -305,7 +334,10 @@ pub fn calculate_track_range(stream: &TrackStream, is_vector4: bool) -> TrackStr
     TrackStreamRange::from_min_max(min, max)
 }
 
-/// `calculate_rotation_track_range`
+/// `calculate_rotation_track_range`: returns the range of a rotation stream.
+///
+/// With the `QuatfDropLargestFull` format, bit 30 of `[x]` and `[y]` of a sample holds the index of
+/// its dropped component, we ignore it: see [`encode_dropped_component_in_floats`].
 fn calculate_rotation_track_range(stream: &TrackStream) -> TrackStreamRange {
     if stream.rotation_format() != RotationFormat::QuatfDropLargestFull {
         return calculate_track_range(stream, true);
@@ -346,7 +378,8 @@ pub fn extract_clip_bone_ranges(context: &mut ClipContext) {
     context.ranges = extract_bone_ranges(&context.segments[0], context.has_scale);
 }
 
-/// `extract_segment_bone_ranges`
+/// `extract_segment_bone_ranges`: segment ranges are always normalized and live between
+/// `[0.0 ... 1.0]`.
 pub fn extract_segment_bone_ranges(context: &mut ClipContext) {
     let one = Vector4f::splat(1.0);
     let zero = Vector4f::zero();
@@ -368,12 +401,19 @@ pub fn extract_segment_bone_ranges(context: &mut ClipContext) {
         Vector4f::new(f(a[0]), f(a[1]), f(a[2]), f(a[3]))
     };
     let fixup_range = |range: &TrackStreamRange| {
+        // In our compressed format, we store the minimum value of the track range quantized on 8
+        // bits.
+        // To get the best accuracy, we pick the value closest to the true minimum that is slightly
+        // lower.
+        // This is to ensure that we encompass the lowest value even after quantization.
         let range_min = range.min;
         let scaled_min = range_min.mul(max_range_value);
         let quantized_min0 = clamp(map(scaled_min, scalar::floor));
         let quantized_min1 = vector_max(quantized_min0.sub(one), zero);
         let padded_range_min0 = quantized_min0.mul(inv_max_range_value);
         let padded_range_min1 = quantized_min1.mul(inv_max_range_value);
+        // Check if min0 is below or equal to our original range minimum value, if it is, it is good
+        // enough to use otherwise min1 is guaranteed to be lower.
         let (p0, rm) = (padded_range_min0.to_array(), range_min.to_array());
         let is_min0_lower = [
             p0[0] <= rm[0],
@@ -383,12 +423,19 @@ pub fn extract_segment_bone_ranges(context: &mut ClipContext) {
         ];
         let padded_range_min = select(is_min0_lower, padded_range_min0, padded_range_min1);
 
+        // The story is different for the extent. We do not store the max, instead we use the extent
+        // for performance reasons: a single mul/add is required to reconstruct the original value.
+        // Now that our minimum value changed, our extent also changed.
+        // We want to pick the extent value that brings us closest to our original max value while
+        // being slightly larger to encompass it.
         let range_extent = range.max.sub(padded_range_min);
         let scaled_extent = range_extent.mul(max_range_value);
         let quantized_extent0 = clamp(map(scaled_extent, scalar::ceil));
         let quantized_extent1 = vector_min(quantized_extent0.add(one), max_range_value);
         let padded_range_extent0 = quantized_extent0.mul(inv_max_range_value);
         let padded_range_extent1 = quantized_extent1.mul(inv_max_range_value);
+        // Check if extent0 is above or equal to our unpadded range extent value, if it is, it is
+        // good enough to use otherwise extent1 is guaranteed to be higher.
         let (e0, re) = (padded_range_extent0.to_array(), range_extent.to_array());
         let is_extent0_higher = [
             e0[0] >= re[0],
@@ -427,7 +474,12 @@ pub fn extract_segment_bone_ranges(context: &mut ClipContext) {
     }
 }
 
-/// `normalize_*_streams`: maps each sample into [0, 1] in its range.
+/// `normalize_*_streams`: maps each sample into `[0.0 .. 1.0]` in its range.
+///
+/// ```text
+/// value = (normalized value * range extent) + range min
+/// normalized value = (value - range min) / range extent
+/// ```
 fn normalize_stream(stream: &mut TrackStream, range: &TrackStreamRange) {
     let range_min = range.min.to_array();
     let range_extent = range.extent.to_array();
@@ -438,6 +490,7 @@ fn normalize_stream(stream: &mut TrackStream, range: &TrackStreamRange) {
                 0.0
             } else {
                 let normalized = (sample[i] - range_min[i]) / range_extent[i];
+                // Clamp because the division might be imprecise
                 if normalized < 1.0 { normalized } else { 1.0 }
             }
         };
@@ -448,6 +501,7 @@ fn normalize_stream(stream: &mut TrackStream, range: &TrackStreamRange) {
     }
 }
 
+/// Normalizes the animated sub-tracks. Constant or default tracks are not normalized.
 fn normalize_streams(
     bone_streams: &mut [TransformStreams],
     ranges: &[TransformRange],
@@ -520,10 +574,12 @@ pub fn normalize_segment_streams(context: &mut ClipContext, range_reduction: Ran
                 range_data_size += SEGMENT_RANGE_REDUCTION_NUM_BYTES_PER_COMPONENT * 6;
             }
             if range_reduction.scales && !bone_stream.is_scale_constant {
+                // A uniform scale stores only its X component
                 range_data_size += SEGMENT_RANGE_REDUCTION_NUM_BYTES_PER_COMPONENT
                     * if has_uniform_scale { 2 } else { 6 };
             }
         }
+        // The last partial rotation group is padded to 4 elements to keep decompression fast
         let partial_group_size_rotation = range_data_rotation_num % 4;
         if partial_group_size_rotation != 0 {
             range_data_size += (4 - partial_group_size_rotation)
@@ -558,12 +614,14 @@ pub fn clip_range_data_size(
     } else {
         0
     };
+    // A uniform scale stores only its X component: min.x and extent.x
     let scale_range_size = if clip.has_uniform_scale { 4 * 2 } else { 4 * 6 };
     let scale_size = if range_reduction.scales {
         scale_range_size
     } else {
         0
     };
+    // Only use the first segment, it contains the necessary information
     clip.segments[0]
         .bone_streams
         .iter()
@@ -594,15 +652,21 @@ enum SubTrack {
     Scale,
 }
 
-/// `constant_test_context_t`: measures the error of a constant sub-track in object space.
+/// `constant_test_context_t`: the buffers of the constant sub-track test, and the object space
+/// transform of the parent of the transform that we test, at each sample, in the type of the error
+/// metric.
 ///
-/// The tests read the lossy clip as compaction changes it, as in C++: the clip is a parameter.
+/// The tests of the sub-tracks of a transform use the same parent transforms: we compute them one
+/// time. The ancestors of the transform can already use their constant sample: decompression uses
+/// it too. The tests read the lossy clip as compaction changes it, as in C++: the clip is a
+/// parameter.
 struct ConstantTestContext<'a> {
     space_context: &'a SpaceContext<'a>,
     error_metric: &'a ErrorMetric<'a>,
     prepared_transform_index: u32,
     parent_indices: Vec<u32>,
     chain_indices: Vec<u32>,
+    /// The error metric reads and writes each transform at its index in a full pose.
     local_pose: Vec<Vqvf>,
     local_pose_converted: Vec<Xform>,
     object_pose: Vec<Xform>,
@@ -634,6 +698,16 @@ impl<'a> ConstantTestContext<'a> {
         }
     }
 
+    /// Returns true if the error remains within the dominant precision at each sample when the
+    /// sub-track uses the reference value.
+    ///
+    /// To detect if a sub-track is constant, we grab the first sample as our reference. We then
+    /// measure the object space error with the error metric and our dominant shell. The raw and
+    /// lossy transforms use the object space transform of their parent: the scale and the shear of
+    /// the parent apply to the error as in object space. The dominant shell distance is in the
+    /// local space of the transform, before its own scale, see `compute_clip_shell_distances`. If
+    /// the error remains within our dominant precision then the sub-track is constant. We perform
+    /// the same test using the default sub-track value to determine if it is a default sub-track.
     fn are_samples_constant(
         &mut self,
         clip: &ClipContext,
@@ -649,6 +723,7 @@ impl<'a> ConstantTestContext<'a> {
         let dirty = [transform_index];
         let ti = transform_index as usize;
         for sample_index in 0..clip.num_samples {
+            // The object space transform of our parent
             if parent_index != INVALID_TRACK_INDEX {
                 self.object_pose[parent_index as usize] =
                     self.parent_object_transforms[sample_index as usize];
@@ -658,6 +733,7 @@ impl<'a> ConstantTestContext<'a> {
             self.update_object_pose(clip, &dirty, sample_index, clamp_self_scale);
             let raw_object_transform = self.object_pose[ti];
 
+            // Fix up our lossy transform with the reference value
             let mut lossy_transform = raw_transform;
             match sub_track {
                 SubTrack::Rotation => lossy_transform.rotation = Quatf::from_vector(reference),
@@ -672,13 +748,18 @@ impl<'a> ConstantTestContext<'a> {
                 &raw_object_transform,
                 &self.object_pose[ti],
             );
+            // If our error exceeds the desired precision, we are not constant
             if error_sq > precision_sq {
                 return false;
             }
         }
+        // All samples were tested against the reference value and the error remained within
+        // tolerance
         true
     }
 
+    /// Computes the object space transform of the parent of the transform at each sample, one time
+    /// for each transform.
     fn prepare(&mut self, clip: &ClipContext, transform_index: u32) {
         if transform_index == self.prepared_transform_index {
             return;
@@ -688,6 +769,7 @@ impl<'a> ConstantTestContext<'a> {
         if parent_index == INVALID_TRACK_INDEX {
             return; // The root has no parent: its local and object space transforms are equal
         }
+        // The chain from the root to our parent, the root first
         let mut chain = core::mem::take(&mut self.chain_indices);
         chain.clear();
         let mut chain_index = parent_index;
@@ -708,6 +790,12 @@ impl<'a> ConstantTestContext<'a> {
         self.chain_indices = chain;
     }
 
+    /// Puts the local transforms of the dirty transforms in object space, the base applies to them.
+    ///
+    /// The parent of each dirty transform must be in the object space pose, or before it in the
+    /// list. When `clamp_scales` is true, each dirty transform scale is clamped to its scale floor
+    /// after the base applies. The error metric calls always use the variants with scale, even when
+    /// the clip has no scale.
     fn update_object_pose(
         &mut self,
         clip: &ClipContext,
@@ -716,6 +804,7 @@ impl<'a> ConstantTestContext<'a> {
         clamp_scales: bool,
     ) {
         if self.space_context.has_base() {
+            // The additive applies to the source transforms, before the conversion
             self.error_metric.apply_additive_to_base(
                 true,
                 dirty,
@@ -761,7 +850,12 @@ fn make_constant(stream: &mut TrackStream, value: Vector4f) {
     *stream = constant;
 }
 
-/// `compact_constant_streams`
+/// `compact_constant_streams`: compacts constant sub-tracks.
+///
+/// A sub-track is constant if every sample can be replaced by a single unique sample without
+/// exceeding our error threshold. By default, constant sub-tracks will retain the first sample. A
+/// constant sub-track is a default sub-track if its unique sample can be replaced by the default
+/// value without exceeding our error threshold.
 pub fn compact_constant_streams(
     context: &mut ClipContext,
     space_context: &SpaceContext,
@@ -769,17 +863,26 @@ pub fn compact_constant_streams(
     settings: &CompressionSettings,
     error_metric: &ErrorMetric,
 ) {
+    // A VQ track has no scale, its default value uses this scale
     let vq_scale = Vector4f::splat(context.default_scale);
     let num_transforms = context.num_bones;
     let num_samples = context.num_samples;
     let mut num_default_bone_scales = 0;
+    // The tests of the sub-tracks of each transform share the object space transforms of its parent
     let mut test_context = ConstantTestContext::new(context, space_context, error_metric);
 
+    // Iterate in any order, doesn't matter
     for transform_index in 0..num_transforms {
         let ti = transform_index as usize;
         let desc = transform_track_desc(track_list, ti, vq_scale);
 
         // are_rotations_constant
+        // We are constant if we have no samples
+        // When we are using full precision, we are only constant if range.min == range.max, meaning
+        // we have a single unique and repeating sample
+        // We want to test if we are binary exact
+        // This is used by raw clips, we must preserve the original values
+        // Otherwise check every sample to make sure we fall within the desired tolerance
         let is_constant = if num_samples == 0 {
             true
         } else if settings.rotation_format == RotationFormat::QuatfFull {
@@ -804,6 +907,12 @@ pub fn compact_constant_streams(
                 default_rotation
             };
             // are_rotations_default
+            // We are default if we have no samples
+            // When we are using full precision, we are only default if (sample 0 == default value),
+            // meaning we have a single unique and repeating default sample
+            // We want to test if we are binary exact
+            // This is used by raw clips, we must preserve the original values
+            // Otherwise check every sample to make sure we fall within the desired tolerance
             let is_default = if num_samples == 0 {
                 true
             } else if settings.rotation_format == RotationFormat::QuatfFull {
@@ -830,7 +939,7 @@ pub fn compact_constant_streams(
                 TrackStreamRange::from_min_extent(rotation, Vector4f::zero());
         }
 
-        // are_translations_constant
+        // are_translations_constant, see the rotations
         let is_constant = if num_samples == 0 {
             true
         } else if settings.translation_format == VectorFormat::Vector3fFull {
@@ -855,6 +964,7 @@ pub fn compact_constant_streams(
             } else {
                 default_translation
             };
+            // are_translations_default, see the rotations
             let is_default = if num_samples == 0 {
                 true
             } else if settings.translation_format == VectorFormat::Vector3fFull {
@@ -879,11 +989,12 @@ pub fn compact_constant_streams(
             bone_stream.is_translation_constant = true;
             bone_stream.is_translation_default = is_default;
             make_constant(&mut bone_stream.translations, translation);
+            // Zero out W, could be garbage
             context.ranges[ti].translation =
                 TrackStreamRange::from_min_extent(vector_set_w(translation, 0.0), Vector4f::zero());
         }
 
-        // are_scales_constant
+        // are_scales_constant, see the rotations. We are also constant if we have no scale
         let has_scale = context.has_scale;
         let is_constant = if num_samples == 0 || !has_scale {
             true
@@ -900,6 +1011,7 @@ pub fn compact_constant_streams(
             } else {
                 default_scale
             };
+            // are_scales_default, see the rotations. We are also default if we have no scale
             let is_default = if num_samples == 0 || !has_scale {
                 true
             } else if settings.scale_format == VectorFormat::Vector3fFull {
@@ -922,6 +1034,7 @@ pub fn compact_constant_streams(
             bone_stream.is_scale_constant = true;
             bone_stream.is_scale_default = is_default;
             make_constant(&mut bone_stream.scales, scale);
+            // Zero out W, could be garbage
             context.ranges[ti].scale =
                 TrackStreamRange::from_min_extent(vector_set_w(scale, 0.0), Vector4f::zero());
             num_default_bone_scales += u32::from(is_default);
@@ -933,6 +1046,18 @@ pub fn compact_constant_streams(
 // drop_component.transform.h and segment.transform.h
 
 /// `split_samples_per_segment`: the number of samples of each segment, `None` without segmenting.
+///
+/// This algorithm is simple in nature. Its primary aim is to avoid having the last segment being
+/// partial if multiple segments are present. The extra samples from the last segment will be
+/// redistributed evenly starting with the first segment. As such, in order to quickly find which
+/// segment contains a particular sample you can simply divide the number of samples by the number
+/// of segments to get the floored value of number of samples per segment. This guarantees an
+/// accurate estimate. You can then query the segment start index by dividing the desired sample
+/// index with the floored value. If the sample isn't in the current segment, it will live in one of
+/// its neighbors.
+///
+/// If the number of samples is lesser than or equal to the max number of samples, we have a single
+/// segment (or none). No segmenting is performed.
 pub fn split_samples_per_segment(
     num_samples: u32,
     settings: SegmentingSettings,
@@ -940,33 +1065,51 @@ pub fn split_samples_per_segment(
     if num_samples <= settings.max_num_samples {
         return None;
     }
+    // Estimate how many segments we need if each one had the ideal amount
     let num_estimated_segments = num_samples.div_ceil(settings.ideal_num_samples);
+    // This is the highest number of samples we can contain if each segment has the ideal amount
     let max_num_samples = num_estimated_segments * settings.ideal_num_samples;
+    // Allocate our buffer and initialize it with the ideal number of samples per segment
     let mut num_samples_per_segment =
         vec![settings.ideal_num_samples; num_estimated_segments as usize];
     let last_segment_index = (num_estimated_segments - 1) as usize;
+    // Number of segments might change if we re-balance below
     let mut num_segments = num_estimated_segments;
+    // Calculate how many samples our last segment actually contains
     let num_last_segment_samples = settings.ideal_num_samples - (max_num_samples - num_samples);
+    // Update our last segment with its true value
     num_samples_per_segment[last_segment_index] = num_last_segment_samples;
+    // How much slack is allowed within a segment if we exceed the ideal number of samples
     let slack_per_segment = settings.max_num_samples - settings.ideal_num_samples;
+    // How much slack we have if we exclude the last segment
     let total_slack_present = last_segment_index as u32 * slack_per_segment;
+    // Check if we need to re-balance the last segment
+    // We'll re-balance the last segment by spreading it over the ones preceding it if enough slack
+    // is present.
     if total_slack_present >= num_last_segment_samples {
+        // Enough segments to distribute the leftover samples of the last segment
         while num_samples_per_segment[last_segment_index] != 0 {
             for segment_index in 0..last_segment_index {
                 if num_samples_per_segment[last_segment_index] == 0 {
+                    // No more samples to distribute, we are done
                     break;
                 }
                 num_samples_per_segment[segment_index] += 1;
                 num_samples_per_segment[last_segment_index] -= 1;
             }
         }
+        // Last segment is no longer needed, we re-balanced its samples into the other segments
         num_segments -= 1;
     }
     num_samples_per_segment.truncate(num_segments as usize);
     Some(num_samples_per_segment)
 }
 
-/// `find_dropped_rotation_component`
+/// `find_dropped_rotation_component`: returns the index of the rotation component with the largest
+/// smallest absolute value over the samples, W wins a tie.
+///
+/// The rebuild error of a dropped component grows with `1 / |c|`: the component that stays the
+/// farthest from 0 gives the best precision.
 fn find_dropped_rotation_component(
     rotations: &TrackStream,
     first_sample_index: u32,
@@ -992,17 +1135,32 @@ fn find_dropped_rotation_component(
     dropped_component as u32
 }
 
-/// `select_dropped_rotation_components`
+/// `select_dropped_rotation_components`: with a drop largest rotation format, selects the rotation
+/// component that each transform drops and stores each rotation as (kept0, kept1, kept2, dropped),
+/// see [`quat_drop_component`].
+/// - A full precision sample drops its largest component, and holds its index in bit 30 of `[x]`
+///   and `[y]`. This is the case of a constant rotation, and of each sample with the
+///   `QuatfDropLargestFull` format.
+/// - With the `QuatfDropLargestVariable` format, an animated rotation drops in each segment the
+///   component with the largest smallest absolute value.
+///   `TransformStreams::rotation_dropped_component` holds its index.
+///
+/// We run before the clip range reduction and the segmenting: the clip ranges bound the kept
+/// components of each segment, thus the clip range data keeps its size. Before this function, the
+/// rotations drop W, as with a format that always drops W. The segments are the ones that
+/// [`segment_streams`] creates later with the same settings.
 pub fn select_dropped_rotation_components(
     context: &mut ClipContext,
     segmenting_settings: SegmentingSettings,
     rotation_format: RotationFormat,
 ) {
     if rotation_format.variant() != RotationVariant::QuatDropLargest {
+        // Only the drop largest formats drop another component than W
         return;
     }
     let num_samples = context.num_samples;
     let num_transforms = context.num_bones as usize;
+    // The same split as `segment_streams`
     let num_samples_per_segment = split_samples_per_segment(num_samples, segmenting_settings);
     let num_segments = num_samples_per_segment.as_ref().map_or(1, Vec::len);
     if num_samples_per_segment.is_some() {
@@ -1011,10 +1169,12 @@ pub fn select_dropped_rotation_components(
     for transform_index in 0..num_transforms {
         let bone_stream = &mut context.segments[0].bone_streams[transform_index];
         if bone_stream.is_rotation_default {
+            // A default rotation has no data
             continue;
         }
         let rotations = &mut bone_stream.rotations;
         if bone_stream.is_rotation_constant || !rotation_format.is_variable() {
+            // Each full precision sample drops its largest component and holds its index
             for sample_index in 0..rotations.num_samples {
                 let rotation = Quatf::from_vector(rotations.raw_vector(sample_index));
                 let dropped_component = quat_get_largest_component(rotation);
@@ -1049,6 +1209,7 @@ pub fn select_dropped_rotation_components(
             }
             first_sample_index += num_segment_samples;
         }
+        // The clip range of each lane now bounds the kept components that it holds in each segment
         let range = calculate_track_range(&bone_stream.rotations, true);
         context.ranges[transform_index].rotation = range;
     }
@@ -1109,6 +1270,7 @@ pub fn segment_streams(clip: &mut ClipContext, settings: SegmentingSettings) {
                 clip_sample_index,
                 num_samples_in_segment,
             );
+            // With a drop largest rotation format, each segment can drop another rotation component
             let rotation_dropped_component = if clip.rotation_dropped_components.is_empty() {
                 clip_bone_stream.rotation_dropped_component
             } else {
@@ -1116,6 +1278,8 @@ pub fn segment_streams(clip: &mut ClipContext, settings: SegmentingSettings) {
             };
             bone_streams.push(TransformStreams {
                 default_value: clip_bone_stream.default_value,
+                // Extract our potential segment constant values now before we normalize over the
+                // segment
                 constant_rotation: rotations.raw_vector(0),
                 constant_translation: translations.raw_vector(0),
                 constant_scale: scales.raw_vector(0),

@@ -24,11 +24,14 @@ pub fn write_track_names(tracks: &TrackArray, output_indices: &[u32]) -> Vec<u8>
         .map(|&i| tracks.track(i).name())
         .collect();
     let mut out = Vec::new();
+    // Write offsets first
     let mut offset = 4 * names.len() as u32;
     for name in &names {
         out.extend_from_slice(&offset.to_le_bytes());
+        // Include null terminator too
         offset += name.len() as u32 + 1;
     }
+    // Next write our track names
     for name in &names {
         out.extend_from_slice(name.as_bytes());
         out.push(0);
@@ -60,6 +63,9 @@ pub fn write_parent_track_indices(tracks: &TrackArray, output_indices: &[u32]) -
 
 /// `write_track_descriptions`: the precision of scalar tracks; the precision, shell distance and
 /// default value of transform tracks.
+///
+/// We don't write out the output index since the track has already been properly sorted or
+/// stripped. We don't write out the parent index since it has already been included separately.
 pub fn write_track_descriptions(tracks: &TrackArray, output_indices: &[u32]) -> Vec<u8> {
     let track_type = tracks.track_type();
     let mut out = Vec::new();
@@ -75,7 +81,10 @@ pub fn write_track_descriptions(tracks: &TrackArray, output_indices: &[u32]) -> 
             let [x, y, z, _] = default.translation.to_array();
             [x, y, z].into_iter().for_each(&mut put);
             let scale = match track_type {
+                // A VQ track has no scale, we write the identity scale for a consistent output
                 TrackType::Vqf => [1.0; 4],
+                // A VQS track has a uniform scale, we write the X component of the default scale in
+                // [xyz]
                 TrackType::Vqsf => [default.scale.x(); 4],
                 _ => default.scale.to_array(),
             };

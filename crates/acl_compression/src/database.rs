@@ -39,9 +39,11 @@ use acl_core::types::{
 const INVALID_OFFSET: u32 = u32::MAX;
 /// The padding that follows the last chunk of a tier, for unaligned SIMD loads.
 const SIMD_PADDING: u32 = 15;
-/// `sizeof(keyframe_stripping_metadata_t)`
+/// `sizeof(keyframe_stripping_metadata_t)`: the keyframe stripping related metadata information for
+/// each keyframe, see [`KeyframeMetadata`].
 const KEYFRAME_STRIPPING_METADATA_SIZE: u32 = 20;
-/// `sizeof(frame_contributing_error)`, the ACL 2.0 metadata.
+/// `sizeof(frame_contributing_error)`, the ACL 2.0 metadata: the segment relative frame index and
+/// its contributing error.
 const FRAME_CONTRIBUTING_ERROR_SIZE: u32 = 8;
 
 /// Byte offsets of the `tracks_header` fields from the start of the buffer.
@@ -275,23 +277,31 @@ const fn segment_data_offsets(
     (format_per_track_data, range_data, animated_data)
 }
 
-/// `keyframe_stripping_metadata_t`
+/// `keyframe_stripping_metadata_t`: keyframe stripping related metadata information for each
+/// keyframe. Its last field, whether or not the keyframe is trivial, is not read here.
 #[derive(Clone, Copy, Debug, Default)]
 struct KeyframeMetadata {
+    /// Clip relative keyframe index, from 0 to num clip keyframes
     keyframe_index: u32,
+    /// Segment index this keyframe belongs to, from 0 to num clip segments
     segment_index: u32,
+    /// In which order to strip keyframes, from 0 to num clip keyframes, `u32::MAX` if we cannot
+    /// strip this keyframe
     stripping_index: u32,
+    /// How much error remains if this keyframe is removed, inf if we cannot strip this keyframe
     stripping_error: f32,
 }
 
-/// `frame_tier_mapping`
+/// `frame_tier_mapping`: a frame mapped to a tier.
 #[derive(Clone, Copy, Debug)]
 struct FrameTierMapping {
     /// The absolute offset of the animated data of the segment that contains this frame, in the
     /// input tracks.
     animated_data: u32,
+    /// The index of the clip in the list of compressed tracks
     tracks_index: u32,
     segment_index: u32,
+    /// Segment relative frame index
     segment_frame_index: u32,
     /// Size in bits of this frame
     frame_bit_size: u32,
@@ -313,6 +323,7 @@ impl Default for FrameTierMapping {
 
 /// `database_tier_mapping`
 struct DatabaseTierMapping {
+    /// Frames mapped to this tier
     frames: Vec<FrameTierMapping>,
 }
 
@@ -356,7 +367,7 @@ fn read_keyframe_metadata(tracks: &CompressedTracks<'_>) -> Vec<KeyframeMetadata
             .collect();
     }
 
-    // Allocate and populate
+    // Old versions do not have the keyframe stripping metadata, allocate and populate
     let mut keyframe_metadata = vec![KeyframeMetadata::default(); num_samples as usize];
     let has_multiple_segments = view.has_multiple_segments();
     let num_segments = if has_multiple_segments {
@@ -422,7 +433,7 @@ impl<'a, 'b> FrameAssignmentContext<'a, 'b> {
         }
     }
 
-    /// `get_tier_mapping`
+    /// `get_tier_mapping`: the frames mapped to a tier.
     const fn tier_mapping(&self, tier: QualityTier) -> &DatabaseTierMapping {
         match tier {
             QualityTier::HighestImportance => &self.mappings[0],
@@ -443,14 +454,16 @@ impl<'a, 'b> FrameAssignmentContext<'a, 'b> {
         }
     }
 
-    /// `set_tier_num_frames`
+    /// `set_tier_num_frames`: how many frames
+    /// [`assign_frames_to_tiers`](Self::assign_frames_to_tiers) moves to a tier.
     fn set_tier_num_frames(&mut self, tier: QualityTier, num_frames: u32) {
         let mapping = Self::tier_mapping_mut(&mut self.mappings, tier);
         debug_assert!(mapping.frames.is_empty(), "Tier already setup");
         mapping.frames = vec![FrameTierMapping::default(); num_frames as usize];
     }
 
-    /// `assign_frames_to_tier`
+    /// `assign_frames_to_tier`: maps the frames that contribute the least to the error, among the
+    /// ones that are not assigned yet, to a tier.
     fn assign_frames_to_tier(&mut self, tier: QualityTier) {
         let num_frames = self.tier_mapping(tier).frames.len();
 
@@ -477,6 +490,9 @@ impl<'a, 'b> FrameAssignmentContext<'a, 'b> {
                 else {
                     continue;
                 };
+
+                // TODO: When we populate our tiers, we should strip and ignore the trivial
+                // keyframes that come first in the strip order
 
                 // High importance frames can always be moved since they end up in our compressed tracks
                 if next_keyframe_to_strip.stripping_error < best_mapping.contributing_error
@@ -541,7 +557,8 @@ impl<'a, 'b> FrameAssignmentContext<'a, 'b> {
             });
     }
 
-    /// `assign_frames_to_tiers`
+    /// `assign_frames_to_tiers`: assigns every frame, from the lowest importance tier to the
+    /// highest one.
     fn assign_frames_to_tiers(&mut self) {
         // Assign frames to our lowest importance tier first
         self.assign_frames_to_tier(QualityTier::LowestImportance);
@@ -560,7 +577,7 @@ impl<'a, 'b> FrameAssignmentContext<'a, 'b> {
     }
 }
 
-/// `calculate_num_frames`
+/// `calculate_num_frames`: the number of frames of all the clips.
 fn calculate_num_frames(compressed_tracks_list: &[CompressedTracks<'_>]) -> u32 {
     compressed_tracks_list
         .iter()
@@ -568,7 +585,7 @@ fn calculate_num_frames(compressed_tracks_list: &[CompressedTracks<'_>]) -> u32 
         .sum()
 }
 
-/// `calculate_num_movable_frames`
+/// `calculate_num_movable_frames`: the number of frames that can move to the database.
 fn calculate_num_movable_frames(compressed_tracks_list: &[CompressedTracks<'_>]) -> u32 {
     compressed_tracks_list
         .iter()
@@ -588,7 +605,7 @@ fn calculate_num_movable_frames(compressed_tracks_list: &[CompressedTracks<'_>])
         .sum()
 }
 
-/// `calculate_num_segments`
+/// `calculate_num_segments`: the number of segments of all the clips.
 fn calculate_num_segments(tracks_list: &[TracksView<'_>]) -> u32 {
     tracks_list.iter().map(TracksView::num_segments).sum()
 }
@@ -612,12 +629,14 @@ fn metadata_entry_size(view: &TracksView<'_>, field: u32) -> u32 {
     u32::MAX
 }
 
-/// `build_sample_indices(tier_mapping, tracks_index, segment_index)`
+/// `build_sample_indices(tier_mapping, tracks_index, segment_index)`: a bit set of which frames of
+/// a segment are present in a tier.
 fn build_sample_indices(
     tier_mapping: &DatabaseTierMapping,
     tracks_index: u32,
     segment_index: u32,
 ) -> u32 {
+    // TODO: Binary search our first entry and bail out once done?
     tier_mapping
         .frames
         .iter()
@@ -639,6 +658,7 @@ fn find_segment_frames(
     let Some(first) = tier_mapping.frames.iter().position(is_segment_frame) else {
         return &[]; // This segment doesn't contain any frames
     };
+    // Found our first frame, count how many we have
     let tail = tier_mapping.frames.get(first..).unwrap_or_default();
     let num_segment_frames = tail
         .iter()
@@ -647,7 +667,8 @@ fn find_segment_frames(
     tail.get(..num_segment_frames).unwrap_or_default()
 }
 
-/// `calculate_segment_animated_data_bit_size`
+/// `calculate_segment_animated_data_bit_size`: the number of bits contained in the segment animated
+/// data.
 fn calculate_segment_animated_data_bit_size(frames: &[FrameTierMapping]) -> u32 {
     // Every frame in a segment has the same size
     frames
@@ -655,14 +676,16 @@ fn calculate_segment_animated_data_bit_size(frames: &[FrameTierMapping]) -> u32 
         .map_or(0, |frame| frame.frame_bit_size * frames.len() as u32)
 }
 
-/// `build_sample_indices(frames, num_frames)`
+/// `build_sample_indices(frames, num_frames)`: a bit set of which frames are present in this
+/// segment.
 fn build_frame_sample_indices(frames: &[FrameTierMapping]) -> u32 {
     frames.iter().fold(0, |sample_indices, frame| {
         bitset_set32(sample_indices, frame.segment_frame_index)
     })
 }
 
-/// `write_tier_segment_data`: returns the number of bytes written.
+/// `write_tier_segment_data`: copies the frames of a segment from the input tracks to the bulk
+/// data, one after the other without padding between them. Returns the number of bytes written.
 fn write_tier_segment_data(
     frames: &[FrameTierMapping],
     input_tracks: &[CompressedTracks<'_>],
@@ -687,7 +710,8 @@ fn write_tier_segment_data(
     num_bits_written.div_ceil(8) as u32
 }
 
-/// `rewrite_segment_headers`
+/// `rewrite_segment_headers`: writes the segment headers of the new compressed tracks, with the
+/// frames that remain in the highest importance tier.
 fn rewrite_segment_headers(
     tier_mapping: &DatabaseTierMapping,
     tracks_index: u32,
@@ -703,6 +727,9 @@ fn rewrite_segment_headers(
         let animated_pose_bit_size = input.u32_at(input_header);
         let sample_indices = build_sample_indices(tier_mapping, tracks_index, segment_index);
 
+        // The fields of `stripped_segment_header_t`: the bit sizes of the animated pose, rotations,
+        // and translations, the segment data offset, and the bit set of which sample indices are
+        // stored in this clip (database tier 0)
         put_u32(buffer, out_header, animated_pose_bit_size);
         put_u32(buffer, out_header + 4, input.u32_at(input_header + 4));
         put_u32(buffer, out_header + 8, input.u32_at(input_header + 8));
@@ -732,7 +759,8 @@ fn rewrite_segment_headers(
     }
 }
 
-/// `rewrite_segment_data`
+/// `rewrite_segment_data`: writes the segment data of the new compressed tracks, where only the
+/// frames of the highest importance tier remain.
 fn rewrite_segment_data(
     tier_mapping: &DatabaseTierMapping,
     tracks_index: u32,
@@ -999,10 +1027,12 @@ fn build_compressed_tracks(context: &FrameAssignmentContext<'_, '_>) -> Vec<Alig
             );
         }
 
-        // Setup our database header
+        // Setup our database header: the offset of the runtime clip header to update when we stream
+        // in/out
         put_u32(&mut buffer, TH + database_header_offset, clip_header_offset);
 
         // Update our clip header offset
+        // In the runtime data, each clip header is followed by one header per segment of the clip
         clip_header_offset += DATABASE_RUNTIME_CLIP_HEADER_SIZE;
         clip_header_offset += DATABASE_RUNTIME_SEGMENT_HEADER_SIZE * num_segments;
 
@@ -1116,7 +1146,10 @@ fn build_compressed_tracks(context: &FrameAssignmentContext<'_, '_>) -> Vec<Alig
     out_compressed_tracks
 }
 
-/// `write_database_clip_metadata`: returns the number of clips written.
+/// `write_database_clip_metadata`: writes the hash of each clip and the offset of its runtime clip
+/// header. Returns the number of clips written.
+///
+/// Without a buffer, nothing is written: this counts the clips to calculate the database size.
 fn write_database_clip_metadata(
     db_compressed_tracks_list: &[TracksView<'_>],
     buffer: Option<(&mut [u8], u32)>,
@@ -1137,7 +1170,10 @@ fn write_database_clip_metadata(
     num_tracks
 }
 
-/// `write_database_chunk_descriptions`: returns the number of chunks written.
+/// `write_database_chunk_descriptions`: writes the size and the bulk data offset of each chunk of a
+/// tier. Returns the number of chunks written.
+///
+/// Without a buffer, nothing is written: this finds our chunk limits.
 fn write_database_chunk_descriptions(
     context: &FrameAssignmentContext<'_, '_>,
     settings: &CompressionDatabaseSettings,
@@ -1211,8 +1247,14 @@ fn write_database_chunk_descriptions(
     num_chunks
 }
 
-/// `write_database_bulk_data`: returns the size of the bulk data. `bulk_data` is the database
-/// buffer and the absolute offset of the bulk data of the tier.
+/// `write_database_bulk_data`: returns the size of the bulk data.
+///
+/// `bulk_data` is the database buffer and the absolute offset of the bulk data of the tier. Without
+/// it, nothing is written: this only calculates the size.
+///
+/// Each chunk starts with a header for itself and one header per segment it contains. Segments
+/// might belong to different clips within the same chunk. The actual sample data follows
+/// afterwards.
 fn write_database_bulk_data(
     context: &FrameAssignmentContext<'_, '_>,
     settings: &CompressionDatabaseSettings,
@@ -1243,7 +1285,7 @@ fn write_database_bulk_data(
     let mut clip_header_offset = 0;
 
     if let Some((buffer, bulk_data_start)) = bulk_data.as_mut() {
-        // Setup our chunk headers
+        // Setup our chunk headers: the chunk index, its size, and its number of segments
         chunk_header = *bulk_data_start;
         put_u32(buffer, chunk_header, chunk_index);
         put_u32(buffer, chunk_header + 4, 0);
@@ -1558,7 +1600,8 @@ fn build_compressed_database(
     finish_database(buffer)
 }
 
-/// The byte layout of a database buffer (the offsets are absolute).
+/// The byte layout of a database buffer (the offsets are absolute). The bulk data sizes are already
+/// padded for alignment.
 struct DatabaseLayout {
     chunk_descriptions_medium: u32,
     chunk_descriptions_low: u32,
@@ -1670,8 +1713,15 @@ pub struct DatabaseBuild {
 /// `build_database`: moves the least important keyframes of compressed track lists into a
 /// database with a medium and a lowest importance tier.
 ///
+/// Takes a list of compressed track instances that contain the contributing error metadata and uses
+/// their data to build a new database instance. Each compressed track instance will be duplicated
+/// and split between a new instance and the database.
+///
 /// The input tracks must be transform tracks compressed with database support
 /// (`enable_database_support`), thus with contributing error metadata.
+///
+/// The settings give the proportions of the frames that move to each tier. Only movable frames can
+/// end up in the database: a frame is movable if it isn't the first or last frame of its segment.
 ///
 /// # Errors
 /// The C++ error message when the settings or the inputs are not valid.
@@ -1780,6 +1830,9 @@ pub struct SplitDatabase {
 /// `split_database_bulk_data`: moves the bulk data of a database out into its own buffers, to
 /// stream it.
 ///
+/// Takes a compressed database with inline bulk data and duplicates it into a new database instance
+/// where the bulk data lives in separate buffers.
+///
 /// # Errors
 /// When the database is not valid or its bulk data is not inline.
 pub fn split_database_bulk_data(
@@ -1847,6 +1900,10 @@ pub fn split_database_bulk_data(
 }
 
 /// `strip_database_quality_tier`: removes the keyframes of a tier from a database.
+///
+/// Takes a compressed database and strips the specified quality tier from it. The database is
+/// duplicated including its remaining bulk data (if inline). Only the medium/lowest tiers can be
+/// stripped.
 ///
 /// # Errors
 /// When the database is not valid, the tier is the highest tier, or the tier is empty.

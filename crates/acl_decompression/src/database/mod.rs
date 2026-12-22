@@ -62,6 +62,19 @@ pub enum DatabaseStreamRequestResult {
 /// low 32 bits) followed by one segment header per segment (two words: the medium and the lowest
 /// tier metadata, each `(sample offset << 32) | sample indices`). The pattern repeats for every
 /// clip contained in the database.
+///
+/// Each segment can be split into at most 3 tiers with tier 0 being in the compressed clip itself.
+/// As such, each segment can be split into at most 2 tiers within the database, each with its own
+/// chunk. Each segment contains at most 32 samples. Tiers are sorted in order from most important
+/// to least important and as such should stream in that order.
+///
+/// For thread safety reasons when streaming in asynchronously, we use a 64 bit atomic value per
+/// tier. This ensures that when we read and write to it, both the offset and the indices are
+/// updated in lock step. This avoids the need for fences on 64 bit systems.
+///
+/// Sample indices is a bit set of which sample indices are stored in our chunk. Sample offset is
+/// the offset to the data, relative to the start of the bulk data. Both are zero if the data isn't
+/// used or streamed in.
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct DatabaseRuntime {
@@ -84,7 +97,8 @@ fn new_bitset(num_bits: u32) -> Box<[AtomicU32]> {
     bitset.into_boxed_slice()
 }
 
-/// `bitset_set_range`: bit 0 is the most significant bit of the first word.
+/// `bitset_set_range`: sets a specified range of bits to a specified value. Bit 0 is the most
+/// significant bit of the first word.
 fn bitset_set_range(bitset: &[AtomicU32], start_bit_index: u32, num_bits: u32, value: bool) {
     for bit_index in start_bit_index..start_bit_index + num_bits {
         let Some(entry) = bitset.get((bit_index / 32) as usize) else {
@@ -121,12 +135,20 @@ const unsafe fn read_bulk_u32(bulk_data: *const u8, offset: usize) -> u32 {
 /// Streaming takes `&self`, as the context is shared with the decompression contexts that read
 /// from it. The decompression contexts may decompress while a tier streams in, never while it
 /// streams out.
+///
+/// Note that the context only manages the streaming bookkeeping, the actual IO is handled by the
+/// [`DatabaseStreamer`] implementation provided.
 pub struct DatabaseContext<'a> {
     runtime: DatabaseRuntime,
+    /// The bound database, `None` when the context is not initialized
     db: Option<CompressedDatabase<'a>>,
     // Streaming related data not commonly accessed
+    // We use arrays so we can index with (tier - 1) as our index
+    // Index 0 = medium importance tier, index 1 = low importance
     streamers: [Option<&'a dyn DatabaseStreamer>; NUM_DATABASE_TIERS],
+    /// Bit sets of the chunks that are streamed in, for each tier
     loaded_chunks: [Box<[AtomicU32]>; NUM_DATABASE_TIERS],
+    /// Bit sets of the chunks that a streaming request in flight streams in or out, for each tier
     streaming_chunks: [Box<[AtomicU32]>; NUM_DATABASE_TIERS],
     /// Cached hash of the bound database instance
     db_hash: u32,
@@ -147,7 +169,8 @@ impl Default for DatabaseContext<'_> {
     }
 }
 
-/// Which chunk descriptions of the header belong to a tier.
+/// Which chunk descriptions of the header belong to a tier: the index of the tier in the arrays
+/// with one entry per database tier (tier - 1), `None` for the highest tier.
 const fn tier_index_of(tier: QualityTier) -> Option<usize> {
     tier.database_tier_index()
 }
@@ -200,7 +223,7 @@ impl<'a> DatabaseContext<'a> {
         let num_medium_chunks = database.num_chunks(QualityTier::MediumImportance);
         let num_low_chunks = database.num_chunks(QualityTier::LowestImportance);
 
-        // `calculate_runtime_data_size`
+        // `calculate_runtime_data_size`, without the bit sets which have their own allocations
         let runtime_headers_size = database.num_clips() * DATABASE_RUNTIME_CLIP_HEADER_SIZE
             + database.num_segments() * DATABASE_RUNTIME_SEGMENT_HEADER_SIZE;
         let mut clip_segment_headers = Vec::with_capacity(runtime_headers_size as usize / 8);
@@ -223,8 +246,9 @@ impl<'a> DatabaseContext<'a> {
         self.runtime.clip_segment_headers = clip_segment_headers.into_boxed_slice();
     }
 
-    /// `initialize(allocator, database)`: binds a database whose bulk data is inline. No
-    /// streaming can be performed and all the data is present in memory.
+    /// `initialize(allocator, database)`: initializes the context instance to a particular
+    /// compressed database instance whose bulk data is inline. No streaming can be performed and
+    /// all the data is present in memory.
     ///
     /// Returns whether initialization was successful.
     #[must_use]
@@ -270,9 +294,10 @@ impl<'a> DatabaseContext<'a> {
         true
     }
 
-    /// `initialize(allocator, database, medium_tier_streamer, low_tier_streamer)`: binds a
-    /// database whose tiers are streamed in and out by the streamers. If a tier is stripped,
-    /// a [`NullDatabaseStreamer`] can be used.
+    /// `initialize(allocator, database, medium_tier_streamer, low_tier_streamer)`: initializes the
+    /// context instance to a particular compressed database instance. The streamer instances will
+    /// be used to issue IO stream in/out requests. If a tier is stripped, a
+    /// [`NullDatabaseStreamer`] can be used.
     ///
     /// Returns whether initialization was successful.
     #[must_use]
@@ -309,7 +334,10 @@ impl<'a> DatabaseContext<'a> {
         true
     }
 
-    /// `reset`: the context is no longer bound to a database.
+    /// `reset`: resets the context instance. If the context was currently bound to a database
+    /// instance, it will no longer be bound to it and it can be initialized again.
+    ///
+    /// It must not be called while streaming is in progress.
     pub fn reset(&mut self) {
         if !self.is_initialized() {
             return; // Nothing to do
@@ -329,8 +357,9 @@ impl<'a> DatabaseContext<'a> {
         self.streaming_chunks = [Box::default(), Box::default()];
     }
 
-    /// `relocated(database)`: rebinds the context to a database that moved in memory, without
-    /// re-initializing it.
+    /// `relocated(database)`: if the bound compressed database instance has relocated elsewhere in
+    /// memory, this function rebinds the context to it, avoiding the need to re-initialize it
+    /// entirely.
     ///
     /// Returns whether rebinding was successful.
     #[must_use]
@@ -357,9 +386,13 @@ impl<'a> DatabaseContext<'a> {
         true
     }
 
-    /// `relocated(database, medium_tier_streamer, low_tier_streamer)`: rebinds the context to a
-    /// database or streamers that moved in memory. The streamers must have retained the same
-    /// bulk data state, otherwise reset and re-initialize the context.
+    /// `relocated(database, medium_tier_streamer, low_tier_streamer)`: if the bound compressed
+    /// database instance has relocated elsewhere in memory, this function rebinds the context to
+    /// it, avoiding the need to re-initialize it entirely. This can also be called if the streamers
+    /// relocated, it will cause them to be rebound as well.
+    ///
+    /// Assumes that the streamers have retained the same bulk data state as well. If it is not the
+    /// case, reset and re-initialize the context.
     ///
     /// Returns whether rebinding was successful.
     #[must_use]
@@ -464,6 +497,9 @@ impl<'a> DatabaseContext<'a> {
 
     /// `stream_in`: issues a stream in request of up to `num_chunks_to_stream` chunks (`u32::MAX`
     /// for every chunk) of a tier (medium or lowest) and returns the current status.
+    ///
+    /// Every chunk can be streamed in at once or they can be streamed progressively by providing a
+    /// number of chunks.
     pub fn stream_in(
         &self,
         tier: QualityTier,
@@ -474,6 +510,9 @@ impl<'a> DatabaseContext<'a> {
 
     /// `stream_out`: issues a stream out request of up to `num_chunks_to_stream` chunks
     /// (`u32::MAX` for every chunk) of a tier (medium or lowest) and returns the current status.
+    ///
+    /// Every chunk can be streamed out at once or they can be streamed progressively by providing a
+    /// number of chunks. Streaming out cannot happen while decompression is in progress.
     pub fn stream_out(
         &self,
         tier: QualityTier,
@@ -634,6 +673,8 @@ impl<'a> DatabaseContext<'a> {
 
     /// `database_streamer::complete`: the streamer has completed this streaming request
     /// successfully. The bulk data must be allocated and ready to use.
+    ///
+    /// The streamer is an argument, C++ binds the context to its streamers instead.
     pub fn complete(&self, streamer: &dyn DatabaseStreamer, request_id: StreamingRequestId) {
         if let Some(request) = streamer.requests().take(request_id) {
             self.execute_request(true, &request);
@@ -641,13 +682,16 @@ impl<'a> DatabaseContext<'a> {
     }
 
     /// `database_streamer::cancel`: the streamer will not complete this streaming request.
+    ///
+    /// A stream out request CANNOT be canceled!
     pub fn cancel(&self, streamer: &dyn DatabaseStreamer, request_id: StreamingRequestId) {
         if let Some(request) = streamer.requests().take(request_id) {
             self.execute_request(false, &request);
         }
     }
 
-    /// `execute_request`
+    /// `execute_request`: updates our bookkeeping once the streamer is done with a request. When a
+    /// stream in request is canceled, its chunks are only marked as no longer streaming.
     fn execute_request(&self, success: bool, request: &StreamingRequest) {
         let tier = request.tier;
         let first_chunk_index = request.first_chunk_index;
@@ -728,7 +772,8 @@ impl<'a> DatabaseContext<'a> {
     }
 
     /// Registers (stream in) or unregisters (stream out) the segments of a chunk in the runtime
-    /// segment headers.
+    /// segment headers. The offset and the indices of the samples of a segment are updated in lock
+    /// step with a single 64 bit store.
     ///
     /// # Safety
     /// `bulk_data` must hold the chunk.
