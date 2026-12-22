@@ -123,14 +123,18 @@ pub const unsafe fn read_u32(ptr: *const u8, offset: usize) -> u32 {
 /// `memory_prefetch`: tells the processor to load the cache line at the given address into the L1
 /// cache. It does not wait for the data. It is a hint, the address does not need to be valid.
 ///
-/// Only x86 prefetches here: elsewhere this does nothing, and the comments about prefetching do
-/// not apply.
+/// It does nothing on platforms without a prefetch instruction. The Rust intrinsic for ARM64 is not
+/// stable, thus ARM uses inline assembly, with the instructions of `__builtin_prefetch(ptr, 0, 3)`.
 #[inline(always)]
 #[cfg_attr(
-    not(acl_x86),
+    not(any(
+        acl_x86,
+        all(not(miri), target_arch = "aarch64"),
+        all(not(miri), target_arch = "arm", target_feature = "neon")
+    )),
     expect(
         clippy::missing_const_for_fn,
-        reason = "a no-op without x86-64, where it cannot be const"
+        reason = "a no-op without a prefetch instruction, where it cannot be const"
     )
 )]
 pub fn prefetch(ptr: *const u8) {
@@ -143,7 +147,43 @@ pub fn prefetch(ptr: *const u8) {
             );
         };
     }
-    #[cfg(not(acl_x86))]
+    // Miri does not support inline assembly
+    #[cfg(all(not(miri), not(acl_x86), target_arch = "aarch64"))]
+    {
+        #[expect(
+            clippy::pointers_in_nomem_asm_block,
+            reason = "a prefetch does not access the memory that the program sees"
+        )]
+        // SAFETY: prefetching never faults, even on an invalid address, and changes no state that
+        // the program can observe.
+        unsafe {
+            core::arch::asm!(
+                "prfm pldl1keep, [{ptr}]",
+                ptr = in(reg) ptr,
+                options(nomem, nostack, preserves_flags)
+            );
+        };
+    }
+    #[cfg(all(not(miri), not(acl_x86), target_arch = "arm", target_feature = "neon"))]
+    {
+        #[expect(
+            clippy::pointers_in_nomem_asm_block,
+            reason = "a prefetch does not access the memory that the program sees"
+        )]
+        // SAFETY: see above.
+        unsafe {
+            core::arch::asm!(
+                "pld [{ptr}]",
+                ptr = in(reg) ptr,
+                options(nomem, nostack, preserves_flags)
+            );
+        };
+    }
+    #[cfg(not(any(
+        acl_x86,
+        all(not(miri), target_arch = "aarch64"),
+        all(not(miri), target_arch = "arm", target_feature = "neon")
+    )))]
     {
         _ = ptr;
     }

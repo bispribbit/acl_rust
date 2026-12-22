@@ -72,6 +72,19 @@ const NUM_ROUNDING_MODES: usize = 4;
 /// Our cache size, for each rounding mode: two groups of 4 samples.
 const CACHE_SIZE: u32 = 8;
 
+/// Whether we prefetch as soon as possible (`ACL_IMPL_PREFETCH_EARLY`).
+///
+/// On x86/x64 platforms the prefetching instruction can have a long latency and it requires a few
+/// other registers to compute the address which is problematic when registers are scarce. As such,
+/// we attempt to hide the prefetching behind longer latency instructions like square-roots and
+/// divisions.
+///
+/// On other platforms (e.g. ARM), the instruction is cheaper and we have more registers which gives
+/// the compiler more freedom to hide the address calculation cost between other instructions.
+/// Because the CPU is generally slower as well, we want to prefetch as soon as possible without
+/// waiting for the next expensive instruction.
+const PREFETCH_EARLY: bool = !cfg!(acl_x86);
+
 /// The entry of a rounding mode in a cache of `CACHE_SIZE` entries per mode; the index is below 8 and 4 more entries fit.
 #[inline(always)]
 const fn entry_ptr_from(
@@ -291,9 +304,15 @@ impl TrackCache {
     const fn consume(&mut self, policy: SampleRoundingPolicy) -> Vector4f {
         let cache_read_index = self.cache_read_index;
         self.cache_read_index += 1;
-        let index =
-            policy as usize * CACHE_SIZE as usize + (cache_read_index % CACHE_SIZE) as usize;
-        // SAFETY: the entry was written by an unpack call before it is consumed.
+        // The writer must not return `PerTrack`, but in case it does, we interpolate: the cache has
+        // no entries for it
+        let rounding_mode = match policy {
+            SampleRoundingPolicy::PerTrack => SampleRoundingPolicy::None as usize,
+            _ => policy as usize,
+        };
+        let index = rounding_mode * CACHE_SIZE as usize + (cache_read_index % CACHE_SIZE) as usize;
+        // SAFETY: the rounding mode is below `NUM_ROUNDING_MODES`, and the entry was written by an
+        // unpack call before it is consumed.
         unsafe {
             self.cached_samples
                 .as_ptr()
@@ -377,9 +396,11 @@ unsafe fn unpack_segment_range_data(
         )
     };
 
-    // Prefetch the next cache line even if we don't have any data left
-    // By the time we unpack again, it will have arrived in the CPU cache
-    prefetch(segment_range_data.wrapping_add(64));
+    if PREFETCH_EARLY {
+        // Prefetch the next cache line even if we don't have any data left
+        // By the time we unpack again, it will have arrived in the CPU cache
+        prefetch(segment_range_data.wrapping_add(64));
+    }
 
     output_scratch.segment_range_min[scratch_offset] = min_xxxx;
     output_scratch.segment_range_min[scratch_offset + 2] = min_yyyy;
@@ -638,6 +659,24 @@ unsafe fn unpack_animated_quat<S: DecompressionSettings>(
     // square-roots and divisions
     // If our format is full precision, we have at most 4 samples per cache line
     // If our format is drop W, we have at most 5.33 samples per cache line
+
+    if PREFETCH_EARLY {
+        // Prefetch the next cache line even if we don't have any data left
+        // By the time we unpack again, it will have arrived in the CPU cache
+        //
+        // If our pointer was already aligned to a cache line before we unpacked our 4 values, it
+        // now points to the first byte of the next cache line. Any offset between 0-63 will fetch
+        // it. If our pointer had some offset into a cache line, we might have spanned 2 cache
+        // lines. If this happens, we probably already read some data from the next cache line in
+        // which case we don't need to prefetch it and we can go to the next one. Any offset after
+        // the end of this cache line will fetch it. For safety, we prefetch 63 bytes ahead.
+        prefetch(
+            animated_track_data.wrapping_add((animated_track_data_bit_offset / 8) as usize + 63),
+        );
+        if is_variable {
+            prefetch(format_per_track_data.wrapping_add(64));
+        }
+    }
 
     if is_variable {
         // Skip our used metadata data, all groups are padded to 4 elements
@@ -1499,16 +1538,18 @@ impl AnimatedTrackCache {
                     );
                 }
 
-                // Our segment range data takes 24 bytes per group (4 samples, 6 bytes each), each
-                // cache line fits 2.67 groups
-                // The index comes from the C++ library which means to alternate between both
-                // segments, but the write index is either 0 or 4 here: we always prefetch for the
-                // first one
-                prefetch(
-                    self.segment_sampling_context_rotations[(cache_write_index % 2) as usize]
-                        .segment_range_data
-                        .wrapping_add(64),
-                );
+                if !PREFETCH_EARLY {
+                    // Our segment range data takes 24 bytes per group (4 samples, 6 bytes each), each
+                    // cache line fits 2.67 groups
+                    // The index comes from the C++ library which means to alternate between both
+                    // segments, but the write index is either 0 or 4 here: we always prefetch for the
+                    // first one
+                    prefetch(
+                        self.segment_sampling_context_rotations[(cache_write_index % 2) as usize]
+                            .segment_range_data
+                            .wrapping_add(64),
+                    );
+                }
             }
 
             // With the quatf_drop_largest_variable format, the per sub-track metadata of each
@@ -1622,6 +1663,13 @@ impl AnimatedTrackCache {
                 // Skip our data
                 self.clip_range_data_rotations =
                     clip_range_data.wrapping_add(num_to_unpack as usize * 24);
+
+                if PREFETCH_EARLY {
+                    // Clip range data is 24 bytes per sub-track and as such we need to prefetch two
+                    // cache lines ahead to process 4 sub-tracks
+                    prefetch(self.clip_range_data_rotations.wrapping_add(64));
+                    prefetch(self.clip_range_data_rotations.wrapping_add(128));
+                }
             }
 
             // Reconstruct our quaternion W component in SOA
@@ -1636,7 +1684,7 @@ impl AnimatedTrackCache {
                 // have a square-root in quat_from_positive_w_x4(..) that we'll wait after
                 // This allows us to insert the prefetch basically for free in its shadow
                 // Branching is faster than prefetching every time and alternating between the two
-                if is_variable {
+                if !PREFETCH_EARLY && is_variable {
                     if cache_write_index == 0 {
                         prefetch(
                             self.segment_sampling_context_rotations[0]
@@ -1655,7 +1703,7 @@ impl AnimatedTrackCache {
                 scratch1_wwww =
                     quat_from_positive_w_x4(scratch1_xxxx, scratch1_yyyy, scratch1_zzzz);
 
-                if is_variable {
+                if !PREFETCH_EARLY && is_variable {
                     // Our clip range data is 24 bytes per sub-track and as such we need to prefetch
                     // two cache lines ahead to process 4 sub-tracks
                     // Each group is 96 bytes (4 samples, 24 bytes each), each cache line fits 0.67
@@ -1872,6 +1920,9 @@ impl AnimatedTrackCache {
     /// wait after. This allows us to insert the prefetch basically for free in their shadow.
     #[inline(always)]
     fn prefetch_next_animated_rotations(&self) {
+        if PREFETCH_EARLY {
+            return; // `unpack_animated_quat` prefetched it already
+        }
         let animated_track_data = self.segment_sampling_context_rotations[0]
             .animated_track_data
             .wrapping_add(64); // One cache line ahead

@@ -1084,6 +1084,26 @@ pub fn quat_from_matrix(x_axis: Vector4f, y_axis: Vector4f, z_axis: Vector4f) ->
     Quatf::new(values[0], values[1], values[2], values[3]).normalize()
 }
 
+/// The sign bit of each axis that [`vqv_mul`] flips, for a multiplication by -1.0.
+#[inline]
+fn scale_sign_bits(scale: Vector4f) -> Vector4f {
+    let sign_bit = Vector4f::splat(-0.0);
+    // Mask out the sign bit
+    #[cfg(any(acl_simd = "sse", acl_simd = "wasm"))]
+    {
+        scale.and(sign_bit)
+    }
+    // `rtm::vector_sign`: 1.0 for a scale greater or equal to 0.0, which includes -0.0
+    #[cfg(not(any(acl_simd = "sse", acl_simd = "wasm")))]
+    {
+        Vector4f::select(
+            scale.greater_equal(Vector4f::zero()),
+            Vector4f::zero(),
+            sign_bit,
+        )
+    }
+}
+
 /// `rtm::vqv_mul`: multiplies two VQV transforms. With a negative scale, the product goes through
 /// matrices.
 ///
@@ -1099,8 +1119,7 @@ pub fn vqv_mul(lhs: &Vqvf, rhs: &Vqvf) -> Vqvf {
         let lhs_mtx = Matrix3x4::from_vqv(lhs);
         let rhs_mtx = Matrix3x4::from_vqv(rhs);
         let mut result = Matrix3x4::mul(&lhs_mtx, &rhs_mtx).remove_scale();
-        // Mask out the sign bit
-        let sign_bits = scale.and(Vector4f::splat(-0.0));
+        let sign_bits = scale_sign_bits(scale);
         result.x_axis = result.x_axis.xor(sign_bits.dup_x());
         result.y_axis = result.y_axis.xor(sign_bits.dup_y());
         result.z_axis = result.z_axis.xor(sign_bits.dup_z());
@@ -1159,4 +1178,47 @@ pub fn matrix_mul_point3_x4(points: Points4, mtx: &Matrix3x4) -> Points4 {
     let y1 = pz.mul_add(mtx.z_axis.dup_y(), mtx.w_axis.dup_y());
     let z1 = pz.mul_add(mtx.z_axis.dup_z(), mtx.w_axis.dup_z());
     [x.add(x1), y.add(y1), z.add(z1)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A mirrored child of a parent whose scale is zero on one axis: the scale of the product is
+    /// `-0.0` there. RTM flips the axis with the sign bit on SSE and WebAssembly, and with
+    /// `vector_sign` elsewhere, which returns 1.0 for `-0.0`.
+    #[test]
+    fn vqv_mul_with_a_negative_zero_scale() {
+        let lhs = Vqvf {
+            // Every axis keeps a length without its X component, else the conversion of the matrix
+            // to a quaternion gives the identity
+            rotation: Quatf::new(0.1, 0.3, 0.5, 0.65_f32.sqrt()),
+            translation: Vector4f::zero(),
+            scale: Vector4f::new(-1.0, 1.0, 1.0, 0.0),
+        };
+        let rhs = Vqvf {
+            rotation: Quatf::identity(),
+            translation: Vector4f::zero(),
+            scale: Vector4f::new(0.0, 1.0, 1.0, 0.0),
+        };
+        let result = vqv_mul(&lhs, &rhs);
+        assert_eq!(
+            result.scale.x().to_bits(),
+            (-0.0_f32).to_bits(),
+            "the scale of X is negative zero"
+        );
+
+        let product = Matrix3x4::mul(&Matrix3x4::from_vqv(&lhs), &Matrix3x4::from_vqv(&rhs));
+        let mtx = product.remove_scale();
+        let kept = quat_from_matrix(mtx.x_axis, mtx.y_axis, mtx.z_axis).to_array();
+        let flipped_x_axis = Vector4f::zero().sub(mtx.x_axis);
+        let flipped = quat_from_matrix(flipped_x_axis, mtx.y_axis, mtx.z_axis).to_array();
+        assert_ne!(kept, flipped, "the sign of the X axis matters");
+        let expected = if cfg!(any(acl_simd = "sse", acl_simd = "wasm")) {
+            flipped
+        } else {
+            kept
+        };
+        assert_eq!(result.rotation.to_array(), expected, "rotation");
+    }
 }

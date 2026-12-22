@@ -569,7 +569,7 @@ fn run(mut options: Options) -> anyhow::Result<()> {
                 transform_tracks = clip.track_list;
                 base_clip = clip.additive_base_track_list;
                 additive_format = clip.additive_format;
-                file_settings = clip.settings;
+                // Like the C++ tool, we ignore the settings of a raw clip file
             }
             SjsonFileType::RawTrackList => {
                 let list = reader

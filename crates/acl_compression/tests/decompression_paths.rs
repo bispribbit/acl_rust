@@ -527,3 +527,65 @@ fn transform_segments_and_groups() {
     decompress_all::<AllFeaturesDecompressionSettings>(tracks);
     decompress_all::<DefaultTransformDecompressionSettings>(tracks);
 }
+
+/// A writer that does not implement `rounding_policy`: the default returns the seek policy, which
+/// [`TrackWriter`] forbids with [`SampleRoundingPolicy::PerTrack`].
+struct DefaultPolicyWriter {
+    transforms: Vec<Vqvf>,
+}
+
+impl TrackWriter for DefaultPolicyWriter {
+    fn write_rotation(&mut self, track_index: u32, rotation: Quatf) {
+        self.transforms[track_index as usize].rotation = rotation;
+    }
+    fn write_translation(&mut self, track_index: u32, translation: Vector4f) {
+        self.transforms[track_index as usize].translation = translation;
+    }
+    fn write_scale(&mut self, track_index: u32, scale: Vector4f) {
+        self.transforms[track_index as usize].scale = scale;
+    }
+}
+
+/// C++ asserts that a writer does not return `per_track`. Rust interpolates without rounding, as
+/// both libraries do with scalar tracks: safe code must not read outside of the sample cache.
+#[test]
+fn per_track_rounding_with_a_writer_that_returns_per_track() {
+    for vector in [VectorFormat::Vector3fFull, VectorFormat::Vector3fVariable] {
+        let settings = settings_with(RotationFormat::QuatfDropLargestVariable, vector);
+        let list = transform_tracks(TransformKind::Vqv, SampleLoopingPolicy::Clamp, false);
+        let buffer = compress(&list, &settings);
+        let tracks =
+            CompressedTracks::new(buffer.as_bytes(), true).expect("valid compressed tracks");
+        let mut context = DecompressionContext::<AllFeaturesDecompressionSettings>::new();
+        context.initialize(tracks).expect("supported tracks");
+
+        let sample_time = 2.4 / SAMPLE_RATE;
+        let mut decompress = |policy| {
+            context.seek(sample_time, policy);
+            let mut writer = DefaultPolicyWriter {
+                transforms: vec![Vqvf::identity(); NUM_BONES as usize],
+            };
+            context.decompress_tracks(&mut writer);
+            writer.transforms.into_iter().map(bits).collect::<Vec<_>>()
+        };
+        let expected = decompress(SampleRoundingPolicy::None);
+        assert_eq!(
+            decompress(SampleRoundingPolicy::PerTrack),
+            expected,
+            "interpolated without rounding"
+        );
+    }
+}
+
+/// The bits of the components of a transform that decompression writes.
+fn bits(transform: Vqvf) -> [[u32; 4]; 3] {
+    let xyz_bits = |v: Vector4f| {
+        let [x, y, z, _] = v.to_array();
+        [x.to_bits(), y.to_bits(), z.to_bits(), 0]
+    };
+    [
+        transform.rotation.to_array().map(f32::to_bits),
+        xyz_bits(transform.translation),
+        xyz_bits(transform.scale),
+    ]
+}

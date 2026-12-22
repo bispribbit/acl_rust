@@ -38,7 +38,7 @@ impl Default for TrackError {
             index: INVALID_TRACK_INDEX,
             error: 0.0,
             sample_time: 0.0,
-            keyframe_index: INVALID_TRACK_INDEX,
+            keyframe_index: 0,
         }
     }
 }
@@ -359,4 +359,19 @@ pub fn calculate_compression_error<S: DecompressionSettings>(
         base_tracks,
         space,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_track_error() {
+        // The default member values of the C++ `track_error`
+        let error = TrackError::default();
+        assert_eq!(error.index, INVALID_TRACK_INDEX, "index");
+        assert_eq!(error.error.to_bits(), 0, "error");
+        assert_eq!(error.sample_time.to_bits(), 0, "sample time");
+        assert_eq!(error.keyframe_index, 0, "keyframe index");
+    }
 }
