@@ -895,6 +895,29 @@ pub const unsafe fn unpack_scalarf_32_unsafe(vector_data: *const u8, bit_offset:
     f32::from_bits(unsafe { read_raw_u32(vector_data, bit_offset) })
 }
 
+/// Returns `value`, and keeps LLVM from computing it in a vector register.
+///
+/// With AVX2, which has a shift per lane, LLVM packs the samples of both key frames of a `float1f`
+/// track in one vector, bit offsets included. The offsets then go back to general purpose registers
+/// to load the samples, which makes the decompression 20% to 50% slower. The empty assembly has no
+/// instruction.
+#[cfg(all(acl_x86, target_feature = "avx2"))]
+#[inline(always)]
+fn keep_scalar(mut value: u32) -> u32 {
+    // SAFETY: there is no instruction, `value` is unchanged.
+    unsafe {
+        core::arch::asm!("/* {0:e} */", inout(reg) value, options(pure, nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+/// Returns `value`: only AVX2 needs the other version.
+#[cfg(not(all(acl_x86, target_feature = "avx2")))]
+#[inline(always)]
+const fn keep_scalar(value: u32) -> u32 {
+    value
+}
+
 /// `unpack_scalarf_uXX_unsafe`: a normalized unsigned value of `num_bits` (1 to 23) bits.
 ///
 /// # Safety
@@ -913,7 +936,7 @@ pub unsafe fn unpack_scalarf_uxx_unsafe(
         // A component uses at most 7 + 23 = 30 bits, load 4 bytes and reverse them
         let vector_u32 = load_u32_be(vector_data.add(byte_offset));
         let x32 = vector_u32 >> (bit_shift - (bit_offset % 8));
-        (x32 & constant.mask) as i32 as f32 * constant.max_value
+        keep_scalar(x32 & constant.mask) as i32 as f32 * constant.max_value
     }
 }
 
