@@ -10,8 +10,8 @@
 //! 16 byte (or 8 byte) blocks with unaligned loads, exactly like the C++ code, so the buffer needs
 //! the 15 bytes of padding that the compressor writes after the animated data.
 //!
-//! With SSE4.1 (part of x86-64-v2) the code uses the same intrinsics as the C++ code. Otherwise a
-//! scalar version produces the same values.
+//! With SSE4.1 (part of x86-64-v2) and on ARM64 the code uses the same intrinsics as the C++ code.
+//! Otherwise a scalar version produces the same values.
 #![cfg_attr(
     all(acl_x86, target_feature = "sse4.1"),
     expect(
@@ -54,6 +54,54 @@ const fn inv_max_value(num_bits: u32) -> f32 {
         1.0 / ((1_u32 << num_bits) - 1) as f32
     }
 }
+
+/// [`inv_max_value`] of each number of bits: a load is much cheaper than a division.
+#[cfg(not(all(acl_x86, target_feature = "sse4.1")))]
+static INV_MAX_VALUES: [f32; 32] = {
+    let mut table = [1.0; 32];
+    let mut num_bits = 0;
+    while num_bits < 32 {
+        table[num_bits as usize] = inv_max_value(num_bits);
+        num_bits += 1;
+    }
+    table
+};
+
+/// `NEONConstants_t` of `unpack_vector3_uXX_unsafe`: the inverse of the largest value, the shift
+/// offsets of x, y, z, and the number of bits to shift right (negative, for `vshlq_u64`).
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+#[repr(C, align(8))]
+struct NeonConstants {
+    max_value: f32,
+    shift_offsets: [u8; 3],
+    shift_num_bits: i8,
+}
+
+/// The entries take 8 * 32 = 256 bytes, of which the 24 that C++ has are in use (3 cache lines).
+/// Aligned to 256 bytes to avoid straddling over a page boundary.
+#[cfg(target_arch = "aarch64")]
+#[repr(C, align(256))]
+struct NeonConstantsTable([NeonConstants; 32]);
+
+#[cfg(target_arch = "aarch64")]
+static NEON_CONSTANTS: NeonConstantsTable = {
+    let mut table = [NeonConstants {
+        max_value: 1.0,
+        shift_offsets: [0; 3],
+        shift_num_bits: 0,
+    }; 32];
+    let mut num_bits = 0;
+    while num_bits < 32 {
+        table[num_bits as usize] = NeonConstants {
+            max_value: inv_max_value(num_bits),
+            shift_offsets: [0, num_bits as u8, ((num_bits % 16) * 2) as u8],
+            shift_num_bits: -(64 - num_bits as i8),
+        };
+        num_bits += 1;
+    }
+    NeonConstantsTable(table)
+};
 
 /// `SSEConstants_t` of `unpack_vector3_uXX_unsafe`: shift offsets of x, y, z, the number of bits to
 /// shift right, and the inverse of the largest value. The C++ table has 24 entries; `unpack_vector3_mixed_unsafe`
@@ -210,7 +258,41 @@ pub unsafe fn unpack_vector3_96_unsafe(vector_data: *const u8, bit_offset: u32) 
             )) // _MM_SHUFFLE(3, 1, 3, 1)
         }
     }
-    #[cfg(not(all(acl_x86, target_feature = "sse4.1")))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{
+            vcombine_u64, vdupq_n_s64, vextq_u8, vget_high_u64, vget_low_u64, vld1q_u8,
+            vreinterpretq_f32_u32, vreinterpretq_u32_u64, vreinterpretq_u64_u8, vrev64q_u8,
+            vshlq_u64, vuzp2q_u32,
+        };
+        // SAFETY: the caller guarantees 16 readable bytes; NEON is part of the aarch64 baseline.
+        unsafe {
+            // Same principle as `unpack_vector3_uxx_neon`, see the comments there
+            // 32: {[0,39], [32,71], [64,103]} = {[0,1,2,3,4], [4,5,6,7,8], [8,9,10,11,12]}
+            // Notice that X and Z start at their natural offset
+            let byte_offset = (bit_offset / 8) as usize;
+            let shift_offset = vdupq_n_s64(i64::from(bit_offset % 8));
+            // Load 16 bytes
+            // [0,1,2,3,4,5,6,7], [8,9,10,11,12,13,14,15]
+            let raw_bytes = vld1q_u8(vector_data.add(byte_offset));
+            // [7,6,5,4,3,2,1,0], [15,14,13,12,11,10,9,8]
+            let xz = vrev64q_u8(raw_bytes);
+            // [11,10,9,8,7,6,5,4], _
+            let y_ = vextq_u8::<12>(xz, xz);
+            // Combine our pairs
+            let xz = vreinterpretq_u64_u8(xz);
+            let xy = vcombine_u64(vget_low_u64(xz), vget_low_u64(vreinterpretq_u64_u8(y_)));
+            let zz = vcombine_u64(vget_high_u64(xz), vget_high_u64(xz));
+            // Shift out the extra bits
+            let xy = vshlq_u64(xy, shift_offset);
+            let zz = vshlq_u64(zz, shift_offset);
+            // Combine our result and cast
+            // As u64, we have: {x, y}, but when we cast to u32, we get: {_, x, _, y}
+            let xyzz = vuzp2q_u32(vreinterpretq_u32_u64(xy), vreinterpretq_u32_u64(zz));
+            Vector4f(vreinterpretq_f32_u32(xyzz))
+        }
+    }
+    #[cfg(not(any(all(acl_x86, target_feature = "sse4.1"), target_arch = "aarch64")))]
     {
         // SAFETY: the caller guarantees the reads are in bounds.
         unsafe {
@@ -223,7 +305,7 @@ pub unsafe fn unpack_vector3_96_unsafe(vector_data: *const u8, bit_offset: u32) 
 }
 
 /// `unpack_vector3_uXX_unsafe`: 3 normalized unsigned values of `num_bits` (1 to 23) bits each.
-/// The w component holds z.
+/// The w component is unspecified.
 ///
 /// # Safety
 /// `vector_data` must be valid for reads of 16 bytes past `bit_offset / 8`.
@@ -238,7 +320,12 @@ pub unsafe fn unpack_vector3_uxx_unsafe(
         // SAFETY: the caller guarantees 16 readable bytes.
         unsafe { unpack_vector3_uxx_sse(num_bits, vector_data, bit_offset).0 }
     }
-    #[cfg(not(all(acl_x86, target_feature = "sse4.1")))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: the caller guarantees 16 readable bytes.
+        unsafe { unpack_vector3_uxx_neon(num_bits, vector_data, bit_offset) }
+    }
+    #[cfg(not(any(all(acl_x86, target_feature = "sse4.1"), target_arch = "aarch64")))]
     {
         // SAFETY: the caller guarantees the reads are in bounds.
         unsafe { unpack_vector3_uxx_scalar(num_bits, vector_data, bit_offset) }
@@ -330,14 +417,85 @@ const unsafe fn read_bits(data: *const u8, bit_offset: u32, num_bits: u32) -> u3
     ((shifted >> (64 - num_bits)) & 0xFFFF_FFFF) as u32
 }
 
-#[cfg(not(all(acl_x86, target_feature = "sse4.1")))]
+/// The NEON version of [`unpack_vector3_uxx_unsafe`].
+///
+/// We use at most 23 bits per component and so we only care about the first `23 * 3 + 7 = 76` bits
+/// as we might need to shift up to 7 bits past our byte offset: the first 10 bytes. Some components
+/// span 5 bytes, thus we need 64-bit lanes until we shift out the excess. X and Y always live within
+/// the first 8 bytes. So does Z below 16 bits, otherwise it lives within bytes 4 to 11.
+///
+/// We thus need just 3 selection masks: `{0,1,2,3,4,5,6,7}` for X and Y, and that mask or
+/// `{4,5,6,7,8,9,10,11}` for Z, which depends on the 5th bit of the number of bits. The shuffle also
+/// swaps the bytes.
+///
+/// Each lane is then shifted left by its own offset, to truncate the leading bits, then right, to
+/// bring the value to the bottom. NEON has no right shift by an amount per lane: a left shift by a
+/// negative offset is a truncating right shift (see `vshlq_u64` and the USHL instruction).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn unpack_vector3_uxx_neon(
+    num_bits: u32,
+    vector_data: *const u8,
+    bit_offset: u32,
+) -> Vector4f {
+    use core::arch::aarch64::{
+        vaddq_s64, vaddq_u8, vcvtq_f32_u32, vdupq_laneq_s64, vdupq_n_s64, vdupq_n_u8, vdupq_n_u64,
+        vget_high_s16, vget_high_s32, vget_low_s32, vld1_s8, vld1q_u8, vmovl_s8, vmovl_s16,
+        vmovl_s32, vmulq_lane_f32, vqtbl1q_u8, vreinterpret_f32_s8, vreinterpretq_u8_u64,
+        vreinterpretq_u32_u64, vreinterpretq_u64_u8, vshlq_u64, vuzp1q_u32,
+    };
+    // SAFETY: the caller guarantees 16 readable bytes; NEON is part of the aarch64 baseline.
+    unsafe {
+        // Load 16 bytes
+        let raw_bytes = vld1q_u8(vector_data.add((bit_offset / 8) as usize));
+
+        // Select and swizzle using our mask
+        let swizzle_mask_z_offset = ((num_bits >> 2) & 0x04) as u8; // num_bits >= 16 ? 4 : 0
+        let swizzle_mask_xy = vreinterpretq_u8_u64(vdupq_n_u64(0x0001_0203_0405_0607));
+        let swizzle_mask_zw = vaddq_u8(swizzle_mask_xy, vdupq_n_u8(swizzle_mask_z_offset));
+        let xy = vreinterpretq_u64_u8(vqtbl1q_u8(raw_bytes, swizzle_mask_xy));
+        let zw = vreinterpretq_u64_u8(vqtbl1q_u8(raw_bytes, swizzle_mask_zw));
+
+        // Even though it is easy to compute the shift offsets on demand, we pre-compute them and
+        // load them here. We already pay the price of a load instruction for the inverse max value
+        // float which is too expensive to compute on demand. As such, we tack on another 4 bytes for
+        // the shift offsets and unpack them here. This uses fewer instructions.
+        let constants = &raw const NEON_CONSTANTS.0[(num_bits & 31) as usize];
+        let raw_constants = vld1_s8(constants.cast::<i8>());
+        let shift_offsets = vmovl_s16(vget_high_s16(vmovl_s8(raw_constants)));
+        let base_shift_offset_xy = vmovl_s32(vget_low_s32(shift_offsets));
+        let base_shift_offset_zw = vmovl_s32(vget_high_s32(shift_offsets));
+
+        // Shift left to truncate the extra leading bits
+        let base_bit_offset = vdupq_n_s64(i64::from(bit_offset % 8));
+        let xy = vshlq_u64(xy, vaddq_s64(base_bit_offset, base_shift_offset_xy));
+        let zw = vshlq_u64(zw, vaddq_s64(base_bit_offset, base_shift_offset_zw));
+
+        // Shift right to bring them in the right place at the bottom
+        let shift_num_bits = vdupq_laneq_s64::<1>(base_shift_offset_zw);
+        let xy = vshlq_u64(xy, shift_num_bits);
+        let zw = vshlq_u64(zw, shift_num_bits);
+
+        // Combine our result
+        // As u64, we have: {x, y}, but when we cast to u32, we get: {x, _, y, _}
+        let xyzw = vuzp1q_u32(vreinterpretq_u32_u64(xy), vreinterpretq_u32_u64(zw));
+
+        // Convert to float and re-scale
+        Vector4f(vmulq_lane_f32::<0>(
+            vcvtq_f32_u32(xyzw),
+            vreinterpret_f32_s8(raw_constants),
+        ))
+    }
+}
+
+#[cfg(not(any(all(acl_x86, target_feature = "sse4.1"), target_arch = "aarch64")))]
 #[inline(always)]
 unsafe fn unpack_vector3_uxx_scalar(
     num_bits: u32,
     vector_data: *const u8,
     bit_offset: u32,
 ) -> Vector4f {
-    let inv_max = inv_max_value(num_bits);
+    let inv_max = INV_MAX_VALUES[(num_bits & 31) as usize];
     // SAFETY: the caller guarantees the reads are in bounds.
     unsafe {
         let x = read_bits(vector_data, bit_offset, num_bits) as i32 as f32 * inv_max;
@@ -392,7 +550,38 @@ pub unsafe fn unpack_vector3_mixed_unsafe(
             Vector4f(_mm_blendv_ps(lossy_value.0, raw_value, is_raw_value))
         }
     }
-    #[cfg(not(all(acl_x86, target_feature = "sse4.1")))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{
+            vbslq_f32, vcombine_u64, vcreate_u64, vcvtq_f32_u32, vdupq_n_u32, vmulq_n_f32,
+            vreinterpretq_f32_u32, vreinterpretq_u32_u64,
+        };
+        // Extract each component in 64-bit general registers: the same shifts work for 1 to 23 bits
+        // and for raw values of 32 bits
+        //
+        // SAFETY: the caller guarantees the reads are in bounds; NEON is part of the aarch64
+        // baseline.
+        unsafe {
+            let x = read_bits(vector_data, bit_offset, num_bits);
+            let y = read_bits(vector_data, bit_offset + num_bits, num_bits);
+            let z = read_bits(vector_data, bit_offset + num_bits * 2, num_bits);
+
+            let xy = u64::from(x) | (u64::from(y) << 32);
+            let xyz_u32 =
+                vreinterpretq_u32_u64(vcombine_u64(vcreate_u64(xy), vcreate_u64(u64::from(z))));
+
+            // A raw value uses the entry 0, its lossy value is not used
+            let inv_max = INV_MAX_VALUES[(num_bits & 31) as usize];
+            let lossy_value = vmulq_n_f32(vcvtq_f32_u32(xyz_u32), inv_max);
+            let is_raw_value = vdupq_n_u32(if num_bits == 32 { 0xFFFF_FFFF } else { 0 });
+            Vector4f(vbslq_f32(
+                is_raw_value,
+                vreinterpretq_f32_u32(xyz_u32),
+                lossy_value,
+            ))
+        }
+    }
+    #[cfg(not(any(all(acl_x86, target_feature = "sse4.1"), target_arch = "aarch64")))]
     {
         // SAFETY: the caller guarantees the reads are in bounds.
         unsafe {
@@ -421,7 +610,19 @@ pub unsafe fn unpack_vector3_u48_unsafe(vector_data: *const u8) -> Vector4f {
             Vector4f(_mm_mul_ps(value, _mm_set_ps1(INV_U16_MAX)))
         }
     }
-    #[cfg(not(all(acl_x86, target_feature = "sse4.1")))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{
+            vcvtq_f32_u32, vld1_u8, vmovl_u16, vmulq_n_f32, vreinterpret_u16_u8,
+        };
+        // SAFETY: the caller guarantees 8 readable bytes; NEON is part of the aarch64 baseline.
+        unsafe {
+            let x16y16z16 = vreinterpret_u16_u8(vld1_u8(vector_data));
+            let x32y32z32 = vmovl_u16(x16y16z16);
+            Vector4f(vmulq_n_f32(vcvtq_f32_u32(x32y32z32), INV_U16_MAX))
+        }
+    }
+    #[cfg(not(any(all(acl_x86, target_feature = "sse4.1"), target_arch = "aarch64")))]
     {
         // SAFETY: the caller guarantees 8 readable bytes.
         let raw = unsafe { vector_data.cast::<[u16; 4]>().read_unaligned() };
@@ -450,7 +651,20 @@ pub unsafe fn unpack_vector3_u24_unsafe(vector_data: *const u8) -> Vector4f {
             Vector4f(_mm_mul_ps(value, _mm_set_ps1(INV_U8_MAX)))
         }
     }
-    #[cfg(not(all(acl_x86, target_feature = "sse4.1")))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{
+            vcreate_u8, vcvtq_f32_u32, vget_low_u16, vmovl_u8, vmovl_u16, vmulq_n_f32,
+        };
+        // C++ loads 8 bytes
+        // SAFETY: the caller guarantees 4 readable bytes; NEON is part of the aarch64 baseline.
+        unsafe {
+            let x8y8z8 = vcreate_u8(u64::from(vector_data.cast::<u32>().read_unaligned()));
+            let x32y32z32 = vmovl_u16(vget_low_u16(vmovl_u8(x8y8z8)));
+            Vector4f(vmulq_n_f32(vcvtq_f32_u32(x32y32z32), INV_U8_MAX))
+        }
+    }
+    #[cfg(not(any(all(acl_x86, target_feature = "sse4.1"), target_arch = "aarch64")))]
     {
         // SAFETY: the caller guarantees 4 readable bytes.
         let raw = unsafe { vector_data.cast::<[u8; 4]>().read_unaligned() };
@@ -620,7 +834,7 @@ mod tests {
 
     #[test]
     fn vector3_uxx_round_trips() {
-        for num_bits in 1..20 {
+        for num_bits in 1..24 {
             let max = (1_u32 << num_bits) - 1;
             let values = [max, max / 3, 0];
             for bit_offset in [0, 3, 7, 13] {
@@ -643,7 +857,7 @@ mod tests {
                 // SAFETY: as above.
                 let mixed =
                     unsafe { unpack_vector3_mixed_unsafe(num_bits, bytes.as_ptr(), bit_offset) };
-                assert_eq!(mixed.to_array(), v.to_array());
+                assert_eq!(mixed.to_array()[..3], v.to_array()[..3]);
             }
         }
     }
@@ -673,7 +887,7 @@ mod tests {
 
     #[test]
     fn scalar_uxx_round_trips() {
-        for num_bits in 1..20 {
+        for num_bits in 1..24 {
             let value = ((1_u32 << num_bits) - 1) / 5;
             for bit_offset in [0, 2, 7] {
                 let bytes = pack_bits(&[value], num_bits, bit_offset);

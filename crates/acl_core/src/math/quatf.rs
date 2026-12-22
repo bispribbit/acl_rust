@@ -576,7 +576,27 @@ pub unsafe fn get_dropped_component_masks_x4(format_per_track_data: *const u8) -
             ]
         }
     }
-    #[cfg(not(acl_x86))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{
+            vandq_u32, vceqq_u32, vcreate_u8, vdupq_n_u32, vget_low_u16, vmovl_u8, vmovl_u16,
+            vreinterpretq_f32_u32,
+        };
+        // SAFETY: the caller guarantees 4 readable bytes; NEON is part of the aarch64 baseline.
+        unsafe {
+            let packed_bytes = format_per_track_data.cast::<u32>().read_unaligned();
+            let bytes_u8 = vcreate_u8(u64::from(packed_bytes));
+            let bytes_u32 = vmovl_u16(vget_low_u16(vmovl_u8(bytes_u8)));
+            let shifted = vandq_u32(bytes_u32, vdupq_n_u32(COMPONENT_MASK));
+            [DROPS_X_VALUE, DROPS_Y_VALUE, DROPS_Z_VALUE].map(|value| {
+                Vector4f(vreinterpretq_f32_u32(vceqq_u32(
+                    shifted,
+                    vdupq_n_u32(value),
+                )))
+            })
+        }
+    }
+    #[cfg(not(any(acl_x86, target_arch = "aarch64")))]
     {
         // SAFETY: the caller guarantees 4 readable bytes.
         let bytes = unsafe { format_per_track_data.cast::<[u8; 4]>().read_unaligned() };

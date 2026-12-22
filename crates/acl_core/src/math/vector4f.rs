@@ -956,7 +956,24 @@ pub fn transpose_4x4(r0: Vector4f, r1: Vector4f, r2: Vector4f, r3: Vector4f) -> 
             ]
         }
     }
-    #[cfg(not(acl_x86))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{vzip1q_f32, vzip2q_f32};
+        // SAFETY: NEON is part of the aarch64 baseline.
+        unsafe {
+            let x0x2y0y2 = vzip1q_f32(r0.0, r2.0);
+            let z0z2w0w2 = vzip2q_f32(r0.0, r2.0);
+            let x1x3y1y3 = vzip1q_f32(r1.0, r3.0);
+            let z1z3w1w3 = vzip2q_f32(r1.0, r3.0);
+            [
+                Vector4f(vzip1q_f32(x0x2y0y2, x1x3y1y3)),
+                Vector4f(vzip2q_f32(x0x2y0y2, x1x3y1y3)),
+                Vector4f(vzip1q_f32(z0z2w0w2, z1z3w1w3)),
+                Vector4f(vzip2q_f32(z0z2w0w2, z1z3w1w3)),
+            ]
+        }
+    }
+    #[cfg(not(any(acl_x86, target_arch = "aarch64")))]
     {
         let [a0, a1, a2, a3] = r0.to_array();
         let [b0, b1, b2, b3] = r1.to_array();

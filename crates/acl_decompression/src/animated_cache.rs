@@ -161,7 +161,47 @@ mod masks {
     }
 }
 
-#[cfg(not(acl_x86))]
+#[cfg(target_arch = "aarch64")]
+mod masks {
+    use acl_core::math::{Mask4f, Vector4f};
+    use core::arch::aarch64::{
+        int16x8_t, vcreate_s8, vdupq_n_s16, vget_high_s16, vget_low_s16, vmovl_s8, vmovl_s16,
+        vreinterpretq_f32_s32,
+    };
+
+    #[derive(Clone, Copy)]
+    pub struct RangeReductionMasks(int16x8_t);
+
+    impl RangeReductionMasks {
+        #[inline(always)]
+        pub fn new(segment_range_ignore_mask: u32, clip_range_ignore_mask: u32) -> Self {
+            let ignore_masks =
+                (u64::from(clip_range_ignore_mask) << 32) | u64::from(segment_range_ignore_mask);
+            // SAFETY: NEON is part of the aarch64 baseline.
+            Self(unsafe { vmovl_s8(vcreate_s8(ignore_masks)) })
+        }
+
+        #[inline(always)]
+        pub fn zero() -> Self {
+            // SAFETY: NEON is part of the aarch64 baseline.
+            Self(unsafe { vdupq_n_s16(0) })
+        }
+
+        #[inline(always)]
+        pub fn segment_mask(self) -> Mask4f {
+            // SAFETY: NEON is part of the aarch64 baseline.
+            Vector4f(unsafe { vreinterpretq_f32_s32(vmovl_s16(vget_low_s16(self.0))) })
+        }
+
+        #[inline(always)]
+        pub fn clip_mask(self) -> Mask4f {
+            // SAFETY: NEON is part of the aarch64 baseline.
+            Vector4f(unsafe { vreinterpretq_f32_s32(vmovl_s16(vget_high_s16(self.0))) })
+        }
+    }
+}
+
+#[cfg(not(any(acl_x86, target_arch = "aarch64")))]
 mod masks {
     use acl_core::math::{Mask4f, Vector4f};
 
@@ -373,7 +413,37 @@ unsafe fn unpack_segment_range_data(
             )
         }
     };
-    #[cfg(not(acl_x86))]
+    #[cfg(target_arch = "aarch64")]
+    let (min_xxxx, min_yyyy, min_zzzz, extent_xxxx, extent_yyyy, extent_zzzz) = {
+        use core::arch::aarch64::{
+            uint16x4_t, vcvtq_f32_u32, vget_high_u8, vget_high_u16, vget_low_u8, vget_low_u16,
+            vld1_u8, vld1q_u8, vmovl_u8, vmovl_u16, vmulq_n_f32,
+        };
+        // SAFETY: the caller guarantees 24 readable bytes; NEON is part of the aarch64 baseline.
+        unsafe {
+            let min_xxxx_yyyy_zzzz_extent_xxxx_u8 = vld1q_u8(segment_range_data);
+            let extent_yyyy_zzzz_u8 = vld1_u8(segment_range_data.add(16));
+
+            // Convert from u8 to u32
+            let min_xxxx_yyyy_u16 = vmovl_u8(vget_low_u8(min_xxxx_yyyy_zzzz_extent_xxxx_u8));
+            let min_zzzz_extent_xxxx_u16 =
+                vmovl_u8(vget_high_u8(min_xxxx_yyyy_zzzz_extent_xxxx_u8));
+            let extent_yyyy_zzzz_u16 = vmovl_u8(extent_yyyy_zzzz_u8);
+
+            let convert = |value_u16: uint16x4_t| {
+                Vector4f(vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(value_u16)), INV_U8_MAX))
+            };
+            (
+                convert(vget_low_u16(min_xxxx_yyyy_u16)),
+                convert(vget_high_u16(min_xxxx_yyyy_u16)),
+                convert(vget_low_u16(min_zzzz_extent_xxxx_u16)),
+                convert(vget_high_u16(min_zzzz_extent_xxxx_u16)),
+                convert(vget_low_u16(extent_yyyy_zzzz_u16)),
+                convert(vget_high_u16(extent_yyyy_zzzz_u16)),
+            )
+        }
+    };
+    #[cfg(not(any(acl_x86, target_arch = "aarch64")))]
     let (min_xxxx, min_yyyy, min_zzzz, extent_xxxx, extent_yyyy, extent_zzzz) = {
         // SAFETY: the caller guarantees 24 readable bytes.
         let bytes = unsafe { segment_range_data.cast::<[u8; 24]>().read_unaligned() };
@@ -654,9 +724,8 @@ unsafe fn unpack_animated_quat<S: DecompressionSettings>(
         }
     }
 
-    // We do not prefetch here (the C++ library does, on platforms other than x86/x64)
-    // `unpack_rotation_group` prefetches the next metadata and animated data behind its
-    // square-roots and divisions
+    // On x86/x64 we do not prefetch here: `unpack_rotation_group` prefetches the next metadata and
+    // animated data behind its square-roots and divisions
     // If our format is full precision, we have at most 4 samples per cache line
     // If our format is drop W, we have at most 5.33 samples per cache line
 

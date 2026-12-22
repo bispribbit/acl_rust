@@ -548,6 +548,44 @@ fn flush_cpu_cache(flush_buffer: &mut [u8], value: u8) {
     }
 }
 
+/// The `pose_writer` of `cpp_reference`, which does not check the track index. [`PoseWriter`] does:
+/// a compare and a branch per sub-track that would count as decompression time.
+struct UncheckedPoseWriter(PoseWriter);
+
+// SAFETY (every block below): the writer has an entry for each track of the clip.
+#[expect(
+    clippy::inline_always,
+    reason = "as the other writers: inlined in the decompression loops"
+)]
+impl TrackWriter for UncheckedPoseWriter {
+    #[inline(always)]
+    fn write_rotation(&mut self, track_index: u32, rotation: Quatf) {
+        debug_assert!(
+            (track_index as usize) < self.0.rotations.len(),
+            "no such track"
+        );
+        unsafe { *self.0.rotations.get_unchecked_mut(track_index as usize) = rotation };
+    }
+
+    #[inline(always)]
+    fn write_translation(&mut self, track_index: u32, translation: Vector4f) {
+        debug_assert!(
+            (track_index as usize) < self.0.translations.len(),
+            "no such track"
+        );
+        unsafe { *self.0.translations.get_unchecked_mut(track_index as usize) = translation };
+    }
+
+    #[inline(always)]
+    fn write_scale(&mut self, track_index: u32, scale: Vector4f) {
+        debug_assert!(
+            (track_index as usize) < self.0.scales.len(),
+            "no such track"
+        );
+        unsafe { *self.0.scales.get_unchecked_mut(track_index as usize) = scale };
+    }
+}
+
 /// A context on its own pages, as in `cpp_reference`: warming one never warms the other.
 #[repr(C, align(4096))]
 struct Isolated<T>(T);
@@ -611,7 +649,7 @@ fn bench(clips: &[PathBuf], cold: bool) -> anyhow::Result<()> {
         let warm_context = &mut warm_context_storage.0;
         warm_context.initialize(warm_tracks)?;
 
-        let mut writer = PoseWriter::new(tracks.num_tracks());
+        let mut writer = UncheckedPoseWriter(PoseWriter::new(tracks.num_tracks()));
         let duration = tracks.duration(SampleLoopingPolicy::AsCompressed);
 
         print!("{}", clip_name(path));
