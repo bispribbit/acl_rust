@@ -201,7 +201,43 @@ mod masks {
     }
 }
 
-#[cfg(not(any(acl_x86, target_arch = "aarch64")))]
+#[cfg(acl_wasm_simd)]
+mod masks {
+    use acl_core::math::{Mask4f, Vector4f};
+    use core::arch::wasm32::{
+        i16x8_extend_low_i8x16, i32x4_extend_high_i16x8, i32x4_extend_low_i16x8, i64x2,
+        i64x2_splat, v128,
+    };
+
+    #[derive(Clone, Copy)]
+    pub struct RangeReductionMasks(v128);
+
+    impl RangeReductionMasks {
+        #[inline(always)]
+        pub fn new(segment_range_ignore_mask: u32, clip_range_ignore_mask: u32) -> Self {
+            let ignore_masks =
+                (u64::from(clip_range_ignore_mask) << 32) | u64::from(segment_range_ignore_mask);
+            Self(i16x8_extend_low_i8x16(i64x2(ignore_masks as i64, 0)))
+        }
+
+        #[inline(always)]
+        pub fn zero() -> Self {
+            Self(i64x2_splat(0))
+        }
+
+        #[inline(always)]
+        pub fn segment_mask(self) -> Mask4f {
+            Vector4f(i32x4_extend_low_i16x8(self.0))
+        }
+
+        #[inline(always)]
+        pub fn clip_mask(self) -> Mask4f {
+            Vector4f(i32x4_extend_high_i16x8(self.0))
+        }
+    }
+}
+
+#[cfg(not(any(acl_x86, target_arch = "aarch64", acl_wasm_simd)))]
 mod masks {
     use acl_core::math::{Mask4f, Vector4f};
 
@@ -443,7 +479,39 @@ unsafe fn unpack_segment_range_data(
             )
         }
     };
-    #[cfg(not(any(acl_x86, target_arch = "aarch64")))]
+    #[cfg(acl_wasm_simd)]
+    let (min_xxxx, min_yyyy, min_zzzz, extent_xxxx, extent_yyyy, extent_zzzz) = {
+        use core::arch::wasm32::{
+            f32x4_convert_i32x4, f32x4_mul, f32x4_splat, u16x8_load_extend_u8x8,
+            u32x4_extend_high_u16x8, u32x4_extend_low_u16x8, v128,
+        };
+        // Load 8 bytes at a time and convert from u8 to u16
+        // SAFETY: the caller guarantees 24 readable bytes.
+        let [
+            min_xxxx_yyyy_u16,
+            min_zzzz_extent_xxxx_u16,
+            extent_yyyy_zzzz_u16,
+        ] = [0, 8, 16]
+            .map(|offset| unsafe { u16x8_load_extend_u8x8(segment_range_data.add(offset)) });
+
+        // Convert from u16 to u32, then to normalized floats
+        let normalization_value = f32x4_splat(INV_U8_MAX);
+        let convert = |value_u32: v128| {
+            Vector4f(f32x4_mul(
+                f32x4_convert_i32x4(value_u32),
+                normalization_value,
+            ))
+        };
+        (
+            convert(u32x4_extend_low_u16x8(min_xxxx_yyyy_u16)),
+            convert(u32x4_extend_high_u16x8(min_xxxx_yyyy_u16)),
+            convert(u32x4_extend_low_u16x8(min_zzzz_extent_xxxx_u16)),
+            convert(u32x4_extend_high_u16x8(min_zzzz_extent_xxxx_u16)),
+            convert(u32x4_extend_low_u16x8(extent_yyyy_zzzz_u16)),
+            convert(u32x4_extend_high_u16x8(extent_yyyy_zzzz_u16)),
+        )
+    };
+    #[cfg(not(any(acl_x86, target_arch = "aarch64", acl_wasm_simd)))]
     let (min_xxxx, min_yyyy, min_zzzz, extent_xxxx, extent_yyyy, extent_zzzz) = {
         // SAFETY: the caller guarantees 24 readable bytes.
         let bytes = unsafe { segment_range_data.cast::<[u8; 24]>().read_unaligned() };

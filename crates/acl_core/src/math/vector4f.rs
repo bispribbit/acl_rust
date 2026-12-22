@@ -973,7 +973,21 @@ pub fn transpose_4x4(r0: Vector4f, r1: Vector4f, r2: Vector4f, r3: Vector4f) -> 
             ]
         }
     }
-    #[cfg(not(any(acl_x86, target_arch = "aarch64")))]
+    #[cfg(acl_wasm_simd)]
+    {
+        use core::arch::wasm32::i32x4_shuffle;
+        let x0y0x1y1 = i32x4_shuffle::<0, 1, 4, 5>(r0.0, r1.0);
+        let z0w0z1w1 = i32x4_shuffle::<2, 3, 6, 7>(r0.0, r1.0);
+        let x2y2x3y3 = i32x4_shuffle::<0, 1, 4, 5>(r2.0, r3.0);
+        let z2w2z3w3 = i32x4_shuffle::<2, 3, 6, 7>(r2.0, r3.0);
+        [
+            Vector4f(i32x4_shuffle::<0, 2, 4, 6>(x0y0x1y1, x2y2x3y3)),
+            Vector4f(i32x4_shuffle::<1, 3, 5, 7>(x0y0x1y1, x2y2x3y3)),
+            Vector4f(i32x4_shuffle::<0, 2, 4, 6>(z0w0z1w1, z2w2z3w3)),
+            Vector4f(i32x4_shuffle::<1, 3, 5, 7>(z0w0z1w1, z2w2z3w3)),
+        ]
+    }
+    #[cfg(not(any(acl_x86, target_arch = "aarch64", acl_wasm_simd)))]
     {
         let [a0, a1, a2, a3] = r0.to_array();
         let [b0, b1, b2, b3] = r1.to_array();

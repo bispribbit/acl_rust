@@ -596,7 +596,24 @@ pub unsafe fn get_dropped_component_masks_x4(format_per_track_data: *const u8) -
             })
         }
     }
-    #[cfg(not(any(acl_x86, target_arch = "aarch64")))]
+    #[cfg(acl_wasm_simd)]
+    {
+        use core::arch::wasm32::{
+            i32x4_eq, u16x8_extend_low_u8x16, u32x4_extend_low_u16x8, u32x4_splat, v128_and,
+            v128_load32_zero,
+        };
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "the WASM loads accept any alignment"
+        )]
+        // SAFETY: the caller guarantees 4 readable bytes.
+        let bytes_u8 = unsafe { v128_load32_zero(format_per_track_data.cast::<u32>()) };
+        let bytes_u32 = u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(bytes_u8));
+        let shifted = v128_and(bytes_u32, u32x4_splat(COMPONENT_MASK));
+        [DROPS_X_VALUE, DROPS_Y_VALUE, DROPS_Z_VALUE]
+            .map(|value| Vector4f(i32x4_eq(shifted, u32x4_splat(value))))
+    }
+    #[cfg(not(any(acl_x86, target_arch = "aarch64", acl_wasm_simd)))]
     {
         // SAFETY: the caller guarantees 4 readable bytes.
         let bytes = unsafe { format_per_track_data.cast::<[u8; 4]>().read_unaligned() };

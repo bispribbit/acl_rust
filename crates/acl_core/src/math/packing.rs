@@ -13,10 +13,10 @@
 //! With SSE4.1 (part of x86-64-v2) and on ARM64 the code uses the same intrinsics as the C++ code.
 //! Otherwise a scalar version produces the same values.
 #![cfg_attr(
-    all(acl_x86, target_feature = "sse4.1"),
+    any(all(acl_x86, target_feature = "sse4.1"), acl_wasm_simd),
     expect(
         clippy::cast_ptr_alignment,
-        reason = "every cast pointer is read with read_unaligned, _mm_loadu_* or _mm_loadl_epi64, which accept any alignment"
+        reason = "every cast pointer is read with read_unaligned, _mm_loadu_*, _mm_loadl_epi64 or a WASM load, which accept any alignment"
     )
 )]
 #![expect(
@@ -292,7 +292,30 @@ pub unsafe fn unpack_vector3_96_unsafe(vector_data: *const u8, bit_offset: u32) 
             Vector4f(vreinterpretq_f32_u32(xyzz))
         }
     }
-    #[cfg(not(any(all(acl_x86, target_feature = "sse4.1"), target_arch = "aarch64")))]
+    #[cfg(acl_wasm_simd)]
+    {
+        use core::arch::wasm32::{i8x16_shuffle, i32x4_shuffle, i64x2_shl, v128, v128_load};
+        let shift_offset = bit_offset % 8;
+        // SAFETY: the caller guarantees 16 readable bytes.
+        let raw_bytes =
+            unsafe { v128_load(vector_data.add((bit_offset / 8) as usize).cast::<v128>()) };
+        // Select the 8 bytes of each component and reverse them (WASM has no byte swap instruction)
+        let xy =
+            i8x16_shuffle::<7, 6, 5, 4, 3, 2, 1, 0, 11, 10, 9, 8, 7, 6, 5, 4>(raw_bytes, raw_bytes);
+        let zz = i8x16_shuffle::<15, 14, 13, 12, 11, 10, 9, 8, 15, 14, 13, 12, 11, 10, 9, 8>(
+            raw_bytes, raw_bytes,
+        );
+        // Shift out the extra bits
+        let xy = i64x2_shl(xy, shift_offset);
+        let zz = i64x2_shl(zz, shift_offset);
+        // As u64, we have: {x, y}, but when we cast to u32, we get: {_, x, _, y}
+        Vector4f(i32x4_shuffle::<1, 3, 5, 7>(xy, zz))
+    }
+    #[cfg(not(any(
+        all(acl_x86, target_feature = "sse4.1"),
+        target_arch = "aarch64",
+        acl_wasm_simd
+    )))]
     {
         // SAFETY: the caller guarantees the reads are in bounds.
         unsafe {
@@ -325,7 +348,52 @@ pub unsafe fn unpack_vector3_uxx_unsafe(
         // SAFETY: the caller guarantees 16 readable bytes.
         unsafe { unpack_vector3_uxx_neon(num_bits, vector_data, bit_offset) }
     }
-    #[cfg(not(any(all(acl_x86, target_feature = "sse4.1"), target_arch = "aarch64")))]
+    #[cfg(acl_wasm_simd)]
+    {
+        use core::arch::wasm32::{
+            f32x4_convert_i32x4, f32x4_mul, f32x4_splat, i8x16_shuffle, i32x4_shuffle, i64x2_shl,
+            u32x4_shr, v128_load64_lane, v128_load64_zero,
+        };
+        // WASM SIMD shifts each lane by the same amount, thus we cannot shift each component with
+        // a single shift. X and Y live within the first 8 bytes: they use at most
+        // 7 + 23 + 23 = 53 bits. Z lives within the 8 bytes that start with its first byte: it uses
+        // at most 7 + 7 + 23 = 37 bits.
+        let shift_offset = bit_offset % 8;
+        let z_bit_offset = num_bits * 2;
+        // SAFETY: the caller guarantees the reads are in bounds and `num_bits` is below 32.
+        let (raw_bytes, inv_max_value) = unsafe {
+            let data = vector_data.add((bit_offset / 8) as usize);
+            let xy = v128_load64_zero(data.cast::<u64>());
+            let z_data = data.add((z_bit_offset / 8) as usize);
+            (
+                v128_load64_lane::<1>(xy, z_data.cast::<u64>()),
+                *INV_MAX_VALUES.get_unchecked(num_bits as usize),
+            )
+        };
+        // Reverse the bytes in each 64-bit lane (WASM has no byte swap instruction)
+        let rev_raw_bytes = i8x16_shuffle::<7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8>(
+            raw_bytes, raw_bytes,
+        );
+        // Shift left to truncate the extra leading bits of each component
+        let x64 = i64x2_shl(rev_raw_bytes, shift_offset);
+        let y64 = i64x2_shl(rev_raw_bytes, shift_offset + num_bits);
+        let z64 = i64x2_shl(rev_raw_bytes, shift_offset + (z_bit_offset % 8));
+        // Each component is in the high 32 bits of its 64-bit lane
+        // As u32, we have: {_, x, _, _}, {_, y, _, _}, {_, _, _, z}
+        let xy32 = i32x4_shuffle::<1, 5, 1, 5>(x64, y64);
+        let xyz32 = i32x4_shuffle::<0, 1, 7, 7>(xy32, z64);
+        // Shift right to bring each component to the bottom, convert to float and re-scale
+        let xyz32 = u32x4_shr(xyz32, 32 - num_bits);
+        Vector4f(f32x4_mul(
+            f32x4_convert_i32x4(xyz32),
+            f32x4_splat(inv_max_value),
+        ))
+    }
+    #[cfg(not(any(
+        all(acl_x86, target_feature = "sse4.1"),
+        target_arch = "aarch64",
+        acl_wasm_simd
+    )))]
     {
         // SAFETY: the caller guarantees the reads are in bounds.
         unsafe { unpack_vector3_uxx_scalar(num_bits, vector_data, bit_offset) }
@@ -406,7 +474,7 @@ unsafe fn unpack_vector3_uxx_sse(
     }
 }
 
-#[cfg(not(all(acl_x86, target_feature = "sse4.1")))]
+#[cfg(not(any(all(acl_x86, target_feature = "sse4.1"), acl_wasm_simd)))]
 #[inline(always)]
 const unsafe fn read_bits(data: *const u8, bit_offset: u32, num_bits: u32) -> u32 {
     // SAFETY: the caller guarantees the reads are in bounds.
@@ -488,7 +556,11 @@ unsafe fn unpack_vector3_uxx_neon(
     }
 }
 
-#[cfg(not(any(all(acl_x86, target_feature = "sse4.1"), target_arch = "aarch64")))]
+#[cfg(not(any(
+    all(acl_x86, target_feature = "sse4.1"),
+    target_arch = "aarch64",
+    acl_wasm_simd
+)))]
 #[inline(always)]
 unsafe fn unpack_vector3_uxx_scalar(
     num_bits: u32,
@@ -581,7 +653,59 @@ pub unsafe fn unpack_vector3_mixed_unsafe(
             ))
         }
     }
-    #[cfg(not(any(all(acl_x86, target_feature = "sse4.1"), target_arch = "aarch64")))]
+    #[cfg(acl_wasm_simd)]
+    {
+        use core::arch::wasm32::{
+            f32x4_convert_i32x4, f32x4_mul, f32x4_splat, i8x16_shuffle, i32x4_shuffle, i32x4_splat,
+            i64x2_shl, u32x4_shr, v128_bitselect, v128_load64_lane, v128_load64_zero,
+        };
+        // Each component lives within the 8 bytes that start with its first byte: it uses at most
+        // 7 + 7 + 23 = 37 bits, or 7 + 32 = 39 bits when it is raw
+        let shift_offset = bit_offset % 8;
+        let y_bit_offset = num_bits;
+        let z_bit_offset = num_bits * 2;
+        // A raw value (32 bits) uses the entry 0, its lossy value is not used
+        // SAFETY: the caller guarantees the reads are in bounds; the index is below 32.
+        let (xy_raw_bytes, z_raw_bytes, inv_max_value) = unsafe {
+            let data = vector_data.add((bit_offset / 8) as usize);
+            let x = v128_load64_zero(data.cast::<u64>());
+            let y_data = data.add((y_bit_offset / 8) as usize);
+            let z_data = data.add((z_bit_offset / 8) as usize);
+            (
+                v128_load64_lane::<1>(x, y_data.cast::<u64>()),
+                v128_load64_zero(z_data.cast::<u64>()),
+                *INV_MAX_VALUES.get_unchecked((num_bits & 31) as usize),
+            )
+        };
+        // Reverse the bytes in each 64-bit lane (WASM has no byte swap instruction)
+        let xy_rev = i8x16_shuffle::<7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8>(
+            xy_raw_bytes,
+            xy_raw_bytes,
+        );
+        let z_rev = i8x16_shuffle::<7, 6, 5, 4, 3, 2, 1, 0, 7, 6, 5, 4, 3, 2, 1, 0>(
+            z_raw_bytes,
+            z_raw_bytes,
+        );
+        // Shift left to truncate the extra leading bits of each component
+        let x64 = i64x2_shl(xy_rev, shift_offset);
+        let y64 = i64x2_shl(xy_rev, shift_offset + (y_bit_offset % 8));
+        let z64 = i64x2_shl(z_rev, shift_offset + (z_bit_offset % 8));
+        // Each component is in the high 32 bits of its 64-bit lane
+        // As u32, we have: {_, x, _, _}, {_, _, _, y}, {_, z, _, _}
+        let xy32 = i32x4_shuffle::<1, 7, 1, 7>(x64, y64);
+        let raw_value = i32x4_shuffle::<0, 1, 5, 5>(xy32, z64);
+        // Shift right to bring each component to the bottom, convert to float and re-scale
+        let lossy_u32 = u32x4_shr(raw_value, (32 - num_bits) & 31);
+        let lossy_value = f32x4_mul(f32x4_convert_i32x4(lossy_u32), f32x4_splat(inv_max_value));
+        // With 32 bits, we are raw and we use the bits as is
+        let is_raw_mask = i32x4_splat(if num_bits == 32 { -1 } else { 0 });
+        Vector4f(v128_bitselect(raw_value, lossy_value, is_raw_mask))
+    }
+    #[cfg(not(any(
+        all(acl_x86, target_feature = "sse4.1"),
+        target_arch = "aarch64",
+        acl_wasm_simd
+    )))]
     {
         // SAFETY: the caller guarantees the reads are in bounds.
         unsafe {
@@ -622,7 +746,23 @@ pub unsafe fn unpack_vector3_u48_unsafe(vector_data: *const u8) -> Vector4f {
             Vector4f(vmulq_n_f32(vcvtq_f32_u32(x32y32z32), INV_U16_MAX))
         }
     }
-    #[cfg(not(any(all(acl_x86, target_feature = "sse4.1"), target_arch = "aarch64")))]
+    #[cfg(acl_wasm_simd)]
+    {
+        use core::arch::wasm32::{
+            f32x4_convert_i32x4, f32x4_mul, f32x4_splat, u32x4_load_extend_u16x4,
+        };
+        // SAFETY: the caller guarantees 8 readable bytes, without alignment.
+        let x32y32z32 = unsafe { u32x4_load_extend_u16x4(vector_data.cast::<u16>()) };
+        Vector4f(f32x4_mul(
+            f32x4_convert_i32x4(x32y32z32),
+            f32x4_splat(INV_U16_MAX),
+        ))
+    }
+    #[cfg(not(any(
+        all(acl_x86, target_feature = "sse4.1"),
+        target_arch = "aarch64",
+        acl_wasm_simd
+    )))]
     {
         // SAFETY: the caller guarantees 8 readable bytes.
         let raw = unsafe { vector_data.cast::<[u16; 4]>().read_unaligned() };
@@ -664,7 +804,26 @@ pub unsafe fn unpack_vector3_u24_unsafe(vector_data: *const u8) -> Vector4f {
             Vector4f(vmulq_n_f32(vcvtq_f32_u32(x32y32z32), INV_U8_MAX))
         }
     }
-    #[cfg(not(any(all(acl_x86, target_feature = "sse4.1"), target_arch = "aarch64")))]
+    #[cfg(acl_wasm_simd)]
+    {
+        use core::arch::wasm32::{
+            f32x4_convert_i32x4, f32x4_mul, f32x4_splat, u16x8_extend_low_u8x16,
+            u32x4_extend_low_u16x8, v128_load32_zero,
+        };
+        // C++ loads 8 bytes
+        // SAFETY: the caller guarantees 4 readable bytes.
+        let x8y8z8 = unsafe { v128_load32_zero(vector_data.cast::<u32>()) };
+        let x32y32z32 = u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(x8y8z8));
+        Vector4f(f32x4_mul(
+            f32x4_convert_i32x4(x32y32z32),
+            f32x4_splat(INV_U8_MAX),
+        ))
+    }
+    #[cfg(not(any(
+        all(acl_x86, target_feature = "sse4.1"),
+        target_arch = "aarch64",
+        acl_wasm_simd
+    )))]
     {
         // SAFETY: the caller guarantees 4 readable bytes.
         let raw = unsafe { vector_data.cast::<[u8; 4]>().read_unaligned() };
